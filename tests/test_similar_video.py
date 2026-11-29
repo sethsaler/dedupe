@@ -63,28 +63,29 @@ def test_video_fingerprint_extracts_all_frames_in_one_ffmpeg_call(
     calls: list[list[str]] = []
 
     monkeypatch.setattr("dedupe.similar_video.ffmpeg_available", lambda: True)
-    monkeypatch.setattr("dedupe.similar_video.probe_video", lambda _path: (10.0, 1920, 1080))
+    monkeypatch.setattr("dedupe.similar_video.probe_video", lambda _path: (4.0, 1920, 1080))
     monkeypatch.setattr("dedupe.similar_video.subprocess.run", _piped_batch_runner(calls))
 
     fingerprint, width, height, duration = compute_video_fingerprint(tmp_path / "video.mp4")
 
     assert fingerprint is not None and fingerprint.startswith("v3:")
     assert len(fingerprint[3:].split(",")) == 8
-    assert (width, height, duration) == (1920, 1080, 10.0)
-    # Single-pass sequential pipe for D <= SINGLE_PASS_MAX_DURATION (15s): one process, zero temp files.
+    assert (width, height, duration) == (1920, 1080, 4.0)
+    # Single-pass sequential pipe for D <= SINGLE_PASS_MAX_DURATION (5s): one process, zero temp files.
     assert len(calls) == 1
     command = calls[0]
     assert "pipe:1" in command
     assert command.count("-i") == 1
     assert "-y" not in command
 
-    # Medium/long videos (> 15s) skip full sequential decode and use fast keyframe seeks.
+    # Medium/long videos (> 5s) skip full sequential decode and use fast concurrent vstack seeks.
     calls.clear()
-    monkeypatch.setattr("dedupe.similar_video.probe_video", lambda _path: (60.0, 1920, 1080))
+    monkeypatch.setattr("dedupe.similar_video.probe_video", lambda _path: (10.0, 1920, 1080))
     fp_med, *_ = compute_video_fingerprint(tmp_path / "medium.mp4", software=True)
     assert fp_med is not None and fp_med.startswith("v3:")
     assert len(calls) == 1
     assert calls[0].count("-ss") == 8
+    assert any("vstack=inputs=8" in arg for arg in calls[0])
 
 
 def test_video_fingerprint_falls_back_to_per_frame_extraction(
@@ -96,7 +97,7 @@ def test_video_fingerprint_falls_back_to_per_frame_extraction(
         calls.append(list(cmd))
         # Sequential and multi-seek batched pipes fail; per-frame seeks succeed.
         is_per_frame = (
-            "-ss" in cmd
+            cmd.count("-ss") == 1
             and "-frames:v" in cmd
             and cmd[cmd.index("-frames:v") + 1] == "1"
             and "pipe:1" in cmd
@@ -119,7 +120,7 @@ def test_video_fingerprint_falls_back_to_per_frame_extraction(
     per_frame_calls = [
         cmd
         for cmd in calls
-        if "-ss" in cmd
+        if cmd.count("-ss") == 1
         and "-frames:v" in cmd
         and cmd[cmd.index("-frames:v") + 1] == "1"
         and "pipe:1" in cmd
@@ -651,7 +652,8 @@ def test_near_miss_pair_that_fails_offset_check_stays_separate(tmp_path: Path) -
         (8, 4, True, 2),
         (64, 4, True, 6),  # capped
         (4, 4, True, 0),  # no cores to spare
-        (16, 2, True, 0),  # a lower worker setting asks for a lighter scan
+        (16, 2, True, 6),  # mixed-scan budget still gets spare-core software lanes
+        (16, 1, True, 0),  # serial workers=1 stays strictly serial
         (16, 4, False, 0),  # software is already the only decoder
     ],
 )
@@ -1304,3 +1306,120 @@ def test_media_details_ffprobe_sets_analyze_and_probe_caps(tmp_path, monkeypatch
     monkeypatch.setattr(media_details.subprocess, "run", fake_run)
     media_details.comparison_details(clip)
     assert "-analyzeduration" in seen_cmd and "-probesize" in seen_cmd
+
+
+def test_probe_video_and_audio_presence_set_probe_caps(monkeypatch) -> None:
+    import dedupe.similar_video as sv
+
+    seen: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        seen.append(list(cmd))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {"streams": [{"index": 0, "duration": "8.0", "width": 640, "height": 360}]}
+            ),
+        )
+
+    monkeypatch.setattr(sv.shutil, "which", lambda _n: "/usr/bin/ffprobe")
+    monkeypatch.setattr(sv.subprocess, "run", fake_run)
+    assert sv.probe_video("clip.mp4") == (8.0, 640, 360)
+    assert sv._audio_stream_present("clip.mp4", None) is True
+    assert len(seen) == 2
+    for cmd in seen:
+        assert "-analyzeduration" in cmd and "-probesize" in cmd
+
+
+def test_persisted_video_features_and_chroma_skip_ffmpeg_on_warm_scan(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Hydrated flipped/informative/chroma fields validate matches with zero ffmpeg calls."""
+    import dedupe.similar_video as sv
+    from dedupe.scanner import inventory
+
+    if not ffmpeg_available():
+        pytest.skip("ffmpeg/ffprobe not available")
+
+    orig, copy, recolored, flipped = (
+        tmp_path / name for name in ("orig.mp4", "copy.mp4", "recolored.mp4", "flipped.mp4")
+    )
+    _ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=12:duration=4", str(orig))
+    _ffmpeg("-i", str(orig), "-crf", "26", str(copy))
+    _ffmpeg("-i", str(orig), "-vf", "hue=h=120", str(recolored))
+    _ffmpeg("-i", str(orig), "-vf", "hflip", str(flipped))
+
+    cold_records = inventory([orig, copy, recolored, flipped])
+    cold_groups = find_similar_video_groups(cold_records, workers=2)
+    assert [{Path(r.path).name for r in g} for g in cold_groups] == [
+        {"orig.mp4", "copy.mp4", "flipped.mp4"}
+    ]
+    for rec in cold_records:
+        assert getattr(rec, "video_flipped_fingerprint", None)
+        assert getattr(rec, "video_informative", None) is True
+        assert getattr(rec, "video_chroma", None)
+
+    # Simulate a fresh-process warm scan: clear in-memory cache and forbid all ffmpeg calls.
+    sv._VIDEO_FEATURE_CACHE.clear()
+    warm_records = inventory([orig, copy, recolored, flipped])
+    for src, dst in zip(cold_records, warm_records, strict=True):
+        dst.video_fingerprint = src.video_fingerprint
+        dst.duration = src.duration
+        dst.width = src.width
+        dst.height = src.height
+        dst.video_flipped_fingerprint = src.video_flipped_fingerprint
+        dst.video_informative = src.video_informative
+        dst.video_chroma = src.video_chroma
+
+    def forbid_ffmpeg(*_args, **_kwargs):
+        raise AssertionError("warm scan with persisted video features must not invoke ffmpeg")
+
+    monkeypatch.setattr(sv, "_extract_rgb_thumbs", forbid_ffmpeg)
+    monkeypatch.setattr(sv, "_ensure_cached_record_features", forbid_ffmpeg)
+    warm_groups = find_similar_video_groups(warm_records, workers=2)
+    assert [{Path(r.path).name for r in g} for g in warm_groups] == [
+        {"orig.mp4", "copy.mp4", "flipped.mp4"}
+    ]
+
+
+def test_aligned_audio_ranges_skips_verify_for_matching_durations(monkeypatch) -> None:
+    import dedupe.similar_video as sv
+
+    def forbid_verify(*_args, **_kwargs):
+        raise AssertionError("_verify_video_offset must not run when abs(da - db) <= 0.5")
+
+    monkeypatch.setattr(sv, "_verify_video_offset", forbid_verify)
+    a = FileRecord(
+        path="/a.mp4", size=100, mtime=1, media_type=MediaType.VIDEO, extension=".mp4", duration=12.0
+    )
+    b = FileRecord(
+        path="/b.mp4", size=100, mtime=1, media_type=MediaType.VIDEO, extension=".mp4", duration=12.3
+    )
+    assert sv._aligned_audio_ranges(a, b, None) == {"/a.mp4": [0.0, 12.0], "/b.mp4": [0.0, 12.0]}
+
+
+def test_audio_windows_coalesces_into_one_ffmpeg_process(tmp_path: Path, monkeypatch) -> None:
+    import dedupe.similar_video as sv
+
+    if not ffmpeg_available():
+        pytest.skip("ffmpeg/ffprobe not available")
+
+    clip = tmp_path / "tone.mp4"
+    _ffmpeg(
+        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=12:duration=10",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+        str(clip),
+    )
+    calls = 0
+    real_run = sv._run_video_command
+
+    def tracked_run(cmd, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(sv, "_run_video_command", tracked_run)
+    windows = sv._audio_windows(str(clip), [0.5, 3.0, 6.0], 2.0, None)
+    assert calls == 1
+    assert len(windows) == 3
+    assert all(len(w) == round(2.0 * sv.AUDIO_SAMPLE_RATE) * 2 for w in windows)

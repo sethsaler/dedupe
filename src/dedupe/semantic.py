@@ -361,10 +361,9 @@ class EmbeddingCache:
 
     @staticmethod
     def _identity(record: FileRecord) -> str:
-        # Include change time even for callers with an old serialized record.
-        # The filesystem identity also prevents a same-size/mtime replacement
-        # from reusing a stale embedding.
-        stat = Path(record.path).stat()
+        # Include live change time even for callers with a stale or serialized
+        # record so same-size/mtime in-place edits never reuse stale vectors.
+        stat = os.stat(record.path)
         identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
         return f"v2|{HashCache._identity(record)}|{identity}"
 
@@ -412,23 +411,33 @@ class EmbeddingCache:
                 is not None
             )
             if has_content:
-                renamed: list[tuple[FileRecord, bytes]] = []
+                miss_by_digest: dict[str, list[FileRecord]] = {}
                 for record in misses:
                     try:
+                        had_sha = bool(record.sha256)
                         digest = record.sha256 or self._digest(record, cancelled)
-                        if self._identity(record) != self._identities.get(record.path):
+                        if not had_sha and self._identity(record) != self._identities.get(
+                            record.path
+                        ):
                             continue
                         self._digests[record.path] = digest
+                        miss_by_digest.setdefault(digest, []).append(record)
                     except OSError:
                         continue
-                    row = self._conn.execute(
-                        "SELECT vector FROM semantic_content_embeddings "
-                        "WHERE content_hash = ? AND signature = ?",
-                        (digest, signature),
-                    ).fetchone()
-                    if row:
-                        found[record.path] = bytes(row[0])
-                        renamed.append((record, bytes(row[0])))
+                digests = list(miss_by_digest)
+                renamed: list[tuple[FileRecord, bytes]] = []
+                for start in range(0, len(digests), 400):
+                    chunk = digests[start : start + 400]
+                    rows = self._conn.execute(
+                        "SELECT content_hash, vector FROM semantic_content_embeddings "
+                        f"WHERE signature = ? AND content_hash IN ({','.join('?' * len(chunk))})",
+                        [signature, *chunk],
+                    ).fetchall()
+                    for content_hash, raw_vec in rows:
+                        vec_bytes = bytes(raw_vec)
+                        for record in miss_by_digest[content_hash]:
+                            found[record.path] = vec_bytes
+                            renamed.append((record, vec_bytes))
                 if renamed:
                     self.put_many(renamed, signature, cancelled=cancelled)
         return found
@@ -440,6 +449,8 @@ class EmbeddingCache:
         *,
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
+        emb_rows: list[tuple[str, str, str, bytes]] = []
+        content_rows: list[tuple[str, str, bytes]] = []
         for record, vector in items:
             if cancelled and cancelled():
                 raise InterruptedError("scan cancelled")
@@ -447,24 +458,30 @@ class EmbeddingCache:
                 identity = self._identity(record)
                 if record.path in self._identities and identity != self._identities[record.path]:
                     continue
-                digest = (
-                    self._digests.get(record.path)
-                    or record.sha256
-                    or self._digest(record, cancelled)
-                )
-                if identity != self._identity(record):
-                    continue
+                known_digest = self._digests.get(record.path) or record.sha256
+                if known_digest:
+                    digest = known_digest
+                else:
+                    digest = self._digest(record, cancelled)
+                    if identity != self._identity(record):
+                        continue
+                    self._digests[record.path] = digest
             except OSError:
                 continue
-            self._conn.execute(
+            emb_rows.append((record.path, identity, signature, vector))
+            content_rows.append((digest, signature, vector))
+        if emb_rows:
+            self._conn.executemany(
                 "INSERT OR REPLACE INTO semantic_embeddings (path, identity, signature, vector) "
-                "VALUES (?, ?, ?, ?)", (record.path, identity, signature, vector),
+                "VALUES (?, ?, ?, ?)",
+                emb_rows,
             )
-            self._conn.execute(
+            self._conn.executemany(
                 "INSERT OR REPLACE INTO semantic_content_embeddings "
-                "(content_hash, signature, vector) VALUES (?, ?, ?)", (digest, signature, vector),
+                "(content_hash, signature, vector) VALUES (?, ?, ?)",
+                content_rows,
             )
-        self._conn.commit()
+            self._conn.commit()
 
     def helper_signature(self, helper: str) -> str | None:
         """The model signature this exact helper binary reported last time."""
@@ -494,20 +511,44 @@ def _helper_identity(helper: str) -> str | None:
 
 
 def prepare_image(path: str, out_dir: str) -> str:
-    """Write an upright RGB JPEG of the first frame for the helper; return its path."""
+    """Return an upright RGB JPEG path <= PREPARE_MAX_SIDE for the helper.
+
+    Upright single-frame RGB JPEGs already within ``PREPARE_MAX_SIDE`` are
+    passed through directly (callers must only unlink paths inside ``out_dir``).
+    """
     from PIL import Image, ImageOps
 
-    from .similar_image import ensure_heif_registered
+    from .media_details import ensure_heif_registered
 
     ensure_heif_registered()
     with Image.open(path) as img:
         img.seek(0)
+        orientation = img.getexif().get(274, 1)
+        is_upright = orientation in (None, 1)
+        if (
+            img.format == "JPEG"
+            and img.mode == "RGB"
+            and is_upright
+            and max(img.size) <= PREPARE_MAX_SIDE
+            and getattr(img, "n_frames", 1) == 1
+        ):
+            # Verify the JPEG decodes cleanly before passing the original path.
+            img.load()
+            return path
         try:
             img.draft("RGB", (PREPARE_MAX_SIDE, PREPARE_MAX_SIDE))
         except Exception:
             pass
-        frame = ImageOps.exif_transpose(img).convert("RGB")
-    frame.thumbnail((PREPARE_MAX_SIDE, PREPARE_MAX_SIDE))
+        # Downscale BEFORE exif_transpose to avoid allocating a full-res
+        # transposed RGB copy on large non-JPEG sources (thumbnail's square
+        # max-side bound is invariant under 90/270-degree rotations).
+        if max(img.size) > PREPARE_MAX_SIDE:
+            img.thumbnail((PREPARE_MAX_SIDE, PREPARE_MAX_SIDE))
+        frame = img if is_upright else ImageOps.exif_transpose(img)
+        if frame.mode != "RGB":
+            frame = frame.convert("RGB")
+        else:
+            frame.load()
     handle, target = tempfile.mkstemp(suffix=".jpg", dir=out_dir)
     os.close(handle)
     frame.save(target, "JPEG", quality=90)
@@ -709,7 +750,11 @@ def embed_records(
                                 )
                                 break
                             finally:
+                                tmp_dir = os.path.abspath(tmp)
                                 for _rec, prepared_path in ready:
+                                    # Never unlink original files passed through without re-encoding.
+                                    if os.path.dirname(os.path.abspath(prepared_path)) != tmp_dir:
+                                        continue
                                     try:
                                         os.unlink(prepared_path)
                                     except OSError:
@@ -1027,8 +1072,9 @@ class NeighborCache:
         for chunk_idx, start in enumerate(range(0, len(items), self.EDGE_CHUNK_SIZE)):
             part = items[start : start + self.EDGE_CHUNK_SIZE]
             arr = np.empty(len(part), dtype=edge_dtype)
-            for pos, ((a, b), score) in enumerate(part):
-                arr[pos] = (index[a], index[b], score)
+            arr["a"] = [index[a] for (a, _b), _score in part]
+            arr["b"] = [index[b] for (_a, b), _score in part]
+            arr["score"] = [score for _pair, score in part]
             edges_blob = zlib.compress(arr.tobytes(), level=6)
             self._conn.execute(
                 "INSERT INTO semantic_neighbor_chunks (corpus_hash, chunk_idx, edges_blob) "

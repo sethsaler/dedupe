@@ -319,3 +319,82 @@ def test_decider_judge_resilient_to_single_transient_http_error(tmp_path: Path) 
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_image_part_lru_caches_repeated_reads_until_file_changes(tmp_path: Path) -> None:
+    import os
+
+    from dedupe import decider
+
+    decider._image_part_data_url_cached.cache_clear()
+    img = tmp_path / "photo.jpg"
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(img, "JPEG")
+
+    first = decider.image_part(str(img))
+    second = decider.image_part(str(img))
+    assert first == second
+    assert decider._image_part_data_url_cached.cache_info().hits == 1
+
+    # Same-size, same-mtime in-place overwrite updates ctime_ns and must invalidate LRU.
+    raw = img.read_bytes()
+    st_before = img.stat()
+    img2 = tmp_path / "photo2.jpg"
+    Image.new("RGB", (64, 64), (200, 10, 10)).save(img2, "JPEG")
+    alt = img2.read_bytes()
+    if len(alt) < len(raw):
+        alt = alt + b"\x00" * (len(raw) - len(alt))
+    elif len(alt) > len(raw):
+        raw = raw + b"\x00" * (len(alt) - len(raw))
+        img.write_bytes(raw)
+        first = decider.image_part(str(img))
+        st_before = img.stat()
+    img.write_bytes(alt)
+    os.utime(img, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    third = decider.image_part(str(img))
+    assert third != first
+
+
+def test_decider_judge_reuses_http11_keep_alive_connection(tmp_path: Path) -> None:
+    """Happy-path requests keep the HTTP/1.1 connection open and reuse it without racing."""
+
+    class KeepAliveHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args) -> None:
+            pass
+
+        def _reply(self, payload: dict, status: int = 200) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self._reply({"status": "ready", "images": True})
+            elif self.path == "/v1/models":
+                self._reply({"data": [{"id": "pplx-decider-flash-v1.2"}]})
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self._reply({"answers": {"copy": {"type": "choice", "probabilities": {"same": 0.91}}}})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        a = _record(tmp_path / "a.jpg", (10, 20, 30))
+        b = _record(tmp_path / "b.jpg", (40, 50, 60))
+        c = _record(tmp_path / "c.jpg", (70, 80, 90))
+        with DeciderJudge(url=url, use_cache=False) as judge:
+            assert judge(a, b) == pytest.approx(0.91)
+            conn_after_first = judge._conn
+            assert conn_after_first is not None and conn_after_first.sock is not None
+            assert judge(a, c) == pytest.approx(0.91)
+            assert judge._conn is conn_after_first
+    finally:
+        server.shutdown()
+        server.server_close()

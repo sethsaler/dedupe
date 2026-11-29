@@ -1030,3 +1030,43 @@ def test_video_face_detection_cancels_and_aborts_on_timeout(
 
     with pytest.raises(InterruptedError, match="scan cancelled"):
         fd.analyze_face_count(record, DummyCounter(), cancelled=lambda: True)
+
+
+def test_opencv_cascade_short_circuits_flip_and_tiles_on_body_hit() -> None:
+    """A YOLOX body hit after upright YuNet misses skips mirrored and tiled face passes."""
+
+    class EmptyFace:
+        def setInputSize(self, _size):
+            return None
+
+        def detect(self, _frame):
+            return 1, None
+
+    class PositivePeopleScorer:
+        def score_rgb(self, _frame):
+            return 0.87
+
+    class FakeCV2:
+        COLOR_RGB2BGR = 1
+        INTER_AREA = 2
+
+        @staticmethod
+        def cvtColor(frame, _code):
+            return frame
+
+        @staticmethod
+        def resize(frame, _size, interpolation=None):
+            return frame
+
+        @staticmethod
+        def flip(_frame, _code):
+            raise AssertionError("flip pass must not run after YOLOX body hit")
+
+    detector = _OpenCVPersonDetector.__new__(_OpenCVPersonDetector)
+    detector.cv2 = FakeCV2()
+    detector.confidence = 0.25
+    detector.face = EmptyFace()
+    detector.people = PositivePeopleScorer()
+    detector.backend = "opencv_yunet_yolox"
+
+    assert detector.score(np.zeros((240, 320, 3), dtype=np.uint8)) == pytest.approx(0.87)

@@ -6,6 +6,7 @@ single decoder thread, with one-pass frame extraction and small frame size.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from bisect import bisect_right
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Sequence
@@ -48,9 +50,10 @@ VERIFY_DISTANCE_FACTOR = 2
 # Error-kind prefix; engine diagnostics classify on it.
 ERROR_VIDEO_FINGERPRINT_FAILED = "video fingerprint failed"
 MAX_FRAMES = 8  # enough signal; fewer seeks/decodes than 12
-# Sequential full-timeline decode is only faster than 8 keyframe seeks on short clips;
-# above 15s, 4K/60fps videos otherwise decode thousands of frames on 1 thread.
-SINGLE_PASS_MAX_DURATION = 15.0
+# Sequential full-timeline decode is only faster than 8 keyframe seeks on very
+# short clips (<= 5s, often a single GOP); above 5s, fast multi-input seeks
+# decode far fewer frames than a sequential pass.
+SINGLE_PASS_MAX_DURATION = 5.0
 # Cap simultaneous hardware-decoded inputs in one ffmpeg process so concurrent
 # workers do not exhaust Apple Silicon VideoToolbox decoder sessions.
 MAX_HWACCEL_MULTI_INPUTS = 4
@@ -67,6 +70,14 @@ HASH_FRAME_SIZE = 32
 CORES_PER_SOFTWARE_DECODE = 2
 MAX_SOFTWARE_DECODE_WORKERS = 6
 HASH_FRAME_FILTER = f"scale={HASH_FRAME_SIZE}:{HASH_FRAME_SIZE}:flags=lanczos,format=gray"
+# Full-range YUV444P produces a bit-identical Y plane to ``format=gray`` while
+# also carrying Cb/Cr chroma planes in the same decode pass (zero extra ffmpeg
+# spawn for chroma verification).
+HASH_FRAME_YUV_FILTER = (
+    f"scale={HASH_FRAME_SIZE}:{HASH_FRAME_SIZE}:flags=lanczos,format=yuvj444p"
+)
+_CHROMA_CACHE_PREFIX = "uv1:"
+_FFPROBE_CAP_ARGS: tuple[str, ...] = ("-analyzeduration", "2000000", "-probesize", "5000000")
 
 # Standard similarity quality / chroma / verification guards.
 MIN_FRAME_LUMA_STD = 5.0
@@ -86,9 +97,9 @@ AUDIO_MAX_LAG_SECONDS = 2.0
 
 _DECODE_LANE = threading.local()
 _VIDEO_FEATURE_CACHE_LIMIT = 4096
-_VIDEO_FEATURE_CACHE: OrderedDict[tuple[str, int, int | None], tuple[tuple[int, ...], bool]] = (
-    OrderedDict()
-)
+_VIDEO_FEATURE_CACHE: OrderedDict[
+    tuple[str, int, int | None, int | None, int | None], tuple[tuple[int, ...], bool, str | None]
+] = OrderedDict()
 _VIDEO_FEATURE_LOCK = threading.Lock()
 
 _REAL_SHUTIL_WHICH = shutil.which
@@ -133,15 +144,16 @@ _REAL_SUBPROCESS_RUN = subprocess.run
 
 @lru_cache(maxsize=1)
 def _hwaccel_args() -> tuple[str, ...]:
-    """Input-side ffmpeg args enabling hardware decode, or () when unsupported.
+    """Input-side ffmpeg args enabling hardware decode, or () when software-first.
 
-    On macOS, VideoToolbox offloads H.264/HEVC decoding to dedicated silicon —
-    much faster on high-resolution sources and it frees CPU for the image
-    hashing that now runs concurrently. H.264/HEVC decoder output is spec-exact,
-    so fingerprints match software-decoded values. Every caller retries without
-    these args on failure, and DEDUPE_DISABLE_HWACCEL=1 forces software decode.
+    On Apple Silicon, VideoToolbox session initialization and GPU-to-CPU pixel
+    buffer download make short sequential and multi-seek single-frame decodes
+    2.0–2.6× slower than NEON software libavcodec decode. Software decode is
+    therefore used by default; setting ``DEDUPE_ENABLE_HWACCEL=1`` (without
+    ``DEDUPE_DISABLE_HWACCEL``) opts back into VideoToolbox, and every caller
+    still retains automatic fallback to software decode on failure.
     """
-    if os.environ.get("DEDUPE_DISABLE_HWACCEL"):
+    if os.environ.get("DEDUPE_DISABLE_HWACCEL") or not os.environ.get("DEDUPE_ENABLE_HWACCEL"):
         return ()
     ffmpeg = _resolve_binary("ffmpeg")
     if sys.platform != "darwin" or not ffmpeg:
@@ -161,6 +173,121 @@ def _hwaccel_args() -> tuple[str, ...]:
     return ()
 
 
+def _parse_probe_positive_int(raw: object) -> int | None:
+    try:
+        value = int(str(raw))
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _parse_probe_video_stream(
+    data: dict,
+) -> tuple[float | None, int | None, int | None, str | None, int | None, bool | None]:
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    video_stream = next(
+        (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"),
+        None,
+    )
+    has_typed_streams = any(
+        isinstance(s, dict) and s.get("codec_type") is not None for s in streams
+    )
+    if video_stream is None and streams and not has_typed_streams:
+        video_stream = streams[0]
+    stream = video_stream or {}
+    # Container duration includes audio. A longer soundtrack must not make
+    # us seek beyond the end of an otherwise readable video stream.
+    duration = None
+    for raw in (stream.get("duration"), fmt.get("duration")):
+        try:
+            candidate = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(candidate) and candidate > 0:
+            duration = candidate
+            break
+    w = h = None
+    if stream:
+        w = stream.get("width")
+        h = stream.get("height")
+        w = int(w) if w else None
+        h = int(h) if h else None
+    rotation = 0
+    for side in stream.get("side_data_list") or []:
+        if isinstance(side, dict) and side.get("rotation") is not None:
+            try:
+                rotation = round(float(side["rotation"]))
+            except (TypeError, ValueError):
+                pass
+    if not rotation:
+        try:
+            rotation = round(float((stream.get("tags") or {}).get("rotate", 0)))
+        except (TypeError, ValueError):
+            rotation = 0
+    if rotation % 360 in (90, 270):
+        w, h = h, w
+    video_codec = stream.get("codec_name") or None
+    video_bitrate = _parse_probe_positive_int(stream.get("bit_rate") or fmt.get("bit_rate"))
+    has_audio = (
+        any(isinstance(s, dict) and s.get("codec_type") == "audio" for s in streams)
+        if has_typed_streams
+        else None
+    )
+    return duration, w, h, video_codec, video_bitrate, has_audio
+
+
+def _probe_video_metadata(
+    path: str | Path,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[float | None, int | None, int | None, str | None, int | None, bool | None]:
+    """Single ffprobe returning (duration, width, height, video_codec, video_bitrate, has_audio)."""
+    ffprobe = _resolve_binary("ffprobe")
+    if not ffprobe:
+        return None, None, None, None, None, None
+    cmd = [
+        ffprobe,
+        "-v",
+        "error",
+        *_FFPROBE_CAP_ARGS,
+        "-show_entries",
+        (
+            "format=duration,bit_rate:"
+            "stream=codec_type,codec_name,duration,width,height,bit_rate:"
+            "stream_tags=rotate:stream_side_data=rotation"
+        ),
+        "-of",
+        "json",
+        str(path),
+    ]
+    try:
+        if cancelled is not None:
+            result = _run_video_command(cmd, timeout=60, cancelled=cancelled)
+            stdout_text = (
+                result.stdout.decode("utf-8", errors="replace")
+                if isinstance(result.stdout, bytes)
+                else (result.stdout or "")
+            )
+        else:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            stdout_text = result.stdout or ""
+        if result.returncode != 0:
+            return None, None, None, None, None, None
+        data = json.loads(stdout_text or "{}")
+        return _parse_probe_video_stream(data)
+    except InterruptedError:
+        raise
+    except Exception:
+        return None, None, None, None, None, None
+
+
 def probe_video(
     path: str | Path,
     *,
@@ -174,6 +301,7 @@ def probe_video(
         ffprobe,
         "-v",
         "error",
+        *_FFPROBE_CAP_ARGS,
         "-select_streams",
         "v:0",
         "-show_entries",
@@ -202,44 +330,15 @@ def probe_video(
         if result.returncode != 0:
             return None, None, None
         data = json.loads(stdout_text or "{}")
-        streams = data.get("streams") or []
-        stream = streams[0] if streams else {}
-        # Container duration includes audio. A longer soundtrack must not make
-        # us seek beyond the end of an otherwise readable video stream.
-        duration = None
-        for raw in (stream.get("duration"), (data.get("format") or {}).get("duration")):
-            try:
-                candidate = float(raw)
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(candidate) and candidate > 0:
-                duration = candidate
-                break
-        w = h = None
-        if streams:
-            w = streams[0].get("width")
-            h = streams[0].get("height")
-            w = int(w) if w else None
-            h = int(h) if h else None
-        rotation = 0
-        for side in stream.get("side_data_list") or []:
-            if isinstance(side, dict) and side.get("rotation") is not None:
-                try:
-                    rotation = round(float(side["rotation"]))
-                except (TypeError, ValueError):
-                    pass
-        if not rotation:
-            try:
-                rotation = round(float((stream.get("tags") or {}).get("rotate", 0)))
-            except (TypeError, ValueError):
-                rotation = 0
-        if rotation % 360 in (90, 270):
-            w, h = h, w
+        duration, w, h, _codec, _bitrate, _has_audio = _parse_probe_video_stream(data)
         return duration, w, h
     except InterruptedError:
         raise
     except Exception:
         return None, None, None
+
+
+_ORIGINAL_PROBE_VIDEO = probe_video
 
 
 def probe_duration(path: str | Path) -> float | None:
@@ -419,7 +518,30 @@ def _extract_sequential_hash_frames_once(
     vf_prefix: str | None = None,
     timeout: float = 120,
 ) -> list[bytes]:
-    expected = HASH_FRAME_SIZE * HASH_FRAME_SIZE
+    y_frames, _uv = _extract_sequential_yuv_frames_once(
+        path,
+        timestamps,
+        hwaccel,
+        include_chroma=False,
+        cancelled=cancelled,
+        vf_prefix=vf_prefix,
+        timeout=timeout,
+    )
+    return y_frames
+
+
+def _extract_sequential_yuv_frames_once(
+    path: str | Path,
+    timestamps: list[float],
+    hwaccel: tuple[str, ...],
+    *,
+    include_chroma: bool = True,
+    cancelled: Callable[[], bool] | None = None,
+    vf_prefix: str | None = None,
+    timeout: float = 120,
+) -> tuple[list[bytes], list[bytes] | None]:
+    y_bytes = HASH_FRAME_SIZE * HASH_FRAME_SIZE
+    yuv_bytes = y_bytes * 3
     select_expr = "+".join(
         f"if(isnan(prev_pts)\\,gte(pts*TB\\,{t:.6f})\\,"
         f"lt(prev_pts*TB\\,{t:.6f})*gte(pts*TB\\,{t:.6f}))"
@@ -428,7 +550,7 @@ def _extract_sequential_hash_frames_once(
     filters = ["setpts=PTS-STARTPTS", f"select={select_expr}"]
     if vf_prefix:
         filters.append(vf_prefix)
-    filters.append(HASH_FRAME_FILTER)
+    filters.append(HASH_FRAME_YUV_FILTER if include_chroma else HASH_FRAME_FILTER)
     cmd = [
         _ffmpeg_bin(),
         "-nostdin",
@@ -453,12 +575,52 @@ def _extract_sequential_hash_frames_once(
         "pipe:1",
     ]
     result = _run_video_command(cmd, timeout=timeout, cancelled=cancelled)
-    if result.returncode != 0 or len(result.stdout) != len(timestamps) * expected:
-        return []
-    return [
-        result.stdout[index * expected : (index + 1) * expected]
-        for index in range(len(timestamps))
-    ]
+    if result.returncode != 0:
+        return [], None
+    n = len(timestamps)
+    out = result.stdout
+    if include_chroma and len(out) == n * yuv_bytes:
+        y_frames = [out[i * yuv_bytes : i * yuv_bytes + y_bytes] for i in range(n)]
+        uv_frames = [out[i * yuv_bytes + y_bytes : (i + 1) * yuv_bytes] for i in range(n)]
+        return y_frames, uv_frames
+    if len(out) == n * y_bytes:
+        return [out[i * y_bytes : (i + 1) * y_bytes] for i in range(n)], None
+    return [], None
+
+
+def _extract_sequential_yuv_frames(
+    path: str | Path,
+    timestamps: list[float],
+    *,
+    software: bool = False,
+    cancelled: Callable[[], bool] | None = None,
+    vf_prefix: str | None = None,
+    timeout: float = 120,
+) -> tuple[list[bytes], list[bytes] | None]:
+    """Decode once sequentially and return (y_frames, uv_frames) via yuvj444p."""
+    if not timestamps:
+        return [], None
+    hwaccel = () if software else _hwaccel_args()
+    y_frames, uv_frames = _extract_sequential_yuv_frames_once(
+        path,
+        timestamps,
+        hwaccel,
+        include_chroma=True,
+        cancelled=cancelled,
+        vf_prefix=vf_prefix,
+        timeout=timeout,
+    )
+    if not y_frames and hwaccel:
+        y_frames, uv_frames = _extract_sequential_yuv_frames_once(
+            path,
+            timestamps,
+            (),
+            include_chroma=True,
+            cancelled=cancelled,
+            vf_prefix=vf_prefix,
+            timeout=timeout,
+        )
+    return y_frames, uv_frames
 
 
 def _extract_unknown_duration_sequential_frames(
@@ -565,26 +727,83 @@ def _extract_hash_frames_once(
     cancelled: Callable[[], bool] | None = None,
     vf_prefix: str | None = None,
 ) -> list[bytes]:
-    expected = HASH_FRAME_SIZE * HASH_FRAME_SIZE
-    vf = f"{vf_prefix},{HASH_FRAME_FILTER}" if vf_prefix else HASH_FRAME_FILTER
+    y_frames, _uv = _extract_hash_yuv_frames_once(
+        path,
+        timestamps,
+        hwaccel,
+        include_chroma=False,
+        cancelled=cancelled,
+        vf_prefix=vf_prefix,
+    )
+    return y_frames
+
+
+def _extract_hash_yuv_frames_once(
+    path: str | Path,
+    timestamps: list[float],
+    hwaccel: tuple[str, ...],
+    *,
+    include_chroma: bool = True,
+    cancelled: Callable[[], bool] | None = None,
+    vf_prefix: str | None = None,
+) -> tuple[list[bytes], list[bytes] | None]:
+    y_bytes = HASH_FRAME_SIZE * HASH_FRAME_SIZE
+    yuv_bytes = y_bytes * 3
+    base_vf = HASH_FRAME_YUV_FILTER if include_chroma else HASH_FRAME_FILTER
+    vf = f"{vf_prefix},{base_vf}" if vf_prefix else base_vf
     if len(timestamps) == 1:
-        raw = _extract_hash_frame_once(
-            path, timestamps[0], hwaccel, cancelled=cancelled, vf_prefix=vf_prefix
-        )
-        return [raw] if raw is not None else []
+        if not include_chroma:
+            raw = _extract_hash_frame_once(
+                path, timestamps[0], hwaccel, cancelled=cancelled, vf_prefix=vf_prefix
+            )
+            return ([raw] if raw is not None else []), None
+        cmd = [
+            _ffmpeg_bin(),
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            *hwaccel,
+            "-ss",
+            f"{timestamps[0]:.6f}",
+            "-threads",
+            "1",
+            "-i",
+            str(path),
+            "-an",
+            "-sn",
+            "-vf",
+            vf,
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]
+        result = _run_video_command(cmd, timeout=25, cancelled=cancelled)
+        if result.returncode != 0:
+            return [], None
+        if len(result.stdout) == yuv_bytes:
+            return [result.stdout[:y_bytes]], [result.stdout[y_bytes:]]
+        if len(result.stdout) == y_bytes:
+            return [result.stdout], None
+        return [], None
     # Never attach VideoToolbox simultaneously to > MAX_HWACCEL_MULTI_INPUTS
     # parallel inputs inside a single ffmpeg invocation.
     effective_hwaccel = hwaccel if len(timestamps) <= MAX_HWACCEL_MULTI_INPUTS else ()
+    n = len(timestamps)
     cmd = [_ffmpeg_bin(), "-nostdin", "-hide_banner", "-loglevel", "error"]
     for timestamp in timestamps:
         cmd += [*effective_hwaccel, "-ss", f"{timestamp:.6f}", "-threads", "1", "-i", str(path)]
+    # ``vstack=inputs=N`` pulls one frame from every seek input concurrently
+    # (unlike ``concat``, which serializes inputs 0..N-1) while producing an
+    # identical row-major planar rawvideo layout on pipe:1.
     filter_parts = [
-        f"[{index}:v]{vf},setsar=1,trim=end_frame=1,setpts=N/TB[v{index}];"
-        for index in range(len(timestamps))
+        f"[{index}:v]{vf},setsar=1,trim=end_frame=1,setpts=PTS-STARTPTS[v{index}];"
+        for index in range(n)
     ]
     filter_parts.append(
-        "".join(f"[v{index}]" for index in range(len(timestamps)))
-        + f"concat=n={len(timestamps)}:v=1:a=0[out]"
+        "".join(f"[v{index}]" for index in range(n)) + f"vstack=inputs={n}[out]"
     )
     cmd += [
         "-filter_complex",
@@ -593,20 +812,99 @@ def _extract_hash_frames_once(
         "[out]",
         "-an",
         "-sn",
-        "-fps_mode",
-        "passthrough",
+        "-frames:v",
+        "1",
         "-f",
         "rawvideo",
         "pipe:1",
     ]
-    batch_timeout = min(120, max(30, 15 * len(timestamps)))
+    batch_timeout = min(120, max(30, 15 * n))
     result = _run_video_command(cmd, timeout=batch_timeout, cancelled=cancelled)
-    if result.returncode != 0 or len(result.stdout) != len(timestamps) * expected:
-        return []
-    return [
-        result.stdout[index * expected : (index + 1) * expected]
-        for index in range(len(timestamps))
-    ]
+    if result.returncode != 0:
+        return [], None
+    out = result.stdout
+    if include_chroma and len(out) == n * yuv_bytes:
+        # Planar yuvj444p stacked vertically: [N*Y][N*U][N*V].
+        y_block = n * y_bytes
+        u_offset = y_block
+        v_offset = 2 * y_block
+        y_frames = [out[i * y_bytes : (i + 1) * y_bytes] for i in range(n)]
+        uv_frames = [
+            out[u_offset + i * y_bytes : u_offset + (i + 1) * y_bytes]
+            + out[v_offset + i * y_bytes : v_offset + (i + 1) * y_bytes]
+            for i in range(n)
+        ]
+        return y_frames, uv_frames
+    if len(out) == n * y_bytes:
+        return [out[i * y_bytes : (i + 1) * y_bytes] for i in range(n)], None
+    return [], None
+
+
+def _extract_hash_yuv_frames(
+    path: str | Path,
+    timestamps: list[float],
+    *,
+    software: bool = False,
+    cancelled: Callable[[], bool] | None = None,
+    vf_prefix: str | None = None,
+) -> tuple[list[bytes], list[bytes] | None]:
+    """Fast-seek all timestamps in one ffmpeg process, returning (y_frames, uv_frames)."""
+    if not timestamps:
+        return [], None
+    hwaccel = () if software else _hwaccel_args()
+    if hwaccel and len(timestamps) > MAX_HWACCEL_MULTI_INPUTS:
+        y_all: list[bytes] = []
+        uv_all: list[bytes] = []
+        uv_ok = True
+        active_hwaccel: tuple[str, ...] = hwaccel
+        for start in range(0, len(timestamps), MAX_HWACCEL_MULTI_INPUTS):
+            if cancelled and cancelled():
+                raise InterruptedError("scan cancelled")
+            chunk = timestamps[start : start + MAX_HWACCEL_MULTI_INPUTS]
+            cy, cuv = _extract_hash_yuv_frames_once(
+                path,
+                chunk,
+                active_hwaccel,
+                include_chroma=True,
+                cancelled=cancelled,
+                vf_prefix=vf_prefix,
+            )
+            if not cy and active_hwaccel:
+                active_hwaccel = ()
+                cy, cuv = _extract_hash_yuv_frames_once(
+                    path,
+                    chunk,
+                    (),
+                    include_chroma=True,
+                    cancelled=cancelled,
+                    vf_prefix=vf_prefix,
+                )
+            if len(cy) != len(chunk):
+                return [], None
+            y_all.extend(cy)
+            if cuv is not None and len(cuv) == len(chunk):
+                uv_all.extend(cuv)
+            else:
+                uv_ok = False
+        return y_all, (uv_all if uv_ok else None)
+    y_frames, uv_frames = _extract_hash_yuv_frames_once(
+        path,
+        timestamps,
+        hwaccel,
+        include_chroma=True,
+        cancelled=cancelled,
+        vf_prefix=vf_prefix,
+    )
+    if not y_frames and hwaccel:
+        y_frames, uv_frames = _extract_hash_yuv_frames_once(
+            path,
+            timestamps,
+            (),
+            include_chroma=True,
+            cancelled=cancelled,
+            vf_prefix=vf_prefix,
+        )
+    return y_frames, uv_frames
 
 
 _ORIGINAL_EXTRACT_HASH_FRAMES_ONCE = _extract_hash_frames_once
@@ -619,19 +917,10 @@ def _extract_seek_frame_ppm(
     frame_width: int,
     cancelled: Callable[[], bool] | None = None,
 ) -> bytes | None:
-    """Fast-seek to one aspect-preserving frame and return it as PPM bytes.
-
-    Tries hardware decode when available, falling back to software decode.
-    """
-    hwaccel = _hwaccel_args()
-    raw = _extract_seek_frame_ppm_once(
-        path, timestamp, hwaccel, frame_width=frame_width, cancelled=cancelled
+    """Fast-seek to one aspect-preserving frame and return it as PPM bytes (software decode)."""
+    return _extract_seek_frame_ppm_once(
+        path, timestamp, (), frame_width=frame_width, cancelled=cancelled
     )
-    if raw is None and hwaccel:
-        raw = _extract_seek_frame_ppm_once(
-            path, timestamp, (), frame_width=frame_width, cancelled=cancelled
-        )
-    return raw
 
 
 def _extract_seek_frame_ppm_once(
@@ -685,26 +974,17 @@ def _extract_seek_frames_ppm(
     frame_width: int,
     cancelled: Callable[[], bool] | None = None,
 ) -> list[bytes]:
-    """Fast-seek every timestamp in a single ffmpeg process; PPM per frame.
+    """Fast-seek every timestamp in a single ffmpeg process; PPM per frame (software decode).
 
-    Same multi-input ``-ss`` pattern as :func:`_extract_hash_frames`: the file
-    is opened once per timestamp so each output keeps the exact input-side
-    seek of :func:`_extract_seek_frame_ppm`, with one process spawn instead of
-    one per frame. Tries hardware decode when available, falling back to
-    software decode. Returns ``[]`` when the pass is incomplete so the caller
-    can fall back to per-frame seeks.
+    Uses independent ``-map i:v`` outputs so ffmpeg decodes all seek inputs
+    concurrently without ``concat`` serialization. Returns ``[]`` when the pass
+    is incomplete so the caller can fall back to per-frame seeks.
     """
     if not timestamps:
         return []
-    hwaccel = _hwaccel_args()
-    frames = _extract_seek_frames_ppm_once(
-        path, timestamps, hwaccel, frame_width=frame_width, cancelled=cancelled
+    return _extract_seek_frames_ppm_once(
+        path, timestamps, (), frame_width=frame_width, cancelled=cancelled
     )
-    if not frames and hwaccel:
-        frames = _extract_seek_frames_ppm_once(
-            path, timestamps, (), frame_width=frame_width, cancelled=cancelled
-        )
-    return frames
 
 
 def _extract_seek_frames_ppm_once(
@@ -760,16 +1040,240 @@ def _extract_seek_frames_ppm_once(
         return frames
 
 
+def _ppm_to_rgb_array(ppm: bytes):
+    """Parse a binary ``P6`` PPM buffer directly into a contiguous uint8 RGB array.
+
+    Falls back to Pillow for non-P6 or unusual headers.
+    """
+    import numpy as np
+
+    if ppm.startswith(b"P6"):
+        pos = 2
+        total = len(ppm)
+        ws = b" \t\r\n"
+        tokens: list[int] = []
+        while len(tokens) < 3 and pos < total:
+            while pos < total and ppm[pos : pos + 1] in ws:
+                pos += 1
+            if pos < total and ppm[pos : pos + 1] == b"#":
+                nl = ppm.find(b"\n", pos)
+                pos = total if nl == -1 else nl + 1
+                continue
+            start = pos
+            while pos < total and ppm[pos : pos + 1] not in ws and ppm[pos : pos + 1] != b"#":
+                pos += 1
+            if pos == start:
+                break
+            try:
+                tokens.append(int(ppm[start:pos]))
+            except ValueError:
+                break
+        if len(tokens) == 3 and pos < total and ppm[pos : pos + 1] in ws:
+            w, h, maxval = tokens
+            pos += 1  # single whitespace byte before raster payload
+            need = w * h * 3
+            if w > 0 and h > 0 and maxval == 255 and pos + need <= total:
+                return np.frombuffer(ppm, dtype=np.uint8, count=need, offset=pos).reshape(
+                    (h, w, 3)
+                )
+
+    from io import BytesIO
+
+    from PIL import Image
+
+    with Image.open(BytesIO(ppm)) as image:
+        return np.asarray(image.convert("RGB"))
+
+
 @dataclass(frozen=True)
 class _VideoFeatures:
-    """In-scan secondary hashes and quality metrics derived from 32×32 frames."""
+    """In-scan secondary hashes, quality metrics, and compact chroma derived from 32×32 frames."""
 
     flipped_hashes: tuple[int, ...] | None = None
-    informative: bool = True
+    informative: bool | None = None
+    chroma: str | None = None
     cropped_hashes: tuple[int, ...] | None = None
     cropped_flipped_hashes: tuple[int, ...] | None = None
     cropped_informative: bool = True
     crop_vf: str | None = None
+
+
+def _parse_flipped_fingerprint(value: object) -> tuple[int, ...] | None:
+    """Parse cached ``video_flipped_fingerprint`` from list[str] or serialized string."""
+    if not value:
+        return None
+    parts: Sequence[object]
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if stripped.startswith("["):
+            try:
+                decoded = json.loads(stripped)
+            except ValueError:
+                return None
+            if not isinstance(decoded, list):
+                return None
+            parts = decoded
+        else:
+            raw = stripped[3:] if stripped.startswith(("v2:", "v3:")) else stripped
+            parts = raw.split(",")
+    elif isinstance(value, (list, tuple)):
+        parts = value
+    else:
+        return None
+    if not parts:
+        return None
+    out: list[int] = []
+    for part in parts:
+        if not isinstance(part, str) or len(part) != 16:
+            return None
+        try:
+            out.append(int(part, 16))
+        except ValueError:
+            return None
+    return tuple(out)
+
+
+def _format_flipped_fingerprint(hashes: tuple[int, ...]) -> list[str]:
+    return [f"{hv:016x}" for hv in hashes]
+
+
+def _encode_chroma_frames(uv_frames: Sequence[bytes] | None) -> str | None:
+    """Encode 3 representative 32×32 (U, V) chroma planes as a compact cache string."""
+    if not uv_frames:
+        return None
+    expected_uv = 2 * HASH_FRAME_SIZE * HASH_FRAME_SIZE
+    n = len(uv_frames)
+    if n >= 7:
+        indices = (1, 4, 6)
+    elif n >= 3:
+        indices = (0, n // 2, n - 1)
+    else:
+        indices = (0,)
+    chunks: list[bytes] = []
+    for idx in indices:
+        buf = uv_frames[idx]
+        if len(buf) != expected_uv:
+            return None
+        chunks.append(buf)
+    compressed = zlib.compress(b"".join(chunks), level=6)
+    return _CHROMA_CACHE_PREFIX + base64.b64encode(compressed).decode("ascii")
+
+
+def _decode_chroma_frames(encoded: str | None) -> list[tuple] | None:
+    """Decode compact ``video_chroma`` into ``[(u_32x32, v_32x32), ...]`` uint8 arrays."""
+    if not encoded or not isinstance(encoded, str) or not encoded.startswith(_CHROMA_CACHE_PREFIX):
+        return None
+    import numpy as np
+
+    try:
+        raw = zlib.decompress(base64.b64decode(encoded[len(_CHROMA_CACHE_PREFIX) :]))
+    except (ValueError, zlib.error):
+        return None
+    plane = HASH_FRAME_SIZE * HASH_FRAME_SIZE
+    frame_bytes = 2 * plane
+    if not raw or len(raw) % frame_bytes != 0:
+        return None
+    count = len(raw) // frame_bytes
+    frames: list[tuple] = []
+    for idx in range(count):
+        base = idx * frame_bytes
+        u = np.frombuffer(raw, dtype=np.uint8, count=plane, offset=base).reshape(
+            HASH_FRAME_SIZE, HASH_FRAME_SIZE
+        )
+        v = np.frombuffer(raw, dtype=np.uint8, count=plane, offset=base + plane).reshape(
+            HASH_FRAME_SIZE, HASH_FRAME_SIZE
+        )
+        frames.append((u, v))
+    return frames
+
+
+def _chroma_uv_agrees(
+    uv_a: list[tuple],
+    uv_b: list[tuple],
+    *,
+    flip_b: bool = False,
+) -> bool | None:
+    """Compare decoded BT.601 full-range (U, V) chroma planes with exact RGB-equivalent thresholds."""
+    import numpy as np
+
+    if not uv_a or not uv_b or len(uv_a) != len(uv_b):
+        return None
+    mads: list[float] = []
+    shifts: list[float] = []
+    for (ua, va), (ub, vb) in zip(uv_a, uv_b, strict=True):
+        if flip_b:
+            ub = ub[:, ::-1]
+            vb = vb[:, ::-1]
+        # Full-range BT.601: U = 128 + 0.56433*(B-Y), V = 128 + 0.71327*(R-Y).
+        cba = (ua.astype(np.float32) - 128.0) * 1.772
+        cra = (va.astype(np.float32) - 128.0) * 1.402
+        cbb = (ub.astype(np.float32) - 128.0) * 1.772
+        crb = (vb.astype(np.float32) - 128.0) * 1.402
+        mono_a = max(abs(float(cba.mean())), abs(float(cra.mean()))) < 6.0 and max(
+            float(cba.std()), float(cra.std())
+        ) < 6.0
+        mono_b = max(abs(float(cbb.mean())), abs(float(crb.mean()))) < 6.0 and max(
+            float(cbb.std()), float(crb.std())
+        ) < 6.0
+        if mono_a or mono_b:
+            continue
+        mads.append(max(float(np.abs(cba - cbb).mean()), float(np.abs(cra - crb).mean())))
+        shifts.append(
+            max(
+                abs(float(cba.mean() - cbb.mean())),
+                abs(float(cra.mean() - crb.mean())),
+            )
+        )
+    if not mads:
+        return True
+    return (sum(mads) / len(mads)) <= MAX_CHROMA_MAD and (
+        sum(shifts) / len(shifts)
+    ) <= MAX_CHROMA_SHIFT
+
+
+def _get_record_video_features(
+    record: FileRecord,
+) -> tuple[tuple[int, ...] | None, bool | None, str | None]:
+    flipped = _parse_flipped_fingerprint(getattr(record, "video_flipped_fingerprint", None))
+    raw_inf = getattr(record, "video_informative", None)
+    informative = None if raw_inf is None else bool(raw_inf)
+    raw_chroma = getattr(record, "video_chroma", None)
+    chroma = raw_chroma if isinstance(raw_chroma, str) and raw_chroma else None
+    return flipped, informative, chroma
+
+
+_VIDEO_FEATURE_ATTRS: tuple[str, str, str] = (
+    "video_flipped_fingerprint",
+    "video_informative",
+    "video_chroma",
+)
+
+
+def _set_record_video_features(
+    record: FileRecord,
+    *,
+    flipped_hashes: tuple[int, ...] | None,
+    informative: bool | None,
+    chroma: str | None,
+) -> None:
+    updates = (
+        (
+            _VIDEO_FEATURE_ATTRS[0],
+            _format_flipped_fingerprint(flipped_hashes) if flipped_hashes else None,
+        ),
+        (_VIDEO_FEATURE_ATTRS[1], bool(informative) if informative is not None else None),
+        (_VIDEO_FEATURE_ATTRS[2], chroma),
+    )
+    for attr, value in updates:
+        if value is not None:
+            setattr(record, attr, value)
+
+
+def _clear_record_video_features(record: FileRecord) -> None:
+    for attr in _VIDEO_FEATURE_ATTRS:
+        setattr(record, attr, None)
 
 
 @lru_cache(maxsize=1)
@@ -858,11 +1362,13 @@ def _analyze_raw_frames(
     return hashes, flipped_hashes, informative
 
 
-def _feature_cache_key(record: FileRecord) -> tuple[str, int, int | None]:
-    return (record.path, int(record.size), record.mtime_ns)
+def _feature_cache_key(record: FileRecord) -> tuple[str, int, int | None, int | None, int | None]:
+    return (record.path, int(record.size), record.mtime_ns, record.ctime_ns, record.inode)
 
 
-def _cached_video_features_get(record: FileRecord) -> tuple[tuple[int, ...], bool] | None:
+def _cached_video_features_get(
+    record: FileRecord,
+) -> tuple[tuple[int, ...], bool, str | None] | None:
     key = _feature_cache_key(record)
     with _VIDEO_FEATURE_LOCK:
         value = _VIDEO_FEATURE_CACHE.get(key)
@@ -872,11 +1378,14 @@ def _cached_video_features_get(record: FileRecord) -> tuple[tuple[int, ...], boo
 
 
 def _cached_video_features_put(
-    record: FileRecord, flipped_hashes: tuple[int, ...], informative: bool
+    record: FileRecord,
+    flipped_hashes: tuple[int, ...],
+    informative: bool,
+    chroma: str | None = None,
 ) -> None:
     key = _feature_cache_key(record)
     with _VIDEO_FEATURE_LOCK:
-        _VIDEO_FEATURE_CACHE[key] = (flipped_hashes, informative)
+        _VIDEO_FEATURE_CACHE[key] = (flipped_hashes, informative, chroma)
         _VIDEO_FEATURE_CACHE.move_to_end(key)
         while len(_VIDEO_FEATURE_CACHE) > _VIDEO_FEATURE_CACHE_LIMIT:
             _VIDEO_FEATURE_CACHE.popitem(last=False)
@@ -888,7 +1397,18 @@ def _compute_video_fingerprint_with_frames(
     on_frame: Callable[[int, int], None] | None = None,
     software: bool = False,
     cancelled: Callable[[], bool] | None = None,
-) -> tuple[str | None, int | None, int | None, float | None, list[bytes] | None]:
+    known_duration: float | None = None,
+    known_width: int | None = None,
+    known_height: int | None = None,
+) -> tuple[
+    str | None,
+    int | None,
+    int | None,
+    float | None,
+    list[bytes] | None,
+    list[bytes] | None,
+    tuple[str | None, int | None, bool | None],
+]:
     if not ffmpeg_available():
         raise RuntimeError("ffmpeg/ffprobe not available")
     if cancelled and cancelled():
@@ -897,28 +1417,43 @@ def _compute_video_fingerprint_with_frames(
     from PIL import Image
 
     path = Path(path)
-    duration, width, height = (
-        probe_video(path, cancelled=cancelled) if cancelled is not None else probe_video(path)
-    )
+    video_codec: str | None = None
+    video_bitrate: int | None = None
+    has_audio: bool | None = None
+    if (
+        known_duration is not None
+        and math.isfinite(known_duration)
+        and known_duration > 0
+        and known_width
+        and known_height
+    ):
+        duration, width, height = float(known_duration), int(known_width), int(known_height)
+    elif probe_video is _ORIGINAL_PROBE_VIDEO:
+        duration, width, height, video_codec, video_bitrate, has_audio = _probe_video_metadata(
+            path, cancelled=cancelled
+        )
+    else:
+        duration, width, height = (
+            probe_video(path, cancelled=cancelled) if cancelled is not None else probe_video(path)
+        )
+    stream_meta = (video_codec, video_bitrate, has_audio)
 
     if duration is not None and duration > 0:
         timestamps = _sample_timestamps(duration)
         raw_frames: list[bytes] = []
+        uv_frames: list[bytes] | None = None
         if duration <= SINGLE_PASS_MAX_DURATION:
-            raw_frames = _extract_sequential_hash_frames(
+            raw_frames, uv_frames = _extract_sequential_yuv_frames(
                 path, timestamps, software=software, cancelled=cancelled
             )
         if len(raw_frames) != len(timestamps):
-            raw_frames = (
-                _extract_hash_frames(
-                    path, timestamps, software=software, cancelled=cancelled
-                )
-                if cancelled is not None
-                else _extract_hash_frames(path, timestamps, software=software)
+            raw_frames, uv_frames = _extract_hash_yuv_frames(
+                path, timestamps, software=software, cancelled=cancelled
             )
         if len(raw_frames) != len(timestamps):
             # Per-frame fallback for inputs the single-pass and batched passes cannot satisfy.
             raw_frames = []
+            uv_frames = None
             consecutive_timeouts = 0
             for timestamp in timestamps:
                 if cancelled and cancelled():
@@ -932,10 +1467,10 @@ def _compute_video_fingerprint_with_frames(
                 except (TimeoutError, subprocess.TimeoutExpired):
                     consecutive_timeouts += 1
                     if consecutive_timeouts >= MAX_CONSECUTIVE_SEEK_TIMEOUTS:
-                        return None, width, height, duration, None
-                    return None, width, height, duration, None
+                        return None, width, height, duration, None, None, stream_meta
+                    return None, width, height, duration, None, None, stream_meta
                 if raw is None:
-                    return None, width, height, duration, None
+                    return None, width, height, duration, None, None, stream_meta
                 consecutive_timeouts = 0
                 raw_frames.append(raw)
         hashes = _phash_raw_frames_batch(raw_frames)
@@ -948,6 +1483,8 @@ def _compute_video_fingerprint_with_frames(
             height,
             duration,
             raw_frames,
+            uv_frames,
+            stream_meta,
         )
 
     # Rare fallback for containers whose duration cannot be probed. Try the
@@ -966,6 +1503,8 @@ def _compute_video_fingerprint_with_frames(
             height,
             duration,
             raw_frames,
+            None,
+            stream_meta,
         )
 
     with tempfile.TemporaryDirectory(prefix="dedupe-vid-") as tmp:
@@ -975,7 +1514,7 @@ def _compute_video_fingerprint_with_frames(
             else _extract_frames(path, Path(tmp), duration=duration)
         )
         if not frames:
-            return None, width, height, duration, None
+            return None, width, height, duration, None, None, stream_meta
 
         hashes_list: list[int] = []
         fallback_raw: list[bytes] = []
@@ -993,13 +1532,13 @@ def _compute_video_fingerprint_with_frames(
             except Exception:
                 # Dropping a frame would shift the remaining sample positions
                 # and allow an incomplete fingerprint to stand for the video.
-                return None, width, height, duration, None
+                return None, width, height, duration, None, None, stream_meta
             else:
                 if on_frame:
                     on_frame(idx + 1, len(frames))
 
         if not hashes_list:
-            return None, width, height, duration, None
+            return None, width, height, duration, None, None, stream_meta
 
         return (
             "v3:" + ",".join(f"{frame_hash:016x}" for frame_hash in hashes_list),
@@ -1007,6 +1546,8 @@ def _compute_video_fingerprint_with_frames(
             height,
             duration,
             fallback_raw,
+            None,
+            stream_meta,
         )
 
 
@@ -1024,7 +1565,7 @@ def compute_video_fingerprint(
     ``software`` decodes the sampled frames on the CPU without trying the
     hardware decoder first.
     """
-    fp, width, height, duration, _raw_frames = _compute_video_fingerprint_with_frames(
+    fp, width, height, duration, _raw_frames, _uv, _meta = _compute_video_fingerprint_with_frames(
         path, on_frame=on_frame, software=software, cancelled=cancelled
     )
     return fp, width, height, duration
@@ -1090,15 +1631,38 @@ def _video_fingerprint_job(
     on_frame: Callable[[int, int], None] | None = None,
     software: bool = False,
     cancelled: Callable[[], bool] | None = None,
-) -> tuple[str, str | None, int | None, int | None, float | None, str | None, list[bytes] | None]:
-    """Worker: (path, fingerprint, width, height, duration, error, raw_frames)."""
+    known_duration: float | None = None,
+    known_width: int | None = None,
+    known_height: int | None = None,
+) -> tuple[
+    str,
+    str | None,
+    int | None,
+    int | None,
+    float | None,
+    str | None,
+    tuple[tuple[int, ...], bool, str | None] | None,
+    tuple[str | None, int | None, bool | None],
+]:
+    """Worker: (path, fingerprint, width, height, duration, error, features, stream_meta)."""
+    empty_meta = (None, None, None)
     try:
         if compute_video_fingerprint is _ORIGINAL_COMPUTE_VIDEO_FINGERPRINT:
-            fp, w, h, dur, raw_frames = _compute_video_fingerprint_with_frames(
-                path, on_frame=on_frame, software=software, cancelled=cancelled
+            fp, w, h, dur, raw_frames, uv_frames, stream_meta = (
+                _compute_video_fingerprint_with_frames(
+                    path,
+                    on_frame=on_frame,
+                    software=software,
+                    cancelled=cancelled,
+                    known_duration=known_duration,
+                    known_width=known_width,
+                    known_height=known_height,
+                )
             )
         else:
             raw_frames = None
+            uv_frames = None
+            stream_meta = empty_meta
             if cancelled is not None:
                 try:
                     fp, w, h, dur = compute_video_fingerprint(
@@ -1121,28 +1685,45 @@ def _video_fingerprint_job(
                 dur,
                 f"{ERROR_VIDEO_FINGERPRINT_FAILED}: incomplete frames",
                 None,
+                stream_meta,
             )
-        return path, fp, w, h, dur, None, raw_frames
+        computed_features: tuple[tuple[int, ...], bool, str | None] | None = None
+        if raw_frames:
+            primary = _fingerprint_hashes(fp)
+            _hs, flipped_hashes, informative = _analyze_raw_frames(
+                raw_frames,
+                primary_hashes=primary if len(primary) == len(raw_frames) else None,
+            )
+            chroma = _encode_chroma_frames(uv_frames)
+            computed_features = (flipped_hashes, informative, chroma)
+        return path, fp, w, h, dur, None, computed_features, stream_meta
     except InterruptedError:
         raise
     except Exception as exc:
-        return path, None, None, None, None, f"{ERROR_VIDEO_FINGERPRINT_FAILED}: {exc}", None
+        return (
+            path,
+            None,
+            None,
+            None,
+            None,
+            f"{ERROR_VIDEO_FINGERPRINT_FAILED}: {exc}",
+            None,
+            empty_meta,
+        )
 
 
 def _software_decode_workers(
     video_workers: int, *, requested_workers: int | None = None
 ) -> int:
-    """Extra fingerprint jobs that decode on the CPU beside the hardware ones.
+    """Extra fingerprint jobs that decode on the CPU beside hardware-decode ones.
 
-    The hardware decoder is one shared device: past a few jobs it is the
-    limit and more of them wait on it. Software decoding draws on CPU cores
-    instead, so a few such jobs add throughput the hardware lane cannot, and
-    they produce the same fingerprints. Each costs several cores, so they
-    are added only on machines with cores to spare, and only when the
-    hardware lane is already at its cap — a lower worker setting is a
-    request for a lighter scan.
+    When hardware decoding is active, the hardware decoder is one shared device
+    capped at ``DEFAULT_VIDEO_WORKERS_CAP``; adding software lanes lets spare
+    CPU cores keep throughput high even when mixed-stage budgeting gives the
+    video stage fewer than ``DEFAULT_VIDEO_WORKERS_CAP`` hardware slots. A
+    single-worker request (``video_workers <= 1``) stays strictly serial.
     """
-    if video_workers < DEFAULT_VIDEO_WORKERS_CAP or not _hwaccel_args():
+    if video_workers <= 1 or not _hwaccel_args():
         return 0
     spare_cores = max(0, (os.cpu_count() or 1) - video_workers)
     if requested_workers is not None and requested_workers > DEFAULT_WORKERS_CAP:
@@ -1161,7 +1742,38 @@ def _run_on_video_lanes(
     progress: Callable[[int, int], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> list[R]:
-    """Run ``items`` across the hardware lane plus any spare-core software lanes."""
+    """Run ``items`` across the software-first pool or HW + spare-core SW lanes."""
+    if not _hwaccel_args():
+        # Software-first mode has no shared hardware decoder bottleneck; honor
+        # serial workers=1 strictly, and on multi-core hosts scale past the
+        # legacy 4-job hardware cap (which engine.py passes by default).
+        total_workers = resolve_workers(workers)
+        if workers is not None and workers >= 2:
+            spare_cores = max(0, (os.cpu_count() or 1) - total_workers)
+            extra = min(MAX_SOFTWARE_DECODE_WORKERS, spare_cores // CORES_PER_SOFTWARE_DECODE)
+            if total_workers <= DEFAULT_VIDEO_WORKERS_CAP and extra > 0:
+                total_workers = min(
+                    max(DEFAULT_WORKERS_CAP, total_workers),
+                    total_workers + extra,
+                )
+
+        def sw_wrapped(item: T) -> R:
+            prev = getattr(_DECODE_LANE, "software", False)
+            _DECODE_LANE.software = True
+            try:
+                return fn(item)
+            finally:
+                _DECODE_LANE.software = prev
+
+        return map_parallel(
+            sw_wrapped,
+            items,
+            workers=total_workers,
+            backend="thread",
+            progress=progress,
+            cancelled=cancelled,
+        )
+
     hw_workers = resolve_workers(workers, cap=DEFAULT_VIDEO_WORKERS_CAP)
     sw_workers = _software_decode_workers(hw_workers, requested_workers=workers)
     total_workers = hw_workers + sw_workers
@@ -1196,7 +1808,7 @@ def _run_on_video_lanes(
 
 
 def _copy_video_fingerprint(donor: FileRecord, target: FileRecord) -> None:
-    """Copy a resolved video fingerprint and stream metadata onto an exact sibling."""
+    """Copy a resolved video fingerprint, features, and stream metadata onto an exact sibling."""
     target.video_fingerprint = donor.video_fingerprint
     if donor.width:
         target.width = donor.width
@@ -1204,6 +1816,19 @@ def _copy_video_fingerprint(donor: FileRecord, target: FileRecord) -> None:
         target.height = donor.height
     if donor.duration is not None:
         target.duration = donor.duration
+    if donor.video_codec and not target.video_codec:
+        target.video_codec = donor.video_codec
+    if donor.video_bitrate is not None and target.video_bitrate is None:
+        target.video_bitrate = donor.video_bitrate
+    if donor.has_audio is not None and target.has_audio is None:
+        target.has_audio = donor.has_audio
+    donor_flipped, donor_inf, donor_chroma = _get_record_video_features(donor)
+    _set_record_video_features(
+        target,
+        flipped_hashes=donor_flipped,
+        informative=donor_inf,
+        chroma=donor_chroma,
+    )
 
 
 def _safe_partial_hash(path: str) -> tuple[str, str | None]:
@@ -1292,10 +1917,20 @@ def _extract_cropped_roi_features(
 def _ensure_cached_record_features(
     record: FileRecord,
     cancelled: Callable[[], bool] | None,
-) -> tuple[tuple[int, ...], bool] | None:
-    """Lazily compute and cache flipped hashes + informativeness for an existing file."""
+) -> tuple[tuple[int, ...], bool, str | None] | None:
+    """Lazily compute and cache flipped hashes, informativeness, and chroma for an existing file."""
+    rec_flipped, rec_inf, rec_chroma = _get_record_video_features(record)
+    if rec_flipped is not None and rec_inf is not None and rec_chroma is not None:
+        _cached_video_features_put(record, rec_flipped, rec_inf, rec_chroma)
+        return rec_flipped, rec_inf, rec_chroma
     cached = _cached_video_features_get(record)
     if cached is not None:
+        _set_record_video_features(
+            record,
+            flipped_hashes=cached[0],
+            informative=cached[1],
+            chroma=cached[2],
+        )
         return cached
     if not Path(record.path).is_file():
         return None
@@ -1304,12 +1939,15 @@ def _ensure_cached_record_features(
         return None
     timestamps = _sample_timestamps(float(duration))
     raw_frames: list[bytes] = []
+    uv_frames: list[bytes] | None = None
     if duration <= SINGLE_PASS_MAX_DURATION:
-        raw_frames = _extract_sequential_hash_frames(
+        raw_frames, uv_frames = _extract_sequential_yuv_frames(
             record.path, timestamps, cancelled=cancelled
         )
     if len(raw_frames) != len(timestamps):
-        raw_frames = _extract_hash_frames(record.path, timestamps, cancelled=cancelled)
+        raw_frames, uv_frames = _extract_hash_yuv_frames(
+            record.path, timestamps, cancelled=cancelled
+        )
     if len(raw_frames) != len(timestamps):
         return None
     primary = _fingerprint_hashes(record.video_fingerprint or "")
@@ -1317,8 +1955,15 @@ def _ensure_cached_record_features(
         raw_frames,
         primary_hashes=primary if len(primary) == len(raw_frames) else None,
     )
-    _cached_video_features_put(record, flipped_hashes, informative)
-    return flipped_hashes, informative
+    chroma = _encode_chroma_frames(uv_frames)
+    _set_record_video_features(
+        record,
+        flipped_hashes=flipped_hashes,
+        informative=informative,
+        chroma=chroma,
+    )
+    _cached_video_features_put(record, flipped_hashes, informative, chroma)
+    return flipped_hashes, informative, chroma
 
 
 class _RgbThumbCache:
@@ -1449,16 +2094,39 @@ def _video_chroma_agrees(
     crop_b: str | None = None,
     times_a: list[float] | None = None,
     times_b: list[float] | None = None,
+    chroma_a: str | None = None,
+    chroma_b: str | None = None,
     rgb_cache: _RgbThumbCache | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> bool:
-    """Verify sampled RGB color balance/chroma agrees between two real videos."""
+    """Verify sampled color balance/chroma agrees between two real videos."""
     import numpy as np
 
     if not Path(a.path).is_file() or not Path(b.path).is_file():
         return True
     if not ffmpeg_available():
         return True
+
+    # Fast path: reuse compact 32×32 YUV444P chroma captured during fingerprinting
+    # (or hydrated from SQLite) when no custom times/crops are requested.
+    if times_a is None and times_b is None and crop_a is None and crop_b is None:
+        enc_a = chroma_a or getattr(a, "video_chroma", None)
+        enc_b = chroma_b or getattr(b, "video_chroma", None)
+        if enc_a is None:
+            cached_a = _cached_video_features_get(a)
+            if cached_a is not None:
+                enc_a = cached_a[2]
+        if enc_b is None:
+            cached_b = _cached_video_features_get(b)
+            if cached_b is not None:
+                enc_b = cached_b[2]
+        if enc_a and enc_b:
+            uv_a = _decode_chroma_frames(enc_a)
+            uv_b = _decode_chroma_frames(enc_b)
+            if uv_a is not None and uv_b is not None:
+                verdict = _chroma_uv_agrees(uv_a, uv_b, flip_b=flip_b)
+                if verdict is not None:
+                    return verdict
 
     def _default_times(rec: FileRecord) -> list[float]:
         dur = float(rec.duration or 0.0)
@@ -2247,6 +2915,7 @@ def find_similar_video_groups(
             # A failed upgrade must never leave a legacy fingerprint eligible
             # for clustering or persistence back into the cache.
             record.video_fingerprint = None
+            _clear_record_video_features(record)
 
         need_paths = {r.path for r in need}
         donors_by_size_sha: dict[tuple[int, str], FileRecord] = {}
@@ -2282,12 +2951,21 @@ def find_similar_video_groups(
         def _apply_fingerprint_results(
             targets: list[FileRecord],
             results: list[
-                tuple[str, str | None, int | None, int | None, float | None, str | None, list[bytes] | None]
+                tuple[
+                    str,
+                    str | None,
+                    int | None,
+                    int | None,
+                    float | None,
+                    str | None,
+                    tuple[tuple[int, ...], bool, str | None] | None,
+                    tuple[str | None, int | None, bool | None],
+                ]
             ],
         ) -> None:
             nonlocal videos_done
             by_path = {r.path: r for r in targets}
-            for path, fp, w, h, dur, err, raw_frames in results:
+            for path, fp, w, h, dur, err, computed_features, stream_meta in results:
                 rec = by_path[path]
                 if err:
                     rec.error = err
@@ -2299,16 +2977,26 @@ def find_similar_video_groups(
                         rec.height = h
                     if dur is not None:
                         rec.duration = dur
-                    if raw_frames:
-                        primary = _fingerprint_hashes(fp or "")
-                        _hs, flipped_hashes, informative = _analyze_raw_frames(
-                            raw_frames,
-                            primary_hashes=primary if len(primary) == len(raw_frames) else None,
+                    codec, bitrate, has_audio = stream_meta
+                    if codec and not rec.video_codec:
+                        rec.video_codec = codec
+                    if bitrate is not None and rec.video_bitrate is None:
+                        rec.video_bitrate = bitrate
+                    if has_audio is not None and rec.has_audio is None:
+                        rec.has_audio = has_audio
+                    if computed_features is not None:
+                        flipped_hashes, informative, chroma = computed_features
+                        _set_record_video_features(
+                            rec,
+                            flipped_hashes=flipped_hashes,
+                            informative=informative,
+                            chroma=chroma,
                         )
-                        _cached_video_features_put(rec, flipped_hashes, informative)
+                        _cached_video_features_put(rec, flipped_hashes, informative, chroma)
                         raw_features_by_path[rec.path] = _VideoFeatures(
                             flipped_hashes=flipped_hashes,
                             informative=informative,
+                            chroma=chroma,
                         )
                 videos_done += 1
                 if progress:
@@ -2318,13 +3006,16 @@ def find_similar_video_groups(
             if not targets:
                 return
             results = _run_on_video_lanes(
-                lambda path: _video_fingerprint_job(
-                    path,
+                lambda rec: _video_fingerprint_job(
+                    rec.path,
                     on_frame=on_frame,
                     software=bool(getattr(_DECODE_LANE, "software", False)),
                     cancelled=cancelled,
+                    known_duration=rec.duration,
+                    known_width=rec.width,
+                    known_height=rec.height,
                 ),
-                [r.path for r in targets],
+                targets,
                 workers=workers,
                 cancelled=cancelled,
             )
@@ -2477,16 +3168,28 @@ def find_similar_video_groups(
         return []
 
     # Populate secondary cropped-ROI hashes for records with border_crop set,
-    # and attach any cached in-process flipped/informativeness features.
+    # and attach any persisted or in-process flipped/informativeness/chroma features.
     features: list[_VideoFeatures | None] = []
     crop_jobs: list[tuple[int, FileRecord, str]] = []
     for idx, rec in enumerate(hashed):
         feat = raw_features_by_path.get(rec.path)
         if feat is None:
+            rec_flipped, rec_inf, rec_chroma = _get_record_video_features(rec)
             cached_feat = _cached_video_features_get(rec)
-            if cached_feat is not None:
+            flipped_h = rec_flipped if rec_flipped is not None else (
+                cached_feat[0] if cached_feat is not None else None
+            )
+            inf = rec_inf if rec_inf is not None else (
+                cached_feat[1] if cached_feat is not None else None
+            )
+            chroma = rec_chroma if rec_chroma is not None else (
+                cached_feat[2] if cached_feat is not None else None
+            )
+            if flipped_h is not None or inf is not None or chroma is not None:
                 feat = _VideoFeatures(
-                    flipped_hashes=cached_feat[0], informative=cached_feat[1]
+                    flipped_hashes=flipped_h,
+                    informative=inf,
+                    chroma=chroma,
                 )
         box = _parse_border_crop(rec.border_crop)
         if box is not None and rec.duration and rec.duration > 0 and Path(rec.path).is_file():
@@ -2508,6 +3211,7 @@ def find_similar_video_groups(
             features[idx] = _VideoFeatures(
                 flipped_hashes=base.flipped_hashes,
                 informative=base.informative,
+                chroma=base.chroma,
                 cropped_hashes=cropped_h,
                 cropped_flipped_hashes=cropped_flip_h,
                 cropped_informative=cropped_inf,
@@ -2540,19 +3244,20 @@ def find_similar_video_groups(
                 if feat is not None and not feat.cropped_informative:
                     return False
                 continue
-            if feat is not None:
+            if feat is not None and feat.informative is not None:
                 if not feat.informative:
                     return False
                 continue
             if Path(rec.path).is_file():
                 lazy = _ensure_cached_record_features(rec, cancelled)
                 if lazy is not None:
-                    flipped_h, inf = lazy
+                    flipped_h, inf, chroma = lazy
                     with feature_lock:
                         base = features[idx] or _VideoFeatures()
                         features[idx] = _VideoFeatures(
                             flipped_hashes=flipped_h,
                             informative=inf,
+                            chroma=chroma or base.chroma,
                             cropped_hashes=base.cropped_hashes,
                             cropped_flipped_hashes=base.cropped_flipped_hashes,
                             cropped_informative=base.cropped_informative,
@@ -2574,12 +3279,16 @@ def find_similar_video_groups(
                 return a.path, b.path, True
             if not _pair_is_informative(first, second, uses_ca, uses_cb):
                 return a.path, b.path, False
+            feat_a = features[first]
+            feat_b = features[second]
             ok = _video_chroma_agrees(
                 a,
                 b,
                 flip_b=flip_b,
                 crop_a=crop_a,
                 crop_b=crop_b,
+                chroma_a=feat_a.chroma if feat_a is not None else None,
+                chroma_b=feat_b.chroma if feat_b is not None else None,
                 rgb_cache=rgb_cache,
                 cancelled=cancelled,
             )
@@ -2608,12 +3317,16 @@ def find_similar_video_groups(
                 continue
             idx_a, idx_b = index_by_path[a.path], index_by_path[b.path]
             feat_a, feat_b = features[idx_a], features[idx_b]
-            if feat_a is not None and not (
-                feat_a.cropped_informative if uses_ca else feat_a.informative
+            if feat_a is not None and (
+                not feat_a.cropped_informative
+                if uses_ca
+                else feat_a.informative is False
             ):
                 continue
-            if feat_b is not None and not (
-                feat_b.cropped_informative if uses_cb else feat_b.informative
+            if feat_b is not None and (
+                not feat_b.cropped_informative
+                if uses_cb
+                else feat_b.informative is False
             ):
                 continue
             remaining_verify.append((a, b, flip_b, crop_a, crop_b))
@@ -3690,12 +4403,10 @@ def _aligned_audio_ranges(
     db = float(member.duration or 0.0)
     fallback_end = min(da, db)
     fallback = {keeper.path: [0.0, fallback_end], member.path: [0.0, fallback_end]}
-    if min(da, db) <= 0.0:
+    if min(da, db) <= 0.0 or abs(da - db) <= 0.5:
         return fallback
-    offsets = [0.0]
-    if abs(da - db) > 0.5:
-        diff = da - db
-        offsets.extend((diff, diff / 2.0))
+    diff = da - db
+    offsets = [0.0, diff, diff / 2.0]
     for offset in offsets:
         try:
             evidence = _verify_video_offset(
@@ -3721,8 +4432,17 @@ def _audio_stream_present(path: str, cancelled: Callable[[], bool] | None) -> bo
         raise ValueError("ffprobe unavailable")
     result = _run_video_command(
         [
-            ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index",
-            "-of", "json", path,
+            ffprobe,
+            "-v",
+            "error",
+            *_FFPROBE_CAP_ARGS,
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "json",
+            path,
         ],
         timeout=15,
         cancelled=cancelled,
@@ -3752,6 +4472,49 @@ def _audio_window(
     if result.returncode:
         raise ValueError("audio sample unavailable")
     return result.stdout
+
+
+_ORIGINAL_AUDIO_WINDOW = _audio_window
+
+
+def _audio_windows(
+    path: str,
+    starts: list[float],
+    duration: float,
+    cancelled: Callable[[], bool] | None,
+    *,
+    sample_rate: int = AUDIO_SAMPLE_RATE,
+) -> list[bytes]:
+    """Extract multiple fixed-length mono s16le audio windows in one ffmpeg process.
+
+    Falls back to per-window :func:`_audio_window` when the test suite stubs
+    ``_audio_window`` or when a window near EOF is shorter than ``duration``.
+    """
+    if not starts:
+        return []
+    if len(starts) == 1 or _audio_window is not _ORIGINAL_AUDIO_WINDOW:
+        return [_audio_window(path, s, duration, cancelled, sample_rate=sample_rate) for s in starts]
+    expected_samples = max(1, round(duration * sample_rate))
+    expected_bytes = expected_samples * 2
+    cmd = [_ffmpeg_bin(), "-nostdin", "-v", "error"]
+    for start in starts:
+        cmd += ["-ss", f"{start:.4f}", "-t", f"{duration:.4f}", "-threads", "1", "-i", path]
+    fc_parts = [
+        f"[{i}:a]aresample={sample_rate},aformat=sample_fmts=s16:channel_layouts=mono,"
+        f"atrim=end_sample={expected_samples},asetpts=PTS-STARTPTS[a{i}];"
+        for i in range(len(starts))
+    ]
+    fc_parts.append(
+        "".join(f"[a{i}]" for i in range(len(starts))) + f"concat=n={len(starts)}:v=0:a=1[out]"
+    )
+    cmd += ["-filter_complex", "".join(fc_parts), "-map", "[out]", "-vn", "-sn", "-dn", "-f", "s16le", "pipe:1"]
+    result = _run_video_command(cmd, timeout=max(30, 15 * len(starts)), cancelled=cancelled)
+    if result.returncode == 0 and len(result.stdout) == len(starts) * expected_bytes:
+        return [
+            result.stdout[i * expected_bytes : (i + 1) * expected_bytes]
+            for i in range(len(starts))
+        ]
+    return [_audio_window(path, s, duration, cancelled, sample_rate=sample_rate) for s in starts]
 
 
 @lru_cache(maxsize=4)
@@ -3957,24 +4720,18 @@ def compare_video_audio(
         else:
             fractions = (0.05, 0.34, 0.63)
             duration = min(4.0, overlap * 0.35)
+        starts_a = [ranges[a][0] + overlap * fraction for fraction in fractions]
+        starts_b = [ranges[b][0] + overlap * fraction for fraction in fractions]
+        windows_a = _audio_windows(a, starts_a, duration, cancelled)
+        windows_b = _audio_windows(b, starts_b, duration, cancelled)
         scores = []
-        for fraction in fractions:
-            arrays = [
-                np.frombuffer(
-                    _audio_window(
-                        path,
-                        ranges[path][0] + overlap * fraction,
-                        duration,
-                        cancelled,
-                    ),
-                    dtype="<i2",
-                )
-                for path in (a, b)
-            ]
-            n = min(map(len, arrays))
+        for raw_a, raw_b in zip(windows_a, windows_b, strict=True):
+            arr_a = np.frombuffer(raw_a, dtype="<i2")
+            arr_b = np.frombuffer(raw_b, dtype="<i2")
+            n = min(len(arr_a), len(arr_b))
             if n < AUDIO_SAMPLE_RATE // 10:
                 return "unavailable"
-            scores.append(_spectral_audio_similarity(arrays[0][:n], arrays[1][:n]))
+            scores.append(_spectral_audio_similarity(arr_a[:n], arr_b[:n]))
         if min(scores) >= 0.72 and (sum(scores) / len(scores)) >= 0.78:
             return "same"
         if max(scores) < 0.45 or (min(scores) < 0.2 and (sum(scores) / len(scores)) < 0.45):
@@ -4590,7 +5347,11 @@ def find_video_version_matches(
             return []
 
         frame_cache = _FrameBatchCache()
-        audio_presence_cache: dict[str, bool] = {}
+        audio_presence_cache: dict[str, bool] = {
+            rec.path: bool(rec.has_audio)
+            for rec in videos
+            if rec.has_audio is not None
+        }
         audio_presence_lock = threading.Lock()
 
         def _verify_candidate(

@@ -33,11 +33,11 @@ import tempfile
 import threading
 from collections.abc import Callable
 from functools import lru_cache
-from io import BytesIO
 from itertools import pairwise
 from pathlib import Path
 
 from .image_frames import animation_frame_count
+from .media_details import ensure_heif_registered
 from .models import FileRecord, MediaType
 from .parallel import DEFAULT_HUMAN_WORKERS_CAP, map_parallel, resolve_workers
 
@@ -188,10 +188,14 @@ class PeopleScorer:
         self._grid = np.concatenate(grids).astype(np.float32)
         self._stride = np.array(strides, dtype=np.float32)[:, None]
         self._anchor_count = len(strides)
+        self._out_names = self.net.getUnconnectedOutLayersNames()
+        self._input_buf = np.full(
+            (1, 3, PEOPLE_INPUT_SIZE, PEOPLE_INPUT_SIZE), _PAD_VALUE, dtype=np.float32
+        )
 
     def _forward(self, rgb):
         """One network pass; returns ``(output, letterbox_ratio)``."""
-        cv2, np = self.cv2, self.np
+        cv2 = self.cv2
         height, width = rgb.shape[:2]
         size = PEOPLE_INPUT_SIZE
         ratio = min(size / height, size / width)
@@ -200,11 +204,18 @@ class PeopleScorer:
             (max(1, int(width * ratio)), max(1, int(height * ratio))),
             interpolation=cv2.INTER_AREA if ratio < 1.0 else cv2.INTER_LINEAR,
         )
-        canvas = np.full((size, size, 3), _PAD_VALUE, np.float32)
+        rh, rw = resized.shape[:2]
+        buf = self._input_buf
+        if rh < size:
+            buf[0, :, rh:, :] = _PAD_VALUE
+        if rw < size:
+            buf[0, :, :rh, rw:] = _PAD_VALUE
         # The released YOLOX weights expect OpenCV-style BGR, 0–255, unnormalized.
-        canvas[: resized.shape[0], : resized.shape[1]] = resized[:, :, ::-1]
-        self.net.setInput(np.transpose(canvas, (2, 0, 1))[None])
-        output = self.net.forward(self.net.getUnconnectedOutLayersNames())[0][0]
+        buf[0, 0, :rh, :rw] = resized[:, :, 2]
+        buf[0, 1, :rh, :rw] = resized[:, :, 1]
+        buf[0, 2, :rh, :rw] = resized[:, :, 0]
+        self.net.setInput(buf)
+        output = self.net.forward(self._out_names)[0][0]
         if output.shape[0] != self._anchor_count:
             raise RuntimeError("unexpected person-detection model output")
         return output, ratio
@@ -277,12 +288,7 @@ def _image_frames(path: Path, max_frames: int):
     import numpy as np
     from PIL import Image, ImageOps
 
-    try:
-        from pillow_heif import register_heif_opener
-
-        register_heif_opener()
-    except Exception:
-        pass
+    ensure_heif_registered()
     with Image.open(path) as image:
         image.draft("RGB", (PEOPLE_DECODE_MAX_SIDE, PEOPLE_DECODE_MAX_SIDE))
         count = animation_frame_count(image)
@@ -333,6 +339,7 @@ def _video_frames(
         _extract_frames,
         _extract_seek_frame_ppm,
         _extract_seek_frames_ppm,
+        _ppm_to_rgb_array,
         ffmpeg_available,
         probe_video,
     )
@@ -395,8 +402,7 @@ def _video_frames(
         for ppm in ppms:
             if cancelled and cancelled():
                 raise InterruptedError("scan cancelled")
-            with Image.open(BytesIO(ppm)) as image:
-                yield np.asarray(image.convert("RGB"))
+            yield _ppm_to_rgb_array(ppm)
         return
 
     with tempfile.TemporaryDirectory(prefix="dedupe-people-video-") as tmp:

@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Callable
-from io import BytesIO
 from pathlib import Path
 
 from .human_detection import (
@@ -31,6 +30,7 @@ from .similar_video import (
     _extract_frames,
     _extract_seek_frame_ppm,
     _extract_seek_frames_ppm,
+    _ppm_to_rgb_array,
     _sample_timestamps,
     ffmpeg_available,
     probe_video,
@@ -145,24 +145,29 @@ class _YuNetFaceCounter:
         best_faces = None
         best_candidate = bgr_frame
         height, width = bgr_frame.shape[:2]
+        longest = max(width, height)
         # The 480px pass exists for close-up faces. When the long side is
         # already <=480, that pass does not downscale and repeats the same size.
-        skip_second_pass = max(width, height) <= YUNET_SECOND_PASS_MAX_SIDE
+        skip_second_pass = longest <= YUNET_SECOND_PASS_MAX_SIDE
         checked_sizes: set[tuple[int, int]] = set()
+        current = bgr_frame
         for max_side in (DETECT_MAX_SIDE, YUNET_SECOND_PASS_MAX_SIDE):
             if max_side == YUNET_SECOND_PASS_MAX_SIDE and skip_second_pass:
                 continue
-            height, width = bgr_frame.shape[:2]
-            longest = max(width, height)
             if longest > max_side:
                 scale = max_side / longest
+                target_w = max(1, round(width * scale))
+                target_h = max(1, round(height * scale))
+                if (target_w, target_h) in checked_sizes:
+                    continue
                 candidate = self.cv2.resize(
-                    bgr_frame,
-                    (max(1, round(width * scale)), max(1, round(height * scale))),
+                    current,
+                    (target_w, target_h),
                     interpolation=self.cv2.INTER_AREA,
                 )
+                current = candidate
             else:
-                candidate = bgr_frame
+                candidate = current
             candidate_height, candidate_width = candidate.shape[:2]
             size = (candidate_width, candidate_height)
             if size in checked_sizes:
@@ -181,9 +186,8 @@ class _YuNetFaceCounter:
             return (0, 0)
         import numpy as np
 
-        males = 0
-        females = 0
         size = GENDERAGE_INPUT_SIZE
+        crops = []
         for face in faces:
             x, y, face_width, face_height = (float(value) for value in face[:4])
             if (
@@ -202,12 +206,36 @@ class _YuNetFaceCounter:
                 ],
                 dtype=np.float32,
             )
-            crop = self.cv2.warpAffine(
-                bgr_image, matrix, (size, size), borderValue=0
+            crops.append(
+                self.cv2.warpAffine(bgr_image, matrix, (size, size), borderValue=0)
             )
-            # genderage normalizes pixels inside its graph (_minusscalar0/
-            # _mulscalar0); normalizing again collapses every input toward
-            # ~60% female, so the crop goes in as raw pixels.
+        if not crops:
+            return (0, 0)
+
+        males = 0
+        females = 0
+        # genderage normalizes pixels inside its graph (_minusscalar0/
+        # _mulscalar0); normalizing again collapses every input toward
+        # ~60% female, so the crops go in as raw pixels.
+        if len(crops) > 1 and hasattr(self.cv2.dnn, "blobFromImages"):
+            try:
+                blob = self.cv2.dnn.blobFromImages(
+                    crops, scalefactor=1.0, size=(size, size), swapRB=True
+                )
+                self.gender.setInput(blob)
+                raw_out = self.gender.forward()
+                if raw_out.shape[0] == len(crops) and raw_out.size >= len(crops) * 2:
+                    rows = raw_out.reshape(len(crops), -1)
+                    for row in rows:
+                        if row[1] > row[0]:
+                            males += 1
+                        else:
+                            females += 1
+                    return males, females
+            except Exception:
+                males = females = 0
+
+        for crop in crops:
             blob = self.cv2.dnn.blobFromImage(
                 crop, scalefactor=1.0, size=(size, size), swapRB=True
             )
@@ -275,8 +303,7 @@ def _video_face_frames(
     def analyze_ppm(ppm: bytes) -> None:
         if cancelled and cancelled():
             raise InterruptedError("scan cancelled")
-        with Image.open(BytesIO(ppm)) as image:
-            frames.append(counter.analyze_frame(np.asarray(image.convert("RGB"))))
+        frames.append(counter.analyze_frame(_ppm_to_rgb_array(ppm)))
 
     if duration is not None and duration > 0:
         timestamps = _sample_timestamps(duration, _face_video_max_frames(duration))

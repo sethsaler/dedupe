@@ -35,8 +35,10 @@ import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 from typing import Self
 
@@ -99,23 +101,41 @@ def _model_id(url: str) -> str:
     return (pinned or ids)[0]
 
 
-def image_part(path: str) -> dict:
-    """An upright first frame as a JPEG data-URL content part."""
+@lru_cache(maxsize=256)
+def _image_part_data_url_cached(
+    path: str, size: int, mtime_ns: int, ctime_ns: int, ino: int
+) -> str:
+    del size, mtime_ns, ctime_ns, ino
     from PIL import Image, ImageOps
 
     ensure_heif_registered()
     with Image.open(path) as img:
         img.seek(0)
+        orientation = img.getexif().get(274, 1)
         try:
             img.draft("RGB", (PREPARE_MAX_SIDE, PREPARE_MAX_SIDE))
         except Exception:
             pass
-        frame = ImageOps.exif_transpose(img).convert("RGB")
-    frame.thumbnail((PREPARE_MAX_SIDE, PREPARE_MAX_SIDE))
+        if max(img.size) > PREPARE_MAX_SIDE:
+            img.thumbnail((PREPARE_MAX_SIDE, PREPARE_MAX_SIDE))
+        frame = img if orientation in (None, 1) else ImageOps.exif_transpose(img)
+        if frame.mode != "RGB":
+            frame = frame.convert("RGB")
+        else:
+            frame.load()
     buffer = io.BytesIO()
     frame.save(buffer, "JPEG", quality=88)
     data = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{data}"}}
+    return f"data:image/jpeg;base64,{data}"
+
+
+def image_part(path: str) -> dict:
+    """An upright first frame as a JPEG data-URL content part (stat-keyed LRU)."""
+    st = os.stat(path)
+    data_url = _image_part_data_url_cached(
+        path, int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_ino)
+    )
+    return {"type": "image_url", "image_url": {"url": data_url}}
 
 
 def _safe_ctime_ns(path: str) -> int | None:
@@ -234,6 +254,31 @@ class DeciderJudge:
         self.failure: str | None = None
         self._consecutive_failures = 0
         self.judged = 0
+        parsed = urllib.parse.urlsplit(self.url)
+        self._scheme = parsed.scheme or "http"
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        self._decisions_path = f"{base_path}/v1/decisions"
+        self._conn: http.client.HTTPConnection | None = None
+
+    def _new_connection(self) -> http.client.HTTPConnection:
+        if self._scheme == "https":
+            return http.client.HTTPSConnection(
+                self._host, self._port, timeout=REQUEST_TIMEOUT
+            )
+        return http.client.HTTPConnection(
+            self._host, self._port, timeout=REQUEST_TIMEOUT
+        )
+
+    def _close_connection(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _ask(self, left: dict, right: dict) -> float:
         body = {
@@ -246,66 +291,104 @@ class DeciderJudge:
             ],
             "questions": {"copy": {"type": "choice", "criteria": CRITERIA}},
         }
-        request = urllib.request.Request(
-            f"{self.url}/v1/decisions",
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        # urllib's socket timeout alone is not a total deadline, and a stalled
+        payload = json.dumps(body).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+        }
+        # Socket timeout alone is not a total deadline, and a stalled
         # response must not stop the UI's Cancel button from working.
         completed: queue.Queue = queue.Queue(maxsize=1)
-        connections: list[http.client.HTTPConnection] = []
-        sockets: list[socket.socket] = []
+        active_conns: list[http.client.HTTPConnection] = []
+        active_sockets: list[socket.socket] = []
         aborted = threading.Event()
 
-        class TrackedHTTPConnection(http.client.HTTPConnection):
-            def connect(connection):
-                super().connect()
-                sockets.append(connection.sock)
+        def _make_tracked_connection() -> http.client.HTTPConnection:
+            if self._scheme == "https":
+                class _TrackedHTTPS(http.client.HTTPSConnection):
+                    def connect(connection) -> None:
+                        super().connect()
+                        if connection.sock is not None:
+                            active_sockets.append(connection.sock)
 
-        class TrackedHTTPSConnection(http.client.HTTPSConnection):
-            def connect(connection):
-                super().connect()
-                sockets.append(connection.sock)
+                return _TrackedHTTPS(self._host, self._port, timeout=REQUEST_TIMEOUT)
 
-        class HTTPHandler(urllib.request.HTTPHandler):
-            def http_open(handler, req):
-                def connect(*args, **kwargs):
-                    conn = TrackedHTTPConnection(*args, **kwargs)
-                    connections.append(conn)
-                    return conn
-                return handler.do_open(connect, req)
+            class _TrackedHTTP(http.client.HTTPConnection):
+                def connect(connection) -> None:
+                    super().connect()
+                    if connection.sock is not None:
+                        active_sockets.append(connection.sock)
 
-        class HTTPSHandler(urllib.request.HTTPSHandler):
-            def https_open(handler, req):
-                def connect(*args, **kwargs):
-                    conn = TrackedHTTPSConnection(*args, **kwargs)
-                    connections.append(conn)
-                    return conn
-                return handler.do_open(connect, req)
+            return _TrackedHTTP(self._host, self._port, timeout=REQUEST_TIMEOUT)
 
         def request_reply() -> None:
+            conn = self._conn
+            reused = conn is not None
             try:
-                opener = urllib.request.build_opener(HTTPHandler(), HTTPSHandler())
-                with opener.open(request, timeout=REQUEST_TIMEOUT) as response:
-                    reply = json.load(response)
-                completed.put((reply, None))
-            except Exception as exc:
-                if isinstance(exc, urllib.error.HTTPError):
+                for attempt in range(2):
+                    if conn is None:
+                        conn = _make_tracked_connection()
+                        reused = False
+                    elif conn.sock is not None:
+                        active_sockets.append(conn.sock)
+                    active_conns.append(conn)
                     try:
-                        message = json.load(exc)["error"]["message"]
+                        conn.request("POST", self._decisions_path, body=payload, headers=headers)
+                        response = conn.getresponse()
+                        raw_body = response.read()
+                    except (
+                        http.client.RemoteDisconnected,
+                        http.client.BadStatusLine,
+                        BrokenPipeError,
+                        ConnectionResetError,
+                    ):
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                        self._conn = None
+                        if reused and attempt == 0 and not aborted.is_set():
+                            continue
+                        raise
+                    if response.status >= 400:
+                        try:
+                            message = json.loads(raw_body)["error"]["message"]
+                        except Exception:
+                            message = f"HTTP {response.status} {response.reason}"
+                        if response.will_close:
+                            conn.close()
+                            conn = None
+                        self._conn = conn
+                        raise RuntimeError(f"Decider: {message}")
+                    reply = json.loads(raw_body)
+                    if response.will_close:
+                        conn.close()
+                        conn = None
+                    self._conn = conn
+                    completed.put((reply, None))
+                    return
+            except Exception as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
                     except Exception:
-                        message = str(exc)
-                    exc = RuntimeError(f"Decider: {message}")
+                        pass
+                self._conn = None
                 completed.put((None, exc))
             finally:
                 if aborted.is_set():
-                    for conn in connections:
-                        conn.close()
+                    self._conn = None
+                    for c in active_conns:
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
 
         thread = threading.Thread(target=request_reply, name="dedupe-decider-request", daemon=True)
         thread.start()
         deadline = time.monotonic() + REQUEST_TIMEOUT
+        succeeded = False
         try:
             while True:
                 if self.cancelled and self.cancelled():
@@ -316,19 +399,27 @@ class DeciderJudge:
                     reply, error = completed.get(timeout=0.05)
                     if error:
                         raise error
+                    succeeded = True
                     break
                 except queue.Empty:
                     continue
         finally:
-            aborted.set()
-            for stream in sockets:
-                try:
-                    stream.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-            for conn in connections:
-                conn.close()
-            thread.join(timeout=0.1)
+            if succeeded:
+                thread.join(timeout=0.5)
+            else:
+                aborted.set()
+                if thread.is_alive():
+                    for stream in active_sockets[:]:
+                        try:
+                            stream.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    for c in active_conns[:]:
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+                    thread.join(timeout=0.5)
         return float(reply["answers"]["copy"]["probabilities"]["same"])
 
     MAX_CONSECUTIVE_ERRORS = 3
@@ -382,6 +473,7 @@ class DeciderJudge:
         return probability
 
     def close(self) -> None:
+        self._close_connection()
         if self.cache is not None:
             self.cache.close()
             self.cache = None

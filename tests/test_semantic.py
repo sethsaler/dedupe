@@ -982,3 +982,31 @@ def test_mirrored_copy_verified_locally_cannot_be_vetoed_by_judge(
     assert len(duplicates) == 1
     assert {r.path for r in duplicates[0][0]} == {str(orig), str(mir)}
     assert judge_calls == []
+
+
+def test_prepare_image_passes_through_small_upright_jpeg_without_unlinking_original(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Small upright RGB JPEGs avoid temp re-encode and are never unlinked after embedding."""
+    from dedupe.semantic import prepare_image
+
+    media = tmp_path / "media"
+    media.mkdir()
+    a = media / "small_a.jpg"
+    b = media / "small_b.jpg"
+    Image.new("RGB", (320, 240), "crimson").save(a, "JPEG")
+    Image.new("RGB", (320, 240), "teal").save(b, "JPEG")
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    assert prepare_image(str(a), str(scratch)) == str(a)
+    assert list(scratch.iterdir()) == []
+
+    helper = _script_helper(tmp_path, FAKE_HELPER)
+    monkeypatch.setenv("FAKE_DIGUP_LOG", str(tmp_path / "log"))
+    vectors, errors = embed_records(
+        _records(media), helper=str(helper), cache_path=tmp_path / "cache.db"
+    )
+    assert errors == []
+    assert set(vectors) == {str(a), str(b)}
+    assert a.exists() and b.exists()

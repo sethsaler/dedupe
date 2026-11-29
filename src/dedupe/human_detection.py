@@ -7,7 +7,6 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Callable
-from io import BytesIO
 from pathlib import Path
 from typing import Protocol
 
@@ -18,6 +17,7 @@ from .human_policy import (
     may_enter_no_person_review,
 )
 from .image_frames import animation_frame_count
+from .media_details import ensure_heif_registered
 from .models import FileRecord, MediaType
 from .parallel import DEFAULT_HUMAN_WORKERS_CAP, map_parallel, resolve_workers
 from .people_score import (
@@ -31,6 +31,7 @@ from .similar_video import (
     _extract_frames,
     _extract_seek_frame_ppm,
     _extract_seek_frames_ppm,
+    _ppm_to_rgb_array,
     _sample_timestamps,
     ffmpeg_available,
     probe_video,
@@ -164,18 +165,24 @@ class _OpenCVPersonDetector:
         """Score faces at several scales; any presence-threshold hit is enough."""
         best = 0.0
         checked_sizes: set[tuple[int, int]] = set()
+        height, width = bgr_frame.shape[:2]
+        longest = max(width, height)
+        current = bgr_frame
         for max_side in YUNET_PRESENCE_SCALES:
-            height, width = bgr_frame.shape[:2]
-            longest = max(width, height)
             if longest > max_side:
                 scale = max_side / longest
+                target_w = max(1, round(width * scale))
+                target_h = max(1, round(height * scale))
+                if (target_w, target_h) in checked_sizes:
+                    continue
                 candidate = self.cv2.resize(
-                    bgr_frame,
-                    (max(1, round(width * scale)), max(1, round(height * scale))),
+                    current,
+                    (target_w, target_h),
                     interpolation=self.cv2.INTER_AREA,
                 )
+                current = candidate
             else:
-                candidate = bgr_frame
+                candidate = current
             candidate_height, candidate_width = candidate.shape[:2]
             size = (candidate_width, candidate_height)
             if size in checked_sizes:
@@ -233,12 +240,24 @@ class _OpenCVPersonDetector:
         import numpy as np
 
         frame = np.ascontiguousarray(rgb_frame)
+        # Cascade fast-to-slow while keeping the exact union of detectors:
+        # upright YuNet (~30ms) -> YOLOX full-body (~129ms) -> mirrored YuNet
+        # (~27ms) -> 2×2 tiled YuNet (~170ms). A body hit short-circuits the
+        # 15 mirrored/tiled face passes with zero recall loss on has_person.
+        bgr = self.cv2.cvtColor(frame, self.cv2.COLOR_RGB2BGR)
+        best = self._yunet_best(bgr)
+        if best >= YUNET_PRESENCE_SCORE_THRESHOLD:
+            return best
+        body = self._body_score(frame)
+        if body > 0:
+            return body
+        flipped = self.cv2.flip(bgr, 1)
+        best = max(best, self._yunet_best(flipped))
+        if best >= YUNET_PRESENCE_SCORE_THRESHOLD:
+            return best
         # Tile the retained input, not an already downsampled full-frame view.
         # Otherwise a distant face may lose the pixels that make it detectable.
-        face_score = self._face_score(frame)
-        if face_score > 0:
-            return face_score
-        return self._body_score(frame)
+        return max(best, self._yunet_tiles(bgr))
 
     def close(self) -> None:
         return None
@@ -362,12 +381,7 @@ def _pil_frames(path: Path, *, max_side: int = DETECT_MAX_SIDE, max_frames: int 
     import numpy as np
     from PIL import Image, ImageOps
 
-    try:
-        from pillow_heif import register_heif_opener
-
-        register_heif_opener()
-    except Exception:
-        pass
+    ensure_heif_registered()
 
     with Image.open(path) as image:
         # JPEG decodes straight at a reduced DCT scale with draft() — much
@@ -495,12 +509,11 @@ def _media_person_evidence(
                     for ppm in ppms:
                         if cancelled and cancelled():
                             raise InterruptedError("scan cancelled")
-                        with Image.open(BytesIO(ppm)) as image:
-                            frames_analyzed += 1
-                            max_confidence = max(
-                                max_confidence,
-                                detector.score(np.asarray(image.convert("RGB"))),
-                            )
+                        frames_analyzed += 1
+                        max_confidence = max(
+                            max_confidence,
+                            detector.score(_ppm_to_rgb_array(ppm)),
+                        )
                         if max_confidence > 0:
                             return True, frames_analyzed, max_confidence
                 return False, frames_analyzed, max_confidence
