@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import os
 import sys
 import threading
@@ -130,12 +131,15 @@ MAX_VERIFY_RUN_SIZE = 32
 VERIFY_PROGRESS_MIN_INTERVAL = 0.1
 JPEG_BITSTREAM_CHUNK_SIZE = 64 * 1024
 CAPTURE_METADATA_CACHE_MAX = 65536
+ICC_TRANSFORM_CACHE_SIZE = 64
 
 _HEIF_LOCK = threading.Lock()
 _HEIF_REGISTERED = False
 _LAST_DENSE_FAILURE = threading.local()
 _CAPTURE_METADATA_LOCK = threading.Lock()
 _CAPTURE_METADATA_CACHE: dict[tuple[str, int, int, int], bool] = {}
+_EXIF_TRANSPOSE_ORIENTATIONS = frozenset({2, 3, 4, 5, 6, 7, 8})
+_ICC_PROBE_LEVELS = (0, 64, 128, 192, 255)
 
 
 def _ensure_image_deps() -> None:
@@ -175,19 +179,80 @@ def _has_alpha_channel(img) -> bool:
     )
 
 
-def _convert_icc_to_srgb(frame, icc_bytes: bytes | None):
-    if not icc_bytes:
-        return frame
+@lru_cache(maxsize=2)
+def _icc_probe_image(mode: str):
+    """5×5×5 RGB(A) color cube for detecting exact identity (sRGB) ICC transforms."""
+    from PIL import Image as PILImage
+
+    if mode == "RGBA":
+        raw = bytes(
+            c
+            for r in _ICC_PROBE_LEVELS
+            for g in _ICC_PROBE_LEVELS
+            for b in _ICC_PROBE_LEVELS
+            for c in (r, g, b, 255)
+        )
+    else:
+        raw = bytes(
+            c
+            for r in _ICC_PROBE_LEVELS
+            for g in _ICC_PROBE_LEVELS
+            for b in _ICC_PROBE_LEVELS
+            for c in (r, g, b)
+        )
+    return PILImage.frombytes(mode, (len(_ICC_PROBE_LEVELS) ** 3, 1), raw)
+
+
+@lru_cache(maxsize=ICC_TRANSFORM_CACHE_SIZE)
+def _icc_transform_cached(icc_bytes: bytes, mode: str) -> tuple[bool, object | None]:
+    """Return ``(is_identity, compiled_transform)`` for ``(icc_bytes, mode)``.
+
+    Standard sRGB profiles test identical on the 5×5×5 color cube and cache as
+    ``(True, None)`` so subsequent images skip LittleCMS completely. Non-sRGB
+    profiles (Display P3, Adobe RGB) reuse the compiled ``ImageCmsTransform``.
+    """
     try:
         from PIL import ImageCms
 
         src_profile = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes))
         srgb_profile = ImageCms.createProfile("sRGB")
-        mode = "RGBA" if frame.mode == "RGBA" else "RGB"
+        xform = ImageCms.buildTransform(src_profile, srgb_profile, mode, mode)
+        probe = _icc_probe_image(mode)
+        if ImageCms.applyTransform(probe, xform).tobytes() == probe.tobytes():
+            return True, None
+        return False, xform
+    except Exception:
+        return True, None
+
+
+def _convert_icc_to_srgb(frame, icc_bytes: bytes | None):
+    if not icc_bytes:
+        return frame
+    mode = "RGBA" if frame.mode == "RGBA" else "RGB"
+    is_identity, xform = _icc_transform_cached(bytes(icc_bytes), mode)
+    if is_identity:
+        return frame if frame.mode == mode else frame.convert(mode)
+    try:
+        from PIL import ImageCms
+
         converted = frame if frame.mode == mode else frame.convert(mode)
-        return ImageCms.profileToProfile(converted, src_profile, srgb_profile, outputMode=mode)
+        return ImageCms.applyTransform(converted, xform)
     except Exception:
         return frame
+
+
+def _thumbnail_size(width: int, height: int, max_side: int) -> tuple[int, int] | None:
+    """Match Pillow's ``Image.thumbnail((max_side, max_side))`` target dimensions."""
+    if width <= max_side and height <= max_side:
+        return None
+    aspect = width / height
+    if 1.0 >= aspect:
+        lo, hi = math.floor(max_side * aspect), math.ceil(max_side * aspect)
+        new_w = max(min(lo, hi, key=lambda n: abs(aspect - n / max_side)), 1)
+        return new_w, max_side
+    lo, hi = math.floor(max_side / aspect), math.ceil(max_side / aspect)
+    new_h = max(min(lo, hi, key=lambda n: 0 if n == 0 else abs(aspect - max_side / n)), 1)
+    return max_side, new_h
 
 
 def _composite_neutral_matte(frame):
@@ -195,7 +260,7 @@ def _composite_neutral_matte(frame):
     from PIL import Image as PILImage
 
     if frame.mode != "RGBA":
-        return frame.convert("RGB")
+        return frame if frame.mode == "RGB" else frame.convert("RGB")
     canvas = PILImage.new("RGB", frame.size, (128, 128, 128))
     canvas.paste(frame, mask=frame.getchannel("A"))
     return canvas
@@ -207,14 +272,26 @@ def _downscale_for_hash(img, max_side: int = HASH_MAX_SIDE, *, preserve_alpha: b
 
     icc = getattr(img, "info", {}).get("icc_profile")
     has_alpha = _has_alpha_channel(img)
-    frame = img.convert("RGBA" if (preserve_alpha or has_alpha) else "RGB")
-    if max(frame.size) > max_side:
-        # Bilinear is enough pre-pHash and much cheaper than LANCZOS on 12MP shots.
-        frame.thumbnail((max_side, max_side), PILImage.Resampling.BILINEAR)
+    target_mode = "RGBA" if (preserve_alpha or has_alpha) else "RGB"
+    if img.mode == target_mode:
+        target = _thumbnail_size(img.width, img.height, max_side)
+        if target is not None:
+            # Direct resize avoids an extra full-resolution copy before downscaling.
+            frame = img.resize(target, PILImage.Resampling.BILINEAR, reducing_gap=2.0)
+        else:
+            # Detach from file-backed ImageFile so closing the source keeps frame valid.
+            frame = img.copy()
+    else:
+        frame = img.convert(target_mode)
+        if max(frame.size) > max_side:
+            # Bilinear is enough pre-pHash and much cheaper than LANCZOS on 12MP shots.
+            frame.thumbnail((max_side, max_side), PILImage.Resampling.BILINEAR)
     frame = _convert_icc_to_srgb(frame, icc)
     if preserve_alpha:
         return frame if frame.mode == "RGBA" else frame.convert("RGBA")
-    return _composite_neutral_matte(frame) if has_alpha or frame.mode == "RGBA" else frame.convert("RGB")
+    if has_alpha or frame.mode == "RGBA":
+        return _composite_neutral_matte(frame)
+    return frame if frame.mode == "RGB" else frame.convert("RGB")
 
 
 def probe_image_dimensions(path: str | Path) -> tuple[int | None, int | None]:
@@ -241,7 +318,7 @@ def probe_image_dimensions(path: str | Path) -> tuple[int | None, int | None]:
         return int(width), int(height)
 
 
-def _upright_hash_source(img, max_side: int = HASH_MAX_SIDE):
+def _upright_hash_source(img, max_side: int = HASH_MAX_SIDE, *, exif=None, animated: bool | None = None):
     """``(upright image, display width, display height, animated)`` for hashing.
 
     The size is the file's own, read before any reduced decode. JPEGs are
@@ -250,18 +327,28 @@ def _upright_hash_source(img, max_side: int = HASH_MAX_SIDE):
     """
     from PIL import ImageOps
 
-    animated = is_animated_image(img)
+    if animated is None:
+        animated = is_animated_image(img)
     width, height = img.size
     if animated:
         return img, width, height, True
     if img.format in REDUCED_DECODE_FORMATS:
-        quarter_turn = img.getexif().get(EXIF_ORIENTATION, 1) in QUARTER_TURN_EXIF_ORIENTATIONS
+        orient = (exif if exif is not None else img.getexif()).get(EXIF_ORIENTATION, 1)
+        quarter_turn = orient in QUARTER_TURN_EXIF_ORIENTATIONS
         try:
             img.draft("RGB", (max_side, max_side))
         except Exception:
             pass
-        img = ImageOps.exif_transpose(img)
+        if orient in _EXIF_TRANSPOSE_ORIENTATIONS:
+            img = ImageOps.exif_transpose(img)
         if quarter_turn:
+            width, height = height, width
+    elif img.format in HEADER_ORIENTATION_FORMATS:
+        orient = (exif if exif is not None else img.getexif()).get(EXIF_ORIENTATION, 1)
+        if orient in _EXIF_TRANSPOSE_ORIENTATIONS:
+            img = ImageOps.exif_transpose(img)
+            width, height = img.size
+        elif orient in QUARTER_TURN_EXIF_ORIENTATIONS:
             width, height = height, width
     else:
         img = ImageOps.exif_transpose(img)
@@ -295,14 +382,92 @@ def compute_image_hashes_with_tiles(
     return phash, dhash, width, height, tiles
 
 
-def _extract_capture_metadata(img) -> bool:
+@lru_cache(maxsize=1)
+def _dct_tables():
+    """Precomputed 8×32 unnormalized Type-II DCT basis and dihedral sign masks.
+
+    Matches ``scipy.fftpack.dct(scipy.fftpack.dct(pixels, axis=0), axis=1)[:8, :8]``
+    on 32×32 grayscale grids while deriving all 7 dihedral orientations directly
+    from the single 8×8 low-frequency block with zero extra resizes or DCTs.
+    Symmetrizing the halves and zeroing the AC row means prevents float64
+    roundoff from flipping signs on flat/symmetric images.
+    """
+    import numpy as np
+
+    n_half = np.arange(16, dtype=np.float64)
+    k = np.arange(8, dtype=np.float64)[:, None]
+    half = 2.0 * np.cos(np.pi * k * (2.0 * n_half + 1.0) / 64.0)
+    basis = np.empty((8, 32), dtype=np.float64)
+    basis[:, :16] = half
+    for row in range(8):
+        basis[row, 16:] = half[row, ::-1] if row % 2 == 0 else -half[row, ::-1]
+    basis[1:] -= basis[1:].mean(axis=1, keepdims=True)
+    basis_t = np.ascontiguousarray(basis.T)
+    signs = np.array([1.0 if i % 2 == 0 else -1.0 for i in range(8)], dtype=np.float64)
+    sign_row = signs[:, None]
+    sign_col = signs[None, :]
+    sign_both = sign_row * sign_col
+    u64_be = np.dtype(">u8")
+    return basis, basis_t, sign_row, sign_col, sign_both, u64_be
+
+
+def _bits_to_hex64(bits) -> str:
+    import numpy as np
+
+    _b, _bt, _sr, _sc, _sb, u64_be = _dct_tables()
+    val = int(np.packbits(bits).view(u64_be)[0])
+    return f"{val:016x}"
+
+
+def _phash_dct_block(grid32):
+    import numpy as np
+
+    basis, basis_t, _sr, _sc, _sb, _u64 = _dct_tables()
+    pixels = np.asarray(grid32, dtype=np.float64)
+    d8 = (basis @ pixels) @ basis_t
+    d8[np.abs(d8) < 1e-9] = 0.0
+    return d8
+
+
+def _dct_block_to_hex(d8) -> str:
+    import numpy as np
+
+    return _bits_to_hex64((d8 > np.median(d8)).ravel())
+
+
+def _dhash_hex_from_gray(gray) -> str:
+    import numpy as np
+    from PIL import Image as PILImage
+
+    pixels = np.asarray(gray.resize((9, 8), PILImage.Resampling.LANCZOS))
+    return _bits_to_hex64((pixels[:, 1:] > pixels[:, :-1]).ravel())
+
+
+def _orientation_phashes_from_dct(d8) -> tuple[str, ...]:
+    """Derive all 7 non-identity orientation pHashes from a single 8×8 DCT block."""
+    _b, _bt, sign_row, sign_col, sign_both, _u64 = _dct_tables()
+    dt = d8.T
+    # Order matches ORIENTATIONS:
+    # ROTATE_90, ROTATE_180, ROTATE_270, FLIP_LEFT_RIGHT, FLIP_TOP_BOTTOM, TRANSPOSE, TRANSVERSE
+    return (
+        _dct_block_to_hex(dt * sign_row),
+        _dct_block_to_hex(d8 * sign_both),
+        _dct_block_to_hex(dt * sign_col),
+        _dct_block_to_hex(d8 * sign_col),
+        _dct_block_to_hex(d8 * sign_row),
+        _dct_block_to_hex(dt),
+        _dct_block_to_hex(dt * sign_both),
+    )
+
+
+def _extract_capture_metadata(img, *, exif=None) -> bool:
     """Return True when ``img`` carries EXIF DateTimeOriginal + camera Make/Model."""
     try:
-        exif = img.getexif()
-        capture = exif.get(36867)
-        if not capture and exif.get(34665):
-            capture = exif.get_ifd(34665).get(36867)
-        return bool(capture and (exif.get(271) or exif.get(272)))
+        exif_data = exif if exif is not None else img.getexif()
+        capture = exif_data.get(36867)
+        if not capture and exif_data.get(34665):
+            capture = exif_data.get_ifd(34665).get(36867)
+        return bool(capture and (exif_data.get(271) or exif_data.get(272)))
     except Exception:
         return False
 
@@ -333,7 +498,11 @@ def get_cached_capture_metadata(record: FileRecord) -> bool | None:
 
 
 def _compute_image_fingerprint_full(
-    path: str | Path, *, with_tiles: bool = True, with_orientations: bool = True
+    path: str | Path,
+    *,
+    with_tiles: bool = True,
+    with_orientations: bool = True,
+    cache_capture_meta: bool = True,
 ) -> tuple[
     str | None,
     str | None,
@@ -343,42 +512,56 @@ def _compute_image_fingerprint_full(
     tuple[str, ...] | None,
     bool,
     str | None,
+    bool,
 ]:
     _ensure_image_deps()
     ensure_heif_registered()
 
-    import imagehash
     from PIL import Image
 
     path = Path(path)
     with Image.open(path) as img:
-        has_capture_meta = False if is_animated_image(img) else _extract_capture_metadata(img)
-        _store_capture_metadata(path, has_capture_meta)
-        img, width, height, animated = _upright_hash_source(img)
+        animated = is_animated_image(img)
+        exif = None
+        if animated:
+            has_capture_meta = False
+        else:
+            try:
+                exif = img.getexif()
+            except Exception:
+                exif = None
+            has_capture_meta = _extract_capture_metadata(img, exif=exif)
+        if cache_capture_meta:
+            _store_capture_metadata(path, has_capture_meta)
+        img, width, height, animated = _upright_hash_source(img, exif=exif, animated=animated)
 
-        frames = _hash_frames(img)
+        frames = _hash_frames(img, animated=animated)
         # Candidate lookup uses the first frame. Verification below preserves
         # frame order; XOR used to erase order and cancel repeated frame hashes.
-        phash = str(imagehash.phash(frames[0]))
-        dhash = str(imagehash.dhash(frames[0]))
-        mid_phash = (
-            str(imagehash.phash(frames[len(frames) // 2]))
-            if animated and len(frames) > 1
-            else None
-        )
+        gray0 = frames[0].convert("L")
+        d8_0 = _phash_dct_block(gray0.resize((32, 32), Image.Resampling.LANCZOS))
+        phash = _dct_block_to_hex(d8_0)
+        dhash = _dhash_hex_from_gray(gray0)
+        if animated and len(frames) > 1:
+            mid_gray = frames[len(frames) // 2].convert("L")
+            mid_phash: str | None = _dct_block_to_hex(
+                _phash_dct_block(mid_gray.resize((32, 32), Image.Resampling.LANCZOS))
+            )
+        else:
+            mid_phash = None
 
         tiles: tuple[str, ...] | None = None
         if with_tiles:
             try:
-                tiles = tuple(str(t) for frame in frames for t in _tile_phashes_from_image(frame))
+                tiles = tuple(t for frame in frames for t in _tile_phashes_from_image(frame))
             except Exception:
                 tiles = None
 
         orientations: tuple[str, ...] | None = None
         if with_orientations and not animated:
-            orientations = _orientation_phashes(frames[0])
+            orientations = _orientation_phashes_from_dct(d8_0)
 
-        return phash, dhash, width, height, tiles, orientations, animated, mid_phash
+        return phash, dhash, width, height, tiles, orientations, animated, mid_phash, has_capture_meta
 
 
 def compute_image_fingerprint(
@@ -391,7 +574,7 @@ def compute_image_fingerprint(
     ``orientation_phashes`` holds the pHash of each ``ORIENTATIONS`` entry for
     still images, and is None for animations.
     """
-    ph, dh, w, h, tiles, orientations, _animated, _mid = _compute_image_fingerprint_full(
+    ph, dh, w, h, tiles, orientations, _animated, _mid, _has_meta = _compute_image_fingerprint_full(
         path, with_tiles=with_tiles, with_orientations=with_orientations
     )
     return ph, dh, w, h, tiles, orientations
@@ -421,18 +604,14 @@ def decode_animation_midpoint_phash(stored: str | None) -> int | None:
 def _orientation_phashes(frame) -> tuple[str, ...]:
     """pHash of each non-identity orientation of a hashing frame.
 
-    pHash reduces its input to a 32×32 grayscale grid before the DCT. Turning
-    that grid is exact, so one resize serves all seven orientations.
+    pHash reduces its input to a 32×32 grayscale grid before the DCT. All 7
+    dihedral orientations follow directly from sign/transpose symmetries of the
+    single 8×8 low-frequency DCT block.
     """
-    import imagehash
     from PIL import Image as PILImage
 
-    side = 32  # imagehash.phash: hash_size 8 × highfreq_factor 4
-    grid = frame.convert("L").resize((side, side), PILImage.Resampling.LANCZOS)
-    return tuple(
-        str(imagehash.phash(grid.transpose(PILImage.Transpose[name])))
-        for name in ORIENTATIONS
-    )
+    grid = frame.convert("L").resize((32, 32), PILImage.Resampling.LANCZOS)
+    return _orientation_phashes_from_dct(_phash_dct_block(grid))
 
 
 def encode_orientation_phashes(values: tuple[str, ...]) -> str:
@@ -457,9 +636,17 @@ def _orient(img, orientation: str | None):
     return img.transpose(PILImage.Transpose[orientation])
 
 
-def _hash_frames(img, *, preserve_alpha: bool = False, max_side: int = HASH_MAX_SIDE) -> list:
+def _hash_frames(
+    img,
+    *,
+    preserve_alpha: bool = False,
+    max_side: int = HASH_MAX_SIDE,
+    animated: bool | None = None,
+) -> list:
     """Sample animations in playback order and time, independent of frame rate."""
-    if not is_animated_image(img):
+    if animated is None:
+        animated = is_animated_image(img)
+    if not animated:
         return [_downscale_for_hash(img, max_side, preserve_alpha=preserve_alpha)]
     starts = []
     duration = 0.0
@@ -485,13 +672,22 @@ def _image_hash_job(
     int | None,
     tuple[str, ...] | None,
     tuple[str, ...] | str | None,
+    bool | None,
     str | None,
 ]:
-    """Worker: (path, phash, dhash, width, height, tile_phashes, orientation_phashes, error)."""
+    """Worker: (path, phash, dhash, width, height, tile_phashes, orientation_phashes, has_capture_meta, error)."""
     try:
-        ph, dh, w, h, tiles, orientations, animated, mid_phash = _compute_image_fingerprint_full(
-            path
-        )
+        (
+            ph,
+            dh,
+            w,
+            h,
+            tiles,
+            orientations,
+            animated,
+            mid_phash,
+            has_capture_meta,
+        ) = _compute_image_fingerprint_full(path, cache_capture_meta=False)
         encoded_orientations: tuple[str, ...] | str | None = orientations
         if animated:
             encoded_orientations = (
@@ -499,33 +695,53 @@ def _image_hash_job(
                 if mid_phash
                 else ANIMATION_ORIENTATION_SENTINEL
             )
-        return path, ph, dh, w, h, tiles, encoded_orientations, None
+        return path, ph, dh, w, h, tiles, encoded_orientations, has_capture_meta, None
     except Exception as exc:
-        return path, None, None, None, None, None, None, f"{ERROR_IMAGE_HASH_FAILED}: {exc}"
+        return path, None, None, None, None, None, None, None, f"{ERROR_IMAGE_HASH_FAILED}: {exc}"
 
 
-def _tile_phashes_from_image(img, comparison_side: int = TILE_NORMALIZE) -> list:
+def _tile_phashes_from_image(img, comparison_side: int = TILE_NORMALIZE) -> list[str]:
     """pHash of 4 quadrants + center crop after size normalization."""
-    import imagehash
+    import numpy as np
     from PIL import Image as PILImage
 
     # Letterbox into a fixed square so aspect ratio is preserved and scales match.
     canvas = PILImage.new("RGB", (TILE_NORMALIZE, TILE_NORMALIZE), (0, 0, 0))
-    src = img.convert("RGB")
-    src.thumbnail((comparison_side, comparison_side), PILImage.Resampling.BILINEAR)
+    if img.mode == "RGB":
+        target = _thumbnail_size(img.width, img.height, comparison_side)
+        src = (
+            img.resize(target, PILImage.Resampling.BILINEAR, reducing_gap=2.0)
+            if target is not None
+            else img
+        )
+    else:
+        src = img.convert("RGB")
+        src.thumbnail((comparison_side, comparison_side), PILImage.Resampling.BILINEAR)
     ox = (TILE_NORMALIZE - src.width) // 2
     oy = (TILE_NORMALIZE - src.height) // 2
     canvas.paste(src, (ox, oy))
 
     w = h = TILE_NORMALIZE
-    regions = [
+    regions = (
         (0, 0, w // 2, h // 2),
         (w // 2, 0, w, h // 2),
         (0, h // 2, w // 2, h),
         (w // 2, h // 2, w, h),
         (w // 4, h // 4, w - w // 4, h - h // 4),  # center
-    ]
-    return [imagehash.phash(canvas.crop(box)) for box in regions]
+    )
+    basis, basis_t, _sr, _sc, _sb, _u64 = _dct_tables()
+    batch = np.stack(
+        [
+            np.asarray(
+                canvas.crop(box).convert("L").resize((32, 32), PILImage.Resampling.LANCZOS),
+                dtype=np.float64,
+            )
+            for box in regions
+        ]
+    )
+    d8_batch = (basis @ batch) @ basis_t
+    d8_batch[np.abs(d8_batch) < 1e-9] = 0.0
+    return [_dct_block_to_hex(d8_batch[i]) for i in range(5)]
 
 
 def _stat_key(path: str) -> tuple[str, int, int, int] | None:
@@ -582,11 +798,13 @@ def _crop_frame(frame, crop: tuple[int, int, int, int] | None, orig_w: int, orig
 
 @lru_cache(maxsize=DETAIL_CACHE_SIZE)
 def _verification_frames_cached(path: str, size: int, mtime_ns: int, ctime_ns: int):
-    """Unified stat-keyed 768px decode cache: ``(rgb_frames, rgba_frames, orig_w, orig_h)``.
+    """Unified stat-keyed 768px decode cache: ``(rgb_frames, rgba_frames, orig_w, orig_h, animated)``.
 
-    One decode per file serves tile pHashes, 128px dense/color checks, and
-    768px fine-detail verification, and invalidates immediately on any file
-    replacement (including preserved-size/mtime edits via ``ctime_ns``).
+    One decode per file serves tile pHashes, 128px dense/color checks, 768px
+    fine-detail verification, and edited-copy alignment, and invalidates
+    immediately on any file replacement (including preserved-size/mtime edits
+    via ``ctime_ns``). For opaque images, ``rgba_frames`` is ``None`` so we
+    avoid allocating full 768×768 RGBA buffers just to downscale to 128×128.
     """
     _ensure_image_deps()
     ensure_heif_registered()
@@ -594,22 +812,26 @@ def _verification_frames_cached(path: str, size: int, mtime_ns: int, ctime_ns: i
 
     try:
         with Image.open(path) as img:
-            img, width, height, _animated = _upright_hash_source(img, max_side=DETAIL_MAX_SIDE)
+            img, width, height, animated = _upright_hash_source(img, max_side=DETAIL_MAX_SIDE)
             has_alpha = _has_alpha_channel(img)
             try:
-                rgb = tuple(_hash_frames(img, max_side=DETAIL_MAX_SIDE))
+                rgb = tuple(_hash_frames(img, max_side=DETAIL_MAX_SIDE, animated=animated))
             except Exception:
                 rgb = None
-            try:
-                if not has_alpha and rgb is not None:
-                    rgba = tuple(frame.convert("RGBA") for frame in rgb)
-                else:
-                    rgba = tuple(_hash_frames(img, preserve_alpha=True, max_side=DETAIL_MAX_SIDE))
-            except Exception:
+            if has_alpha:
+                try:
+                    rgba = tuple(
+                        _hash_frames(
+                            img, preserve_alpha=True, max_side=DETAIL_MAX_SIDE, animated=animated
+                        )
+                    )
+                except Exception:
+                    rgba = None
+            else:
                 rgba = None
-            return rgb, rgba, width, height
+            return rgb, rgba, width, height, animated
     except Exception:
-        return None, None, None, None
+        return None, None, None, None, False
 
 
 @lru_cache(maxsize=TILE_CACHE_SIZE)
@@ -622,7 +844,9 @@ def _tile_phashes_cached(
     orientation: str | None = None,
     crop: tuple[int, int, int, int] | None = None,
 ) -> tuple[str, ...] | None:
-    frames, _rgba, orig_w, orig_h = _verification_frames_cached(path, size, mtime_ns, ctime_ns)
+    frames, _rgba, orig_w, orig_h, _animated = _verification_frames_cached(
+        path, size, mtime_ns, ctime_ns
+    )
     if frames is None:
         return None
     try:
@@ -634,7 +858,7 @@ def _tile_phashes_cached(
                 comparison_side,
             )
         ]
-        return tuple(str(t) for t in tiles)
+        return tuple(tiles)
     except Exception:
         return None
 
@@ -768,7 +992,10 @@ def _dense_thumbs_cached(
     if orientation is not None:
         upright = _dense_thumbs_cached(path, size, mtime_ns, ctime_ns, None, crop)
         return None if upright is None else tuple(_orient(frame, orientation) for frame in upright)
-    _rgb, frames, orig_w, orig_h = _verification_frames_cached(path, size, mtime_ns, ctime_ns)
+    rgb, rgba, orig_w, orig_h, _animated = _verification_frames_cached(
+        path, size, mtime_ns, ctime_ns
+    )
+    frames = rgba if rgba is not None else rgb
     if frames is None:
         return None
     try:
@@ -788,7 +1015,7 @@ def _dense_thumbs_for_path(
     *,
     crop: tuple[int, int, int, int] | None = None,
 ):
-    """Stat-keyed RGBA thumbnails for color and dense detail verification."""
+    """Stat-keyed RGB/RGBA thumbnails for color and dense detail verification."""
     key = _stat_key(path)
     if key is None:
         return None
@@ -797,6 +1024,16 @@ def _dense_thumbs_for_path(
 
 def _block_means(diff) -> tuple[float, float]:
     height, width = diff.shape
+    if (
+        height >= DENSE_GRID
+        and width >= DENSE_GRID
+        and height % DENSE_GRID == 0
+        and width % DENSE_GRID == 0
+    ):
+        bh = height // DENSE_GRID
+        bw = width // DENSE_GRID
+        means = diff.reshape(DENSE_GRID, bh, DENSE_GRID, bw).mean(axis=(1, 3))
+        return float(means.mean()), float(means.max())
     rows = [j * height // DENSE_GRID for j in range(DENSE_GRID + 1)]
     cols = [i * width // DENSE_GRID for i in range(DENSE_GRID + 1)]
     means = [
@@ -830,14 +1067,27 @@ def _dense_chroma_difference(ta, tb) -> tuple[float, float]:
     return _block_means(diff)
 
 
+@lru_cache(maxsize=DETAIL_CACHE_SIZE)
+def _detail_frames_cached(
+    path: str,
+    size: int,
+    mtime_ns: int,
+    ctime_ns: int,
+    crop: tuple[int, int, int, int] | None = None,
+):
+    rgb, _rgba, orig_w, orig_h, _animated = _verification_frames_cached(
+        path, size, mtime_ns, ctime_ns
+    )
+    if rgb is None:
+        return None
+    return tuple(_crop_frame(frame, crop, orig_w, orig_h).convert("L") for frame in rgb)
+
+
 def _detail_frames_for_path(path: str, crop: tuple[int, int, int, int] | None = None):
     key = _stat_key(path)
     if key is None:
         return None
-    rgb, _rgba, orig_w, orig_h = _verification_frames_cached(*key)
-    if rgb is None:
-        return None
-    return tuple(_crop_frame(frame, crop, orig_w, orig_h).convert("L") for frame in rgb)
+    return _detail_frames_cached(*key, crop)
 
 
 def _fine_detail_matches(
@@ -862,10 +1112,9 @@ def _fine_detail_matches(
         # Never invent detail by enlarging a small download. Both images get
         # the same sampling grid at the lower available resolution.
         size = min(a_turned.width, b_frame.width), min(a_turned.height, b_frame.height)
-        return aligned_detail_matches(
-            a_turned.resize(size, Image.Resampling.LANCZOS),
-            b_frame.resize(size, Image.Resampling.LANCZOS),
-        )
+        a_cmp = a_turned if a_turned.size == size else a_turned.resize(size, Image.Resampling.LANCZOS)
+        b_cmp = b_frame if b_frame.size == size else b_frame.resize(size, Image.Resampling.LANCZOS)
+        return aligned_detail_matches(a_cmp, b_cmp)
 
     if all(pair_matches(a, b) for a, b in zip(left, right, strict=True)):
         return True
@@ -917,17 +1166,28 @@ def _dense_frame_pair_ok(
 ) -> bool:
     import numpy as np
 
-    color_diff = np.abs(
-        np.asarray(ta, dtype=np.int16) - np.asarray(tb, dtype=np.int16)
-    )
-    if float(color_diff.reshape(-1, 4).mean(axis=0).max()) > DEFAULT_DENSE_COLOR_MEAN_MAX:
-        return False
+    if ta.mode == "RGB" and tb.mode == "RGB":
+        color_diff = np.abs(
+            np.asarray(ta, dtype=np.int16) - np.asarray(tb, dtype=np.int16)
+        )
+        if float(color_diff.reshape(-1, 3).mean(axis=0).max()) > DEFAULT_DENSE_COLOR_MEAN_MAX:
+            return False
+        has_alpha_pair = False
+    else:
+        ta_rgba = ta if ta.mode == "RGBA" else ta.convert("RGBA")
+        tb_rgba = tb if tb.mode == "RGBA" else tb.convert("RGBA")
+        color_diff = np.abs(
+            np.asarray(ta_rgba, dtype=np.int16) - np.asarray(tb_rgba, dtype=np.int16)
+        )
+        if float(color_diff.reshape(-1, 4).mean(axis=0).max()) > DEFAULT_DENSE_COLOR_MEAN_MAX:
+            return False
+        has_alpha_pair = True
     mean, worst = _dense_frame_difference(ta, tb)
     if worst > local_max and mean > 0 and worst / mean > concentration:
         return False
     # Alpha-only edits can reveal/hide a local subject without changing RGB.
-    if np.any(color_diff[:, :, 3]):
-        mean, worst = _dense_frame_difference(ta.getchannel("A"), tb.getchannel("A"))
+    if has_alpha_pair and np.any(color_diff[:, :, 3]):
+        mean, worst = _dense_frame_difference(ta_rgba.getchannel("A"), tb_rgba.getchannel("A"))
         if worst > local_max and mean > 0 and worst / mean > concentration:
             return False
     # Isoluminant local patches keep grayscale identical while shifting Cb/Cr.
@@ -1259,16 +1519,17 @@ def _cropped_roi_hashes(
     path: str, crop: tuple[int, int, int, int]
 ) -> tuple[int, tuple[str, ...]] | None:
     """Compute cropped-ROI pHash and 7 turned pHashes from the unified 768px cache."""
-    import imagehash
+    from PIL import Image as PILImage
 
     key = _stat_key(path)
     if key is None:
         return None
-    rgb, _rgba, orig_w, orig_h = _verification_frames_cached(*key)
+    rgb, _rgba, orig_w, orig_h, _animated = _verification_frames_cached(*key)
     if not rgb:
         return None
     roi = _crop_frame(rgb[0], crop, orig_w, orig_h)
-    return int(str(imagehash.phash(roi)), 16), _orientation_phashes(roi)
+    d8 = _phash_dct_block(roi.convert("L").resize((32, 32), PILImage.Resampling.LANCZOS))
+    return int(_dct_block_to_hex(d8), 16), _orientation_phashes_from_dct(d8)
 
 
 def _group_runs_by_first(
@@ -1384,7 +1645,7 @@ def find_similar_image_groups(
             cancelled=cancelled,
             chunk_size=hash_chunk,
         )
-        for path, ph, dh, w, h, tiles, orientations, err in results:
+        for path, ph, dh, w, h, tiles, orientations, has_capture_meta, err in results:
             rec = by_path[path]
             if err:
                 if path not in backfilling:
@@ -1403,9 +1664,12 @@ def find_similar_image_groups(
             if h:
                 rec.height = h
             if rec.capture_metadata is None:
-                cached_meta = get_cached_capture_metadata(rec)
-                if cached_meta is not None:
-                    rec.capture_metadata = cached_meta
+                if has_capture_meta is not None:
+                    rec.capture_metadata = has_capture_meta
+                else:
+                    cached_meta = get_cached_capture_metadata(rec)
+                    if cached_meta is not None:
+                        rec.capture_metadata = cached_meta
 
     if progress:
         progress("image-hash", total, total)
@@ -1732,6 +1996,7 @@ def clear_image_comparison_cache() -> None:
     _verification_frames_cached.cache_clear()
     _tile_phashes_cached.cache_clear()
     _dense_thumbs_cached.cache_clear()
+    _detail_frames_cached.cache_clear()
     with _CAPTURE_METADATA_LOCK:
         _CAPTURE_METADATA_CACHE.clear()
     from .edited_copy import clear_edited_copy_cache
@@ -1984,6 +2249,7 @@ def canonical_pixel_sha256(path: str | Path) -> str | None:
     """SHA-256 of canonical EXIF-transposed sRGB pixel bytes for still images."""
     ensure_heif_registered()
     try:
+        import numpy as np
         from PIL import Image, ImageOps
 
         with Image.open(path) as img:
@@ -1991,9 +2257,17 @@ def canonical_pixel_sha256(path: str | Path) -> str | None:
                 return None
             icc = getattr(img, "info", {}).get("icc_profile")
             has_alpha = _has_alpha_channel(img)
-            upright = ImageOps.exif_transpose(img)
+            if img.format in HEADER_ORIENTATION_FORMATS:
+                orient = img.getexif().get(EXIF_ORIENTATION, 1)
+                upright = (
+                    ImageOps.exif_transpose(img)
+                    if orient in _EXIF_TRANSPOSE_ORIENTATIONS
+                    else img
+                )
+            else:
+                upright = ImageOps.exif_transpose(img)
             mode = "RGBA" if has_alpha else "RGB"
-            converted = upright.convert(mode)
+            converted = upright if upright.mode == mode else upright.convert(mode)
             converted = _convert_icc_to_srgb(converted, icc)
             if converted.mode == "RGBA":
                 min_alpha, max_alpha = converted.getchannel("A").getextrema()
@@ -2002,7 +2276,8 @@ def canonical_pixel_sha256(path: str | Path) -> str | None:
             header = f"{converted.mode}:{converted.width}x{converted.height}:".encode("ascii")
             hasher = hashlib.sha256()
             hasher.update(header)
-            hasher.update(converted.tobytes())
+            pixels = np.ascontiguousarray(np.asarray(converted))
+            hasher.update(memoryview(pixels))
             return hasher.hexdigest()
     except Exception:
         return None

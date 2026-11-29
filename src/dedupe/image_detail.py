@@ -5,6 +5,8 @@ small changes matter wherever they occur, including hair, hands and backgrounds.
 """
 from __future__ import annotations
 
+import threading
+
 # Local contrast normalization is the structural term of SSIM. Its stabilizer
 # is (0.03 * 255)^2, which prevents JPEG noise in flat regions dominating it.
 STRUCTURE_STABILIZER = (0.03 * 255) ** 2
@@ -21,6 +23,54 @@ SMALL_DETAIL_WINDOWS = (5, 7, 15)
 SMALL_THUMBNAIL_SIDE = 256
 TINY_THUMBNAIL_SIDE = 192
 MIN_CHANGED_WINDOWS = 4
+
+_CV2_LOCK = threading.Lock()
+_CV2_UNSET = object()
+_CV2_MOD: object = _CV2_UNSET
+
+
+def _get_cv2():
+    """Return cv2 configured for single-threaded worker use, or None if unavailable."""
+    global _CV2_MOD
+    if _CV2_MOD is not _CV2_UNSET:
+        return _CV2_MOD
+    with _CV2_LOCK:
+        if _CV2_MOD is not _CV2_UNSET:
+            return _CV2_MOD
+        try:
+            import cv2
+
+            set_threads = getattr(cv2, "setNumThreads", None)
+            if callable(set_threads):
+                set_threads(1)
+            _CV2_MOD = cv2
+        except ImportError:
+            _CV2_MOD = None
+        return _CV2_MOD
+
+
+def _gaussian_blur(arr, sigma: float, cv2):
+    """Gaussian blur matching scipy.ndimage.gaussian_filter(..., mode='reflect')."""
+    if cv2 is not None:
+        rad = int(4.0 * sigma + 0.5)
+        ksize = 2 * rad + 1
+        return cv2.GaussianBlur(
+            arr, (ksize, ksize), sigmaX=sigma, sigmaY=sigma, borderType=cv2.BORDER_REFLECT
+        )
+    from scipy.ndimage import gaussian_filter
+
+    return gaussian_filter(arr, sigma)
+
+
+def _uniform_box(arr, window: int, cv2):
+    """Mean box filter matching scipy.ndimage.uniform_filter(..., mode='reflect')."""
+    if cv2 is not None:
+        return cv2.boxFilter(
+            arr, -1, (window, window), normalize=True, borderType=cv2.BORDER_REFLECT
+        )
+    from scipy.ndimage import uniform_filter
+
+    return uniform_filter(arr, window)
 
 
 def _exposure_match(left, right, valid):
@@ -42,7 +92,15 @@ def _exposure_match(left, right, valid):
     return np.clip(left * scale + bias, 0, 255)
 
 
-def _tone_curve_match(left, right, valid):
+def _tone_curve_match(
+    left,
+    right,
+    valid,
+    *,
+    integer_inputs: bool = False,
+    raw_left=None,
+    raw_right=None,
+):
     """Map ``left`` intensities onto ``right`` with a monotone curve.
 
     Accommodates non-linear tone edits (gamma, S-curves, strong contrast) on
@@ -54,8 +112,24 @@ def _tone_curve_match(left, right, valid):
     valid_count = int(np.count_nonzero(valid))
     if valid_count < 1024:
         return _exposure_match(left, right, valid)
-    source_levels = np.clip(np.rint(left[valid]), 0, 255).astype(np.intp)
-    target_levels = np.clip(np.rint(right[valid]), 0, 255).astype(np.intp)
+    all_valid = valid_count == valid.size
+    if integer_inputs:
+        if raw_left is not None and raw_right is not None:
+            if all_valid:
+                source_levels = raw_left.ravel().astype(np.intp)
+                target_levels = raw_right.ravel().astype(np.intp)
+            else:
+                source_levels = raw_left[valid].astype(np.intp)
+                target_levels = raw_right[valid].astype(np.intp)
+        elif all_valid:
+            source_levels = left.ravel().astype(np.intp)
+            target_levels = right.ravel().astype(np.intp)
+        else:
+            source_levels = left[valid].astype(np.intp)
+            target_levels = right[valid].astype(np.intp)
+    else:
+        source_levels = np.clip(np.rint(left[valid]), 0, 255).astype(np.intp)
+        target_levels = np.clip(np.rint(right[valid]), 0, 255).astype(np.intp)
     counts = np.bincount(source_levels * 256 + target_levels, minlength=256 * 256).reshape(256, 256)
     totals = counts.sum(axis=1)
     min_samples = max(4, min(20, valid_count // 1024))
@@ -68,6 +142,9 @@ def _tone_curve_match(left, right, valid):
     upper = (cumulative > middle).argmax(axis=1)
     curve = np.interp(np.arange(256), np.flatnonzero(known), (lower + upper) / 2)
     curve = np.maximum.accumulate(curve)
+    if integer_inputs:
+        idx = raw_left if raw_left is not None else left.astype(np.intp)
+        return curve.astype(np.float32)[idx]
     clipped = np.clip(left, 0, 255)
     idx0 = np.floor(clipped).astype(np.intp)
     idx1 = np.minimum(255, idx0 + 1)
@@ -75,16 +152,69 @@ def _tone_curve_match(left, right, valid):
     return (curve[idx0] * (1.0 - frac) + curve[idx1] * frac).astype(np.float32)
 
 
-def _register(left, right, valid):
+def _warp_affine_inverse(arr, rotation, offset, cv2, *, constant_zero: bool = False):
+    """Apply inverse affine transform matching scipy.ndimage.affine_transform(order=1)."""
+    import numpy as np
+
+    if cv2 is not None:
+        h, w = arr.shape
+        m = np.array(
+            [
+                [rotation[1, 1], rotation[1, 0], offset[1]],
+                [rotation[0, 1], rotation[0, 0], offset[0]],
+            ],
+            dtype=np.float64,
+        )
+        flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+        if constant_zero:
+            return cv2.warpAffine(
+                arr, m, (w, h), flags=flags, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+            )
+        return cv2.warpAffine(arr, m, (w, h), flags=flags, borderMode=cv2.BORDER_REPLICATE)
+    from scipy.ndimage import affine_transform
+
+    if constant_zero:
+        return affine_transform(arr, rotation, offset, order=1, mode="constant", cval=0)
+    return affine_transform(arr, rotation, offset, order=1, mode="nearest")
+
+
+def _register(left, right, valid, cv2=None):
     """Fit only a small whole-frame turn/translation, never local subject motion."""
     import numpy as np
-    from scipy.ndimage import affine_transform, gaussian_filter, zoom
     from scipy.optimize import minimize
 
     factor = min(1.0, 128 / max(left.shape))
-    a = zoom(gaussian_filter(left, .8 / factor), factor, order=1)
-    b = zoom(gaussian_filter(right, .8 / factor), factor, order=1)
-    mask = zoom(valid.astype(float), factor, order=0) > .99
+    if cv2 is not None:
+        out_h = max(1, round(left.shape[0] * factor))
+        out_w = max(1, round(left.shape[1] * factor))
+        if factor < 1.0:
+            blur_sigma = 0.8 / factor
+            a = cv2.resize(
+                _gaussian_blur(left, blur_sigma, cv2),
+                (out_w, out_h),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            b = cv2.resize(
+                _gaussian_blur(right, blur_sigma, cv2),
+                (out_w, out_h),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            mask = (
+                cv2.resize(
+                    valid.astype(np.uint8), (out_w, out_h), interpolation=cv2.INTER_NEAREST
+                )
+                > 0
+            )
+        else:
+            a = _gaussian_blur(left, 0.8, cv2)
+            b = _gaussian_blur(right, 0.8, cv2)
+            mask = valid.copy()
+    else:
+        from scipy.ndimage import gaussian_filter, zoom
+
+        a = zoom(gaussian_filter(left, 0.8 / factor), factor, order=1)
+        b = zoom(gaussian_filter(right, 0.8 / factor), factor, order=1)
+        mask = zoom(valid.astype(float), factor, order=0) > 0.99
     mask[:3] = mask[-3:] = False
     mask[:, :3] = mask[:, -3:] = False
     if mask.sum() < 64:
@@ -92,49 +222,62 @@ def _register(left, right, valid):
     # Normalize exposure on the proxy frames so brightness/gamma edits do not
     # saturate the clipped residual loss before spatial alignment runs.
     a_proxy = _exposure_match(a, b, mask)
+    b_masked = b[mask]
 
     def matrix(parameters, shape):
         angle, dy, dx = parameters
         angle = np.deg2rad(angle)
-        rotation = np.array([[np.cos(angle), -np.sin(angle)],
-                             [np.sin(angle), np.cos(angle)]])
+        cos_a = np.cos(angle)
+        sin_a = np.sin(angle)
+        rotation = np.array([[cos_a, -sin_a], [sin_a, cos_a]])
         center = (np.array(shape) - 1) / 2
         return rotation, center - rotation @ center + np.array([dy, dx])
 
     def loss(parameters):
         rotation, offset = matrix(parameters, a.shape)
-        moved = affine_transform(a_proxy, rotation, offset, order=1, mode="nearest")
-        difference = np.abs(moved[mask] - b[mask])
+        moved = _warp_affine_inverse(a_proxy, rotation, offset, cv2, constant_zero=False)
+        difference = np.abs(moved[mask] - b_masked)
         # A changed mouth or hand must not steer the global alignment.
         return float(np.minimum(difference, 12).mean())
 
-    initial = loss((0, 0, 0))
+    initial = float(np.minimum(np.abs(a_proxy[mask] - b_masked), 12).mean())
     if initial < 1.0:
         return left, valid
-    result = minimize(loss, (0, 0, 0), method="Powell",
-                      bounds=((-3, 3), (-2.0, 2.0), (-2.0, 2.0)),
-                      options={"maxiter": 16, "xtol": .01, "ftol": .002})
-    if result.fun >= initial * .95:
+    result = minimize(
+        loss,
+        (0, 0, 0),
+        method="Powell",
+        bounds=((-3, 3), (-2.0, 2.0), (-2.0, 2.0)),
+        options={"maxiter": 16, "xtol": 0.01, "ftol": 0.002},
+    )
+    if result.fun >= initial * 0.95:
         return left, valid
     angle, dy, dx = result.x
     rotation, offset = matrix((angle, dy / factor, dx / factor), left.shape)
-    moved = affine_transform(left, rotation, offset, order=1, mode="nearest")
+    moved = _warp_affine_inverse(left, rotation, offset, cv2, constant_zero=False)
     # Rotated exports can contain a narrow filled border in either image.
     # Exclude that uncertain edge, including the smoothing kernel's reach.
-    border = int(np.ceil(abs(np.deg2rad(angle)) * max(left.shape) / 2
-                         + max(abs(dy), abs(dx)) / factor)) + 3
+    border = int(
+        np.ceil(
+            abs(np.deg2rad(angle)) * max(left.shape) / 2
+            + max(abs(dy), abs(dx)) / factor
+        )
+    ) + 3
     interior = valid.copy()
     interior[:border] = interior[-border:] = False
     interior[:, :border] = interior[:, -border:] = False
-    support = affine_transform(interior.astype(float), rotation, offset, order=1,
-                               mode="constant", cval=0) > .999
+    support = (
+        _warp_affine_inverse(
+            interior.astype(np.float32), rotation, offset, cv2, constant_zero=True
+        )
+        > 0.999
+    )
     return moved, interior & support
 
 
-def _window_support(mask, window: int, whole_frame: bool):
+def _window_support(mask, window: int, whole_frame: bool, cv2=None):
     """Pixels whose whole ``window`` neighborhood is valid and inside the frame."""
     import numpy as np
-    from scipy.ndimage import minimum_filter
 
     if whole_frame and window % 2:
         # Every pixel is valid, so a window has full support exactly when it
@@ -143,6 +286,19 @@ def _window_support(mask, window: int, whole_frame: bool):
         support = np.zeros(mask.shape, dtype=bool)
         support[edge : mask.shape[0] - edge, edge : mask.shape[1] - edge] = True
         return support
+    if cv2 is not None and window % 2:
+        kernel = np.ones((window, window), dtype=np.uint8)
+        return (
+            cv2.erode(
+                mask.astype(np.uint8),
+                kernel,
+                borderType=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            > 0
+        )
+    from scipy.ndimage import minimum_filter
+
     return minimum_filter(mask, size=window, mode="constant", cval=0)
 
 
@@ -156,8 +312,16 @@ def _min_component_area(window: int, valid_area: int, small: bool) -> int:
     return max(16, int(valid_area * 0.00015))
 
 
-def _max_component_size(mask) -> int:
+def _max_component_size(mask, cv2=None) -> int:
     import numpy as np
+
+    if cv2 is not None:
+        n_cc, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
+            mask.astype(np.uint8), connectivity=4
+        )
+        if n_cc <= 1:
+            return 0
+        return int(stats[1:, cv2.CC_STAT_AREA].max())
     from scipy.ndimage import label
 
     labels, n_components = label(mask)
@@ -175,28 +339,49 @@ def aligned_detail_matches(left, right, *, valid=None) -> bool:
     subject edits while tolerating global compression and filtering.
     """
     import numpy as np
-    from scipy.ndimage import gaussian_filter, uniform_filter
 
-    a, b = np.asarray(left, dtype=np.float32), np.asarray(right, dtype=np.float32)
+    raw_a, raw_b = np.asarray(left), np.asarray(right)
+    both_uint8 = raw_a.dtype == np.uint8 and raw_b.dtype == np.uint8
+    a = raw_a.astype(np.float32, copy=False)
+    b = raw_b.astype(np.float32, copy=False)
     if a.ndim != 2 or a.shape != b.shape or not a.size:
         return False
     mask = np.ones(a.shape, dtype=bool) if valid is None else np.asarray(valid, dtype=bool)
-    if mask.shape != a.shape or not mask.any() or not np.isfinite(a).all() or not np.isfinite(b).all():
+    if (
+        mask.shape != a.shape
+        or not mask.any()
+        or (not both_uint8 and (not np.isfinite(a).all() or not np.isfinite(b).all()))
+    ):
         return False
-    if np.array_equal(a, b):
+    if np.array_equal(raw_a, raw_b) if both_uint8 else np.array_equal(a, b):
         return True
+    cv2 = _get_cv2()
     # Fit toward the brighter image: highlight clipping is reproducible in
     # this direction but cannot be undone in the reverse direction.
     if float(a[mask].mean()) > float(b[mask].mean()):
         a, b = b, a
-    a, mask = _register(a, b, mask)
+        raw_a, raw_b = raw_b, raw_a
+    a_before = a
+    a, mask = _register(a, b, mask, cv2=cv2)
     if not mask.any():
         return False
-    a = _tone_curve_match(a, b, mask)
+    int_fast = both_uint8 and (a is a_before)
+    a = _tone_curve_match(
+        a,
+        b,
+        mask,
+        integer_inputs=int_fast,
+        raw_left=raw_a if int_fast else None,
+        raw_right=raw_b if int_fast else None,
+    )
     min_dim = min(a.shape)
     small = min_dim <= SMALL_THUMBNAIL_SIDE
-    sigma = max(0.35, 0.8 * min_dim / SMALL_THUMBNAIL_SIDE) if min_dim < SMALL_THUMBNAIL_SIDE else 0.8
-    a, b = gaussian_filter(a, sigma), gaussian_filter(b, sigma)
+    sigma = (
+        max(0.35, 0.8 * min_dim / SMALL_THUMBNAIL_SIDE)
+        if min_dim < SMALL_THUMBNAIL_SIDE
+        else 0.8
+    )
+    a, b = _gaussian_blur(a, sigma, cv2), _gaussian_blur(b, sigma, cv2)
     difference = np.abs(a - b)
     if float(difference[mask].max()) <= LOCAL_RESIDUAL_MAX:
         return True
@@ -210,7 +395,11 @@ def aligned_detail_matches(left, right, *, valid=None) -> bool:
         windows = SMALL_DETAIL_WINDOWS
         scale = min(1.0, min_dim / SMALL_THUMBNAIL_SIDE)
         stabilizer = STRUCTURE_STABILIZER * (scale * scale) * 0.5
-        se_max = TINY_STRUCTURE_ERROR_MAX if min_dim <= TINY_THUMBNAIL_SIDE else SMALL_STRUCTURE_ERROR_MAX
+        se_max = (
+            TINY_STRUCTURE_ERROR_MAX
+            if min_dim <= TINY_THUMBNAIL_SIDE
+            else SMALL_STRUCTURE_ERROR_MAX
+        )
     else:
         windows = DETAIL_WINDOWS
         stabilizer = STRUCTURE_STABILIZER
@@ -218,29 +407,29 @@ def aligned_detail_matches(left, right, *, valid=None) -> bool:
     for window in windows:
         if min_dim < window:
             continue
-        support = _window_support(mask, window, whole_frame)
+        support = _window_support(mask, window, whole_frame, cv2=cv2)
         if not support.any():
             continue
         checked = True
-        local_diff = uniform_filter(difference, window)
+        local_diff = _uniform_box(difference, window, cv2)
         min_cc = _min_component_area(window, valid_area, small)
         high_residual = support & (local_diff > residual_floor)
         if np.count_nonzero(high_residual) < min_cc:
             continue
         solid_min = max(9 if small else 16, min_cc // 2)
         solid = support & (local_diff > solid_floor)
-        if np.count_nonzero(solid) >= solid_min and _max_component_size(solid) >= solid_min:
+        if np.count_nonzero(solid) >= solid_min and _max_component_size(solid, cv2=cv2) >= solid_min:
             return False
-        mean_a, mean_b = uniform_filter(a, window), uniform_filter(b, window)
-        variance_a = np.maximum(0, uniform_filter(a * a, window) - mean_a * mean_a)
-        variance_b = np.maximum(0, uniform_filter(b * b, window) - mean_b * mean_b)
-        covariance = uniform_filter(a * b, window) - mean_a * mean_b
+        mean_a, mean_b = _uniform_box(a, window, cv2), _uniform_box(b, window, cv2)
+        variance_a = np.maximum(0, _uniform_box(a * a, window, cv2) - mean_a * mean_a)
+        variance_b = np.maximum(0, _uniform_box(b * b, window, cv2) - mean_b * mean_b)
+        covariance = _uniform_box(a * b, window, cv2) - mean_a * mean_b
         denom = 2.0 * np.sqrt(variance_a * variance_b) + stabilizer
         structural_error = 1.0 - np.clip((2.0 * covariance + stabilizer) / denom, 0.0, 1.0)
         contrast_collapse = 1.0 - denom / (variance_a + variance_b + stabilizer)
         changed = high_residual & (
             (structural_error > se_max) | (contrast_collapse > CONTRAST_COLLAPSE_MAX)
         )
-        if np.count_nonzero(changed) >= min_cc and _max_component_size(changed) >= min_cc:
+        if np.count_nonzero(changed) >= min_cc and _max_component_size(changed, cv2=cv2) >= min_cc:
             return False
     return checked

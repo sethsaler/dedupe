@@ -1255,7 +1255,7 @@ def test_still_multi_image_formats_and_animation_sentinel_and_fps_decimation(
     frames_b = [frames_a[0], *frames_a[1:], frames_a[-1]][:8]
     frames_b[0].save(gif_b, save_all=True, append_images=frames_b[1:], duration=100, loop=0)
 
-    _path_a, ph, dh, w, h, tiles, ori, err_a = module._image_hash_job(str(gif_a))
+    _path_a, ph, dh, w, h, tiles, ori, _meta_a, err_a = module._image_hash_job(str(gif_a))
     assert err_a is None
     assert module.is_animation_orientation_sentinel(ori)
     assert module.decode_animation_midpoint_phash(ori) is not None
@@ -1266,7 +1266,9 @@ def test_still_multi_image_formats_and_animation_sentinel_and_fps_decimation(
     rec_a.tile_phashes = module.encode_tile_phashes(tiles)
     rec_a.orientation_phashes = ori
 
-    _path_b, ph_b, dh_b, w_b, h_b, tiles_b, ori_b, err_b = module._image_hash_job(str(gif_b))
+    _path_b, ph_b, dh_b, w_b, h_b, tiles_b, ori_b, _meta_b, err_b = module._image_hash_job(
+        str(gif_b)
+    )
     assert err_b is None
     rec_b = _rec_for(gif_b)
     rec_b.media_type = MediaType.GIF
@@ -1516,3 +1518,62 @@ def test_hashing_captures_exif_metadata_so_grouping_skips_reopen(
     monkeypatch.setattr(PILImage, "open", forbid_open)
     assert _has_capture_metadata(r_cam) is True
     assert _has_capture_metadata(r_plain) is False
+
+
+def test_dct_matrix_and_dihedral_orientations_match_imagehash(tmp_path: Path) -> None:
+    """Precomputed 8×32 DCT-II matrix + dihedral symmetries match imagehash.phash bit-for-bit."""
+    import imagehash
+
+    import dedupe.similar_image as module
+
+    src = Image.open(ASTRONAUT).convert("RGB")
+    grid = src.convert("L").resize((32, 32), Image.Resampling.LANCZOS)
+    d8 = module._phash_dct_block(grid)
+    assert module._dct_block_to_hex(d8) == str(imagehash.phash(src))
+    expected_orients = tuple(
+        str(imagehash.phash(grid.transpose(Image.Transpose[name])))
+        for name in module.ORIENTATIONS
+    )
+    assert module._orientation_phashes_from_dct(d8) == expected_orients
+
+    # Flat/constant-luminance images must not flip signs from float64 roundoff.
+    flat = Image.new("RGB", (64, 64), (88, 88, 88))
+    flat_grid = flat.convert("L").resize((32, 32), Image.Resampling.LANCZOS)
+    flat_d8 = module._phash_dct_block(flat_grid)
+    assert module._dct_block_to_hex(flat_d8) == str(imagehash.phash(flat))
+    assert all(h == str(imagehash.phash(flat)) for h in module._orientation_phashes_from_dct(flat_d8))
+
+
+def test_icc_transform_cache_detects_srgb_identity() -> None:
+    """Standard sRGB ICC profiles cache as exact identity transforms (zero-cost skip)."""
+    from PIL import ImageCms
+
+    import dedupe.similar_image as module
+
+    srgb_bytes = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    module._icc_transform_cached.cache_clear()
+    is_identity, xform = module._icc_transform_cached(srgb_bytes, "RGB")
+    assert is_identity is True
+    assert xform is None
+
+    img = Image.open(ASTRONAUT).convert("RGB")
+    assert module._convert_icc_to_srgb(img, srgb_bytes) is img
+
+
+def test_image_hash_job_returns_capture_metadata_directly(tmp_path: Path) -> None:
+    """_image_hash_job returns has_capture_meta in its tuple without relying on process-local cache."""
+    import dedupe.similar_image as module
+
+    src = Image.open(ASTRONAUT).convert("RGB")
+    exif = Image.Exif()
+    exif[271] = "Nikon"
+    exif[36867] = "2025:06:01 12:00:00"
+    cam = tmp_path / "cam.jpg"
+    plain = tmp_path / "plain.jpg"
+    src.save(cam, quality=90, exif=exif)
+    src.save(plain, quality=90)
+
+    res_cam = module._image_hash_job(str(cam))
+    res_plain = module._image_hash_job(str(plain))
+    assert res_cam[7] is True and res_cam[8] is None
+    assert res_plain[7] is False and res_plain[8] is None

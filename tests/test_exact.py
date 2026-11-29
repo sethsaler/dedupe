@@ -403,3 +403,29 @@ def test_classify_pixel_exact_group_honors_cancel_and_skips_siblings_on_failed_k
     basis, explanations = classify_pixel_exact_group([rec_a, rec_b], keeper_path=rec_a.path)
     assert basis is None and explanations == {}
     assert called == [rec_a.path]
+
+
+def test_file_sha256_fast_path_for_small_files_with_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Files <= 2 MiB use hashlib.file_digest even with a cancel callback, honoring pre-read cancel."""
+    from dedupe import exact as module
+
+    small = tmp_path / "small.bin"
+    payload = b"hello world" * 1024
+    small.write_bytes(payload)
+
+    with pytest.raises(InterruptedError, match="scan cancelled"):
+        file_sha256(small, cancelled=lambda: True)
+
+    used_fast_path = []
+    real_digest = module.hashlib.file_digest
+
+    def spy_digest(fh, algo):
+        used_fast_path.append(fh.name)
+        return real_digest(fh, algo)
+
+    monkeypatch.setattr(module.hashlib, "file_digest", spy_digest)
+    got = file_sha256(small, cancelled=lambda: False)
+    assert got == file_sha256(small)
+    assert len(used_fast_path) == 2

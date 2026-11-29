@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +16,7 @@ ProgressCb = Callable[[str, int, int], None]
 
 PARTIAL_SIZE = 64 * 1024
 CHUNK_SIZE = 1024 * 1024
+FILE_DIGEST_FAST_MAX_BYTES = 2 * 1024 * 1024
 LARGE_SPARSE_FILTER_MIN_BYTES = 4 * 1024 * 1024
 _JPEG_EXTS = frozenset({".jpg", ".jpeg"})
 
@@ -40,8 +42,10 @@ def file_sha256(
             return hashlib.file_digest(f, "sha256").hexdigest()
     if cancelled():
         raise InterruptedError("scan cancelled")
-    h = hashlib.sha256()
     with open(path, "rb") as f:
+        if os.fstat(f.fileno()).st_size <= FILE_DIGEST_FAST_MAX_BYTES:
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
         while True:
             if cancelled():
                 raise InterruptedError("scan cancelled")
@@ -49,7 +53,7 @@ def file_sha256(
             if not chunk:
                 break
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
 
 
 _DEFAULT_FILE_SHA256 = file_sha256

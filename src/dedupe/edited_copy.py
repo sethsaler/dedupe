@@ -105,6 +105,7 @@ def _prepare_rgb_frame(path: str, crop: tuple[int, int, int, int] | None):
     from PIL import Image, ImageOps
 
     from .similar_image import (
+        _EXIF_TRANSPOSE_ORIENTATIONS,
         EXIF_ORIENTATION,
         HEADER_ORIENTATION_FORMATS,
         QUARTER_TURN_EXIF_ORIENTATIONS,
@@ -112,8 +113,20 @@ def _prepare_rgb_frame(path: str, crop: tuple[int, int, int, int] | None):
         _composite_neutral_matte,
         _convert_icc_to_srgb,
         _has_alpha_channel,
+        _stat_key,
+        _thumbnail_size,
+        _verification_frames_cached,
         ensure_heif_registered,
     )
+
+    if crop is None:
+        key = _stat_key(path)
+        if key is not None:
+            rgb, _rgba, _orig_w, _orig_h, animated = _verification_frames_cached(*key)
+            if animated:
+                return None
+            if rgb:
+                return rgb[0]
 
     ensure_heif_registered()
     with Image.open(path) as source:
@@ -122,10 +135,9 @@ def _prepare_rgb_frame(path: str, crop: tuple[int, int, int, int] | None):
         icc = getattr(source, "info", {}).get("icc_profile")
         has_alpha = _has_alpha_channel(source)
         orig_w, orig_h = source.size
-        if (
-            source.format in HEADER_ORIENTATION_FORMATS
-            and source.getexif().get(EXIF_ORIENTATION, 1) in QUARTER_TURN_EXIF_ORIENTATIONS
-        ):
+        in_header_formats = source.format in HEADER_ORIENTATION_FORMATS
+        orient = source.getexif().get(EXIF_ORIENTATION, 1) if in_header_formats else 1
+        if in_header_formats and orient in QUARTER_TURN_EXIF_ORIENTATIONS:
             orig_w, orig_h = orig_h, orig_w
         if crop is not None:
             crop_w = max(1, crop[2] - crop[0])
@@ -138,11 +150,14 @@ def _prepare_rgb_frame(path: str, crop: tuple[int, int, int, int] | None):
                 source.draft("RGB", (draft_side, draft_side))
             except Exception:
                 pass
-        frame = ImageOps.exif_transpose(source)
+        if in_header_formats and orient not in _EXIF_TRANSPOSE_ORIENTATIONS:
+            frame = source
+        else:
+            frame = ImageOps.exif_transpose(source)
         if crop is not None:
             fw, fh = frame.size
             # Use post-transpose display dimensions when non-header format was decoded.
-            ref_w, ref_h = (orig_w, orig_h) if source.format in HEADER_ORIENTATION_FORMATS else (fw, fh)
+            ref_w, ref_h = (orig_w, orig_h) if in_header_formats else (fw, fh)
             if ref_w > 0 and ref_h > 0:
                 sx, sy = fw / ref_w, fh / ref_h
                 box = (
@@ -153,10 +168,20 @@ def _prepare_rgb_frame(path: str, crop: tuple[int, int, int, int] | None):
                 )
                 if box[2] > box[0] and box[3] > box[1]:
                     frame = frame.crop(box)
-        frame = frame.convert("RGBA" if has_alpha else "RGB")
-        frame.thumbnail((768, 768))
+        target_mode = "RGBA" if has_alpha else "RGB"
+        if frame.mode == target_mode:
+            target = _thumbnail_size(frame.width, frame.height, 768)
+            if target is not None:
+                frame = frame.resize(target, Image.Resampling.BICUBIC, reducing_gap=2.0)
+            elif frame is source:
+                frame = frame.copy()
+        else:
+            frame = frame.convert(target_mode)
+            frame.thumbnail((768, 768))
         frame = _convert_icc_to_srgb(frame, icc)
-        return _composite_neutral_matte(frame) if has_alpha else frame.convert("RGB")
+        if has_alpha:
+            return _composite_neutral_matte(frame)
+        return frame if frame.mode == "RGB" else frame.convert("RGB")
 
 
 @lru_cache(maxsize=128)
@@ -465,18 +490,17 @@ def _chroma_agrees(cv2, left_cbcr, right_cbcr, transform, left_shape, right_shap
         > 0
     )
     diff = np.abs(warped - right_cbcr.astype(np.float32)).max(axis=2)
-    ys = np.linspace(0, CHROMA_THUMB_SIZE, CHROMA_GRID + 1, dtype=int)
-    xs = np.linspace(0, CHROMA_THUMB_SIZE, CHROMA_GRID + 1, dtype=int)
-    block_means = []
-    for r in range(CHROMA_GRID):
-        for c in range(CHROMA_GRID):
-            valid = overlap[ys[r] : ys[r + 1], xs[c] : xs[c + 1]]
-            if valid.size and valid.mean() > 0.8:
-                block_means.append(float(diff[ys[r] : ys[r + 1], xs[c] : xs[c + 1]][valid].mean()))
-    if len(block_means) < 4:
+    cell = CHROMA_THUMB_SIZE // CHROMA_GRID
+    ov_blocks = overlap.reshape(CHROMA_GRID, cell, CHROMA_GRID, cell)
+    counts = ov_blocks.sum(axis=(1, 3))
+    keep = counts > (0.8 * cell * cell)
+    if int(keep.sum()) < 4:
         return True
-    mean = sum(block_means) / len(block_means)
-    worst = max(block_means)
+    diff_blocks = diff.reshape(CHROMA_GRID, cell, CHROMA_GRID, cell)
+    sums = np.where(ov_blocks, diff_blocks, 0.0).sum(axis=(1, 3))
+    block_means = sums[keep] / counts[keep]
+    mean = float(block_means.mean())
+    worst = float(block_means.max())
     if worst > 64.0:
         return False
     return not (worst > 6.0 and mean > 0 and worst / mean > 8.0)
@@ -687,21 +711,34 @@ def _aligned_verdict_with_match_info(
             gain = float(np.clip(np.cov(a, b)[0, 1] / a.var(), 0.4, 2.5))
             bias = float(b.mean() - gain * a.mean())
             residual = np.abs((warped_toned.astype(float) / 255) * gain + bias - right_toned / 255)
-            ys = np.linspace(0, height, 9, dtype=int)
-            xs = np.linspace(0, width, 9, dtype=int)
-            tile_errors = []
-            for row in range(8):
-                for col in range(8):
-                    y0, y1 = int(ys[row]), int(ys[row + 1])
-                    x0, x1 = int(xs[col]), int(xs[col + 1])
-                    valid = overlap[y0:y1, x0:x1]
-                    if valid.size and valid.mean() > 0.8:
-                        tile_errors.append(float(residual[y0:y1, x0:x1][valid].mean()))
-            if len(tile_errors) < 16:
-                return None
-            mean_tile = float(np.mean(tile_errors))
-            med_tile = float(np.median(tile_errors))
-            max_tile = float(max(tile_errors))
+            if height >= 8 and width >= 8 and height % 8 == 0 and width % 8 == 0:
+                bh, bw = height // 8, width // 8
+                ov_blocks = overlap.reshape(8, bh, 8, bw)
+                counts = ov_blocks.sum(axis=(1, 3))
+                keep = counts > (0.8 * bh * bw)
+                if int(keep.sum()) < 16:
+                    return None
+                res_blocks = residual.reshape(8, bh, 8, bw)
+                tile_arr = np.where(ov_blocks, res_blocks, 0.0).sum(axis=(1, 3))[keep] / counts[keep]
+                mean_tile = float(tile_arr.mean())
+                med_tile = float(np.median(tile_arr))
+                max_tile = float(tile_arr.max())
+            else:
+                ys = np.linspace(0, height, 9, dtype=int)
+                xs = np.linspace(0, width, 9, dtype=int)
+                tile_errors = []
+                for row in range(8):
+                    for col in range(8):
+                        y0, y1 = int(ys[row]), int(ys[row + 1])
+                        x0, x1 = int(xs[col]), int(xs[col + 1])
+                        valid = overlap[y0:y1, x0:x1]
+                        if valid.size and valid.mean() > 0.8:
+                            tile_errors.append(float(residual[y0:y1, x0:x1][valid].mean()))
+                if len(tile_errors) < 16:
+                    return None
+                mean_tile = float(np.mean(tile_errors))
+                med_tile = float(np.median(tile_errors))
+                max_tile = float(max(tile_errors))
             confident = inlier_count >= 35 and inlier_ratio >= 0.60 and med_tile <= 0.030
             if max_tile > 0.075 or mean_tile > 0.035:
                 if confident and med_tile <= 0.025 and max_tile > 0.075:

@@ -199,3 +199,29 @@ def test_downscaled_thumbnail_regressions_strictly_rejected(
 
     assert not aligned_detail_matches(gray_a, gray_b), (size, change, brightness)
     assert not is_dense_match(str(original), str(changed)), (size, change, brightness)
+
+
+def test_aligned_detail_matches_cv2_and_scipy_fallback_agree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OpenCV fast path and SciPy fallback agree on benign edits and subject changes."""
+    import numpy as np
+
+    import dedupe.image_detail as detail_mod
+
+    with Image.open(FIXTURE) as src:
+        base = src.convert("RGB")
+    rot_path = tmp_path / "rot.png"
+    base.rotate(1.2, resample=Image.Resampling.BICUBIC).save(rot_path)
+    base_gray = np.asarray(base.convert("L"))
+    rot_gray = np.asarray(Image.open(rot_path).convert("L"))
+    orig_changed, diff_changed = _detail_pair(tmp_path, "smile", 1.0)
+    gray_a = np.asarray(Image.open(orig_changed).convert("L"))
+    gray_b = np.asarray(Image.open(diff_changed).convert("L"))
+
+    assert detail_mod.aligned_detail_matches(base_gray, rot_gray) is True
+    assert detail_mod.aligned_detail_matches(gray_a, gray_b) is False
+
+    monkeypatch.setattr(detail_mod, "_get_cv2", lambda: None)
+    assert detail_mod.aligned_detail_matches(base_gray, rot_gray) is True
+    assert detail_mod.aligned_detail_matches(gray_a, gray_b) is False
