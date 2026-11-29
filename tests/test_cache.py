@@ -852,3 +852,220 @@ def test_cache_suspend_reopen_preserves_dirty_tracking_and_batches_mark_distinct
     assert session_cache.mark_distinct(recs) == 10
     assert calls == [10]
     session_cache.close()
+
+
+def test_cache_round_trips_and_migrates_video_aux_fields(tmp_path: Path) -> None:
+    from dedupe.cache import CACHE_SCHEMA_VERSION, share_exact_sibling_analysis
+
+    db_path = tmp_path / "v4.sqlite3"
+    # Build a v4 cache without the 3 new video aux columns on hashes & content_cache.
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            """
+            CREATE TABLE hashes (
+                path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime REAL NOT NULL,
+                mtime_ns INTEGER, ctime_ns INTEGER, device INTEGER, inode INTEGER,
+                algorithm_version TEXT NOT NULL DEFAULT '', media_type TEXT,
+                width INTEGER, height INTEGER, sha256 TEXT, partial_hash TEXT,
+                phash TEXT, dhash TEXT, tile_phashes TEXT, orientation_phashes TEXT,
+                video_fingerprint TEXT, duration REAL, human_detection_status TEXT,
+                human_detector TEXT, human_detection_signature TEXT,
+                human_frames_analyzed INTEGER, human_max_confidence REAL,
+                face_count INTEGER, male_face_count INTEGER, female_face_count INTEGER,
+                face_detector TEXT, face_detection_signature TEXT, people_score REAL,
+                people_score_signature TEXT, non_person_coverage REAL,
+                non_person_coverage_signature TEXT, border_crop TEXT,
+                border_signature TEXT, border_crop_conservative TEXT,
+                border_crop_aggressive TEXT, border_levels_signature TEXT,
+                capture_metadata INTEGER, sharpness REAL, video_codec TEXT,
+                video_bitrate INTEGER, has_audio INTEGER
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE content_cache (
+                size INTEGER NOT NULL, sha256 TEXT NOT NULL,
+                algorithm_version TEXT NOT NULL DEFAULT '', media_type TEXT,
+                width INTEGER, height INTEGER, partial_hash TEXT, phash TEXT,
+                dhash TEXT, tile_phashes TEXT, orientation_phashes TEXT,
+                video_fingerprint TEXT, duration REAL, human_detection_status TEXT,
+                human_detector TEXT, human_detection_signature TEXT,
+                human_frames_analyzed INTEGER, human_max_confidence REAL,
+                face_count INTEGER, male_face_count INTEGER, female_face_count INTEGER,
+                face_detector TEXT, face_detection_signature TEXT, people_score REAL,
+                people_score_signature TEXT, non_person_coverage REAL,
+                non_person_coverage_signature TEXT, border_crop TEXT,
+                border_signature TEXT, border_crop_conservative TEXT,
+                border_crop_aggressive TEXT, border_levels_signature TEXT,
+                capture_metadata INTEGER, sharpness REAL, video_codec TEXT,
+                video_bitrate INTEGER, has_audio INTEGER,
+                PRIMARY KEY (size, sha256)
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO hashes (path, size, mtime, device, inode, algorithm_version, "
+            "media_type, video_fingerprint, duration) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(tmp_path / "existing.mp4"),
+                500,
+                1.0,
+                2,
+                50,
+                CACHE_ALGORITHM_VERSION,
+                "video",
+                "v3:" + ",".join(["a" * 16] * 8),
+                12.0,
+            ),
+        )
+        conn.execute("PRAGMA user_version = 4")
+
+    with closing(HashCache(db_path)) as cache:
+        assert cache._conn.execute("PRAGMA user_version").fetchone()[0] == CACHE_SCHEMA_VERSION
+        existing = FileRecord(
+            path=str(tmp_path / "existing.mp4"),
+            size=500,
+            mtime=1.0,
+            media_type=MediaType.VIDEO,
+            extension=".mp4",
+            device=2,
+            inode=50,
+        )
+        assert cache.hydrate([existing]) == 1
+        assert existing.video_fingerprint == "v3:" + ",".join(["a" * 16] * 8)
+        assert existing.video_flipped_fingerprint is None
+
+        # Persist all 3 new video aux fields + sha256
+        vid = FileRecord(
+            path=str(tmp_path / "clip.mp4"),
+            size=900,
+            mtime=2.0,
+            media_type=MediaType.VIDEO,
+            extension=".mp4",
+            device=2,
+            inode=51,
+            sha256="vid-sha-1",
+            width=1280,
+            height=720,
+            duration=8.5,
+            video_fingerprint="v3:" + ",".join(["1" * 16] * 8),
+            video_flipped_fingerprint=[f"{i:016x}" for i in range(8)],
+            video_informative=True,
+            video_chroma="chroma-v1:120,130,140",
+        )
+        cache.store_all([vid])
+
+        # Hydrate via path (raw tuple fast path)
+        fresh = FileRecord(
+            path=vid.path,
+            size=900,
+            mtime=2.0,
+            media_type=MediaType.VIDEO,
+            extension=".mp4",
+            device=2,
+            inode=51,
+        )
+        assert cache.hydrate([fresh]) == 1
+        assert fresh.video_flipped_fingerprint == vid.video_flipped_fingerprint
+        assert fresh.video_informative is True
+        assert fresh.video_chroma == "chroma-v1:120,130,140"
+
+        # Content-cache sharing across copies
+        copy_rec = FileRecord(
+            path=str(tmp_path / "copy.mp4"),
+            size=900,
+            mtime=3.0,
+            media_type=MediaType.VIDEO,
+            extension=".mp4",
+            device=2,
+            inode=52,
+            sha256="vid-sha-1",
+        )
+        assert cache.hydrate([copy_rec]) == 1
+        assert copy_rec.video_flipped_fingerprint == vid.video_flipped_fingerprint
+        assert copy_rec.video_informative is True
+        assert copy_rec.video_chroma == "chroma-v1:120,130,140"
+
+        # Exact sibling in-memory sharing
+        sib = FileRecord(
+            path=str(tmp_path / "sib.mp4"),
+            size=900,
+            mtime=4.0,
+            media_type=MediaType.VIDEO,
+            extension=".mp4",
+            sha256="vid-sha-1",
+        )
+        assert share_exact_sibling_analysis([vid, sib]) == 1
+        assert sib.video_flipped_fingerprint == vid.video_flipped_fingerprint
+        assert sib.video_informative is True
+        assert sib.video_chroma == "chroma-v1:120,130,140"
+
+        # Updating video_fingerprint to a new value clears stale aux fields in both tables
+        fresh.video_fingerprint = "v3:" + ",".join(["2" * 16] * 8)
+        fresh.video_flipped_fingerprint = None
+        fresh.video_informative = None
+        fresh.video_chroma = None
+        cache.store_all([fresh])
+        reloaded = FileRecord(
+            path=vid.path,
+            size=900,
+            mtime=2.0,
+            media_type=MediaType.VIDEO,
+            extension=".mp4",
+            device=2,
+            inode=51,
+        )
+        assert cache.hydrate([reloaded]) == 1
+        assert reloaded.video_fingerprint == "v3:" + ",".join(["2" * 16] * 8)
+        assert reloaded.video_flipped_fingerprint is None
+        assert reloaded.video_informative is None
+        assert reloaded.video_chroma is None
+
+        # Clearing video_fingerprint to None clears all 3 aux fields in hashes
+        solo = FileRecord(
+            path=str(tmp_path / "solo.mp4"),
+            size=700,
+            mtime=5.0,
+            media_type=MediaType.VIDEO,
+            extension=".mp4",
+            device=2,
+            inode=53,
+            width=640,
+            height=480,
+            video_fingerprint="v3:" + ",".join(["3" * 16] * 8),
+            video_flipped_fingerprint=[f"{i:016x}" for i in range(8)],
+            video_informative=False,
+            video_chroma="chroma-v1:1,2,3",
+        )
+        cache.store_all([solo])
+        solo.video_fingerprint = None
+        cache.store_all([solo])
+        reloaded_solo = FileRecord(
+            path=solo.path,
+            size=700,
+            mtime=5.0,
+            media_type=MediaType.VIDEO,
+            extension=".mp4",
+            device=2,
+            inode=53,
+        )
+        assert cache.hydrate([reloaded_solo]) == 1
+        assert reloaded_solo.video_fingerprint is None
+        assert reloaded_solo.video_flipped_fingerprint is None
+        assert reloaded_solo.video_informative is None
+        assert reloaded_solo.video_chroma is None
+
+
+def test_hydrate_empty_cache_short_circuits_without_queries(tmp_path: Path) -> None:
+    cache = HashCache(tmp_path / "empty.sqlite3")
+    traced: list[str] = []
+    cache._conn.set_trace_callback(traced.append)
+    recs = [_record(tmp_path / f"img_{i}.jpg", inode=i) for i in range(50)]
+    for r in recs:
+        r.phash = None
+    assert cache._known_empty is True
+    assert cache.hydrate(recs) == 0
+    assert traced == []
+    cache._conn.set_trace_callback(None)
+    cache.close()

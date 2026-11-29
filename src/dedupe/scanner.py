@@ -66,16 +66,18 @@ def media_extensions(
     return exts
 
 
-def _exclusion_matcher(patterns: set[str]) -> Callable[[str, Path], bool]:
+def _exclusion_matcher(patterns: set[str]) -> Callable[[str, str | Path], bool]:
     # Match all globs with one regex, using the same platform normalization
     # as fnmatch for both the basename and the root-relative path.
     match = re.compile("|".join(translate(os.path.normcase(p)) for p in patterns)).match
+    normcase = os.path.normcase
+    is_posix = os.name == "posix"
 
-    def excluded(name: str, relative: Path) -> bool:
-        return bool(
-            match(os.path.normcase(name.lower()))
-            or match(os.path.normcase(relative.as_posix().lower()))
-        )
+    def excluded(name: str, relative: str | Path) -> bool:
+        rel_str = relative if isinstance(relative, str) else relative.as_posix()
+        if is_posix:
+            return bool(match(name.lower()) or match(rel_str.lower()))
+        return bool(match(normcase(name.lower())) or match(normcase(rel_str.lower())))
 
     return excluded
 
@@ -145,7 +147,7 @@ def inventory(
             continue
         seen_dir_inodes.add(root_dir_inode)
 
-        queue: deque[tuple[Path, Path]] = deque([(root_path, Path())])
+        queue: deque[tuple[str, str]] = deque([(str(root_path), "")])
         while queue:
             if cancelled and cancelled():
                 raise InterruptedError("scan cancelled")
@@ -161,12 +163,12 @@ def inventory(
                     name = entry.name
                     if not include_hidden and name.startswith("."):
                         continue
-                    relative_entry = relative_dir / name
                     try:
                         is_dir = entry.is_dir(follow_symlinks=follow_symlinks)
                     except OSError:
                         continue
                     if is_dir:
+                        relative_entry = f"{relative_dir}/{name}" if relative_dir else name
                         if excluded(name, relative_entry):
                             continue
                         try:
@@ -175,10 +177,10 @@ def inventory(
                                 if resolved != root_path and root_path not in resolved.parents:
                                     continue
                                 st = resolved.stat()
-                                next_dir = resolved
+                                next_dir = str(resolved)
                             else:
                                 st = entry.stat(follow_symlinks=False)
-                                next_dir = Path(entry.path)
+                                next_dir = entry.path
                         except (OSError, RuntimeError):
                             continue
                         dir_inode = (int(st.st_dev), int(st.st_ino))
@@ -188,8 +190,16 @@ def inventory(
                         queue.append((next_dir, relative_entry))
                         continue
 
-                    ext = os.path.splitext(name)[1].lower()
-                    if ext not in exts or excluded(name, relative_entry):
+                    dot = name.rfind(".")
+                    ext = (
+                        name[dot:].lower()
+                        if dot > 0 and (not name.startswith(".") or name[:dot].strip("."))
+                        else ""
+                    )
+                    if ext not in exts:
+                        continue
+                    relative_entry = f"{relative_dir}/{name}" if relative_dir else name
+                    if excluded(name, relative_entry):
                         continue
                     try:
                         if follow_symlinks and entry.is_symlink():
@@ -199,14 +209,14 @@ def inventory(
                             st = resolved.stat()
                             if not stat.S_ISREG(st.st_mode):
                                 continue
-                            file_path = resolved
+                            file_path = str(resolved)
                         else:
                             if not entry.is_file(follow_symlinks=False):
                                 continue
                             st = entry.stat(follow_symlinks=False)
                             if not stat.S_ISREG(st.st_mode):
                                 continue
-                            file_path = Path(entry.path)
+                            file_path = entry.path
                     except (OSError, RuntimeError):
                         continue
 
@@ -215,7 +225,7 @@ def inventory(
                         continue
                     seen_inodes.add(inode_key)
 
-                    rec = _record_for_file(file_path, exts, stat_result=st)
+                    rec = _record_for_file(file_path, exts, stat_result=st, ext=ext, is_reg=True)
                     if rec:
                         records.append(rec)
                         found += 1
@@ -466,22 +476,38 @@ def detect_live_photo_pairs(
 
 
 def _record_for_file(
-    path: Path,
+    path: str | Path,
     exts: set[str],
     stat_result: os.stat_result | None = None,
+    *,
+    ext: str | None = None,
+    is_reg: bool = False,
 ) -> FileRecord | None:
     try:
-        ext = path.suffix.lower()
+        path_str = path if isinstance(path, str) else str(path)
+        if ext is None:
+            ext = (
+                os.path.splitext(path_str)[1].lower()
+                if isinstance(path, str)
+                else path.suffix.lower()
+            )
         if ext not in exts:
             return None
-        st = stat_result or path.stat()
-        if not stat.S_ISREG(st.st_mode):
+        st = stat_result if stat_result is not None else os.stat(path_str)
+        if not is_reg and not stat.S_ISREG(st.st_mode):
             return None
-        media = MediaType.IMAGE if ext in EXTRA_RAW_EXTS else classify_media(path)
+        if ext in GIF_EXTS:
+            media = MediaType.GIF
+        elif ext in IMAGE_EXTS or ext in EXTRA_RAW_EXTS:
+            media = MediaType.IMAGE
+        elif ext in VIDEO_EXTS:
+            media = MediaType.VIDEO
+        else:
+            media = classify_media(Path(path_str))
         if media == MediaType.OTHER:
             return None
         return FileRecord(
-            path=str(path),
+            path=path_str,
             size=int(st.st_size),
             mtime=float(st.st_mtime),
             media_type=media,

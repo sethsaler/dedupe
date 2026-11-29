@@ -278,3 +278,28 @@ def test_detect_live_photo_pairs_from_duration_and_quicktime_identifier(tmp_path
     assert ("IMG_1001.heic", "IMG_1001.mov") in paired_names
     assert ("IMG_3003.jpg", "IMG_3003.mov") in paired_names
     assert ("IMG_2002.jpg", "IMG_2002.mov") not in paired_names
+
+
+def test_inventory_nested_relative_exclusions_and_case_folding(tmp_path: Path) -> None:
+    _touch(tmp_path / "Albums" / "Exports" / "skip.JPG")
+    _touch(tmp_path / "Albums" / "Keep" / "photo.JPG")
+    _touch(tmp_path / "Albums" / "Keep" / "skip-me.png")
+    _touch(tmp_path / "Albums" / "Keep" / "notes.txt")
+
+    records = inventory(
+        [tmp_path],
+        exclusions=["albums/exports", "albums/keep/skip-*.png"],
+    )
+    assert [Path(r.path).name for r in records] == ["photo.JPG"]
+    assert records[0].extension == ".jpg"
+    assert records[0].media_type == MediaType.IMAGE
+
+
+def test_inventory_hidden_multi_dot_extension_matches_splitext(tmp_path: Path) -> None:
+    _touch(tmp_path / "..jpg")
+    _touch(tmp_path / ".jpg")
+    _touch(tmp_path / ".hidden.jpg")
+    _touch(tmp_path / "..real.jpg")
+
+    records = inventory([tmp_path], include_hidden=True)
+    assert {Path(r.path).name for r in records} == {".hidden.jpg", "..real.jpg"}

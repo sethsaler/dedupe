@@ -213,37 +213,62 @@ def test_similar_image_and_video_stages_run_concurrently(
     assert video_started.is_set()
 
 
-def test_exact_stage_overlaps_similarity_hashing(tmp_path: Path, monkeypatch) -> None:
-    """Exact hashing runs concurrently with similarity hashing."""
-    import threading
-
+def test_exact_stage_runs_before_similarity_and_dedups_exact_siblings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Exact finishes before similarity so exact siblings skip redundant hashing."""
     import dedupe.engine as engine_mod
 
-    _save(tmp_path / "a.jpg", (30, 60, 90))
+    orig = tmp_path / "orig.jpg"
+    copy = tmp_path / "copy.jpg"
+    other = tmp_path / "other.jpg"
+    _save(orig, (30, 60, 90), quality=95)
+    copy.write_bytes(orig.read_bytes())
+    _save(other, (30, 60, 90), quality=50)
 
-    exact_started = threading.Event()
-    image_started = threading.Event()
+    order: list[str] = []
+    seen_image_paths: list[str] = []
+    real_exact = engine_mod.find_exact_groups
 
-    def fake_exact(records, **_kwargs):
-        exact_started.set()
-        assert image_started.wait(timeout=10), "image stage did not overlap exact"
-        return []
+    def spy_exact(records, **kwargs):
+        order.append("exact")
+        return real_exact(records, **kwargs)
 
-    def fake_images(records, **_kwargs):
-        image_started.set()
-        assert exact_started.wait(timeout=10), "exact stage did not overlap image"
-        return []
+    def spy_images(records, **_kwargs):
+        order.append("image")
+        seen_image_paths.extend(r.path for r in records)
+        for rec in records:
+            rec.phash = "1" * 16
+            rec.dhash = "2" * 16
+            rec.width, rec.height = 48, 48
+        return [list(records)]
 
-    monkeypatch.setattr(engine_mod, "find_exact_groups", fake_exact)
-    monkeypatch.setattr(engine_mod, "find_similar_image_groups", fake_images)
-    monkeypatch.setattr(
-        engine_mod, "find_similar_video_groups", lambda records, **_kwargs: []
+    monkeypatch.setattr(engine_mod, "find_exact_groups", spy_exact)
+    monkeypatch.setattr(engine_mod, "find_similar_image_groups", spy_images)
+
+    result = run_scan(
+        [tmp_path],
+        exact=True,
+        similar=True,
+        include_videos=False,
+        find_low_resolution=False,
+        random_review_count=0,
+        use_cache=False,
     )
 
-    run_scan([tmp_path], exact=True, similar=True, use_cache=False)
-
-    assert exact_started.is_set()
-    assert image_started.is_set()
+    assert order == ["exact", "image"]
+    # Only one representative from {orig, copy} plus other reaches image hashing.
+    assert len(seen_image_paths) == 2
+    assert str(other.resolve()) in seen_image_paths
+    # Exact sibling still receives propagated hashes and rejoins the SIMILAR group.
+    assert all(r.phash == "1" * 16 and r.width == 48 for r in result.files)
+    sim_groups = [g for g in result.groups if g.kind == GroupKind.SIMILAR]
+    assert len(sim_groups) == 1
+    assert {m.path for m in sim_groups[0].members} == {
+        str(orig.resolve()),
+        str(copy.resolve()),
+        str(other.resolve()),
+    }
 
 
 def test_person_detection_overlaps_similarity_hashing(
@@ -287,43 +312,57 @@ def test_person_detection_overlaps_similarity_hashing(
     assert image_started.is_set()
 
 
-def test_face_counting_overlaps_person_detection(
+def test_face_counting_runs_before_and_short_circuits_person_detection(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Face counting and person detection analyze files at the same time."""
-    import threading
-
+    """When both run, face counting finishes first and skips faces in person detection."""
     import dedupe.engine as engine_mod
 
-    _save(tmp_path / "a.jpg", (30, 60, 90))
+    _save(tmp_path / "portrait.jpg", (30, 60, 90))
+    _save(tmp_path / "landscape.jpg", (120, 180, 60))
 
-    human_started = threading.Event()
-    face_started = threading.Event()
-
-    def fake_find(records, **_kwargs):
-        human_started.set()
-        assert face_started.wait(timeout=10), "face stage did not overlap human"
-        return []
+    order: list[str] = []
+    human_seen: list[str] = []
 
     def fake_count(records, **_kwargs):
-        face_started.set()
-        assert human_started.wait(timeout=10), "human stage did not overlap face"
+        order.append("face")
+        for rec in records:
+            rec.face_detection_signature = "face-sig-v1"
+            if rec.path.endswith("portrait.jpg"):
+                rec.face_count = 1
+                rec.female_face_count = 1
+            else:
+                rec.face_count = 0
+                rec.female_face_count = 0
+        return list(records)
+
+    def fake_find(records, **_kwargs):
+        order.append("human")
+        human_seen.extend(Path(r.path).name for r in records)
+        sig = human_detection_signature("opencv")
+        for rec in records:
+            rec.human_detection_status = "no_person_detected"
+            rec.human_detection_signature = sig
         return list(records)
 
     monkeypatch.setattr(engine_mod, "find_no_human_files", fake_find)
     monkeypatch.setattr(engine_mod, "count_faces_in_files", fake_count)
 
-    run_scan(
+    result = run_scan(
         [tmp_path],
         exact=False,
         similar=False,
         find_no_humans=True,
         count_faces=True,
+        find_low_resolution=False,
+        random_review_count=0,
         use_cache=False,
     )
 
-    assert human_started.is_set()
-    assert face_started.is_set()
+    assert order == ["face", "human"]
+    assert human_seen == ["landscape.jpg"]
+    no_human = next(g for g in result.groups if g.kind == GroupKind.NO_HUMANS)
+    assert [Path(m.path).name for m in no_human.members] == ["landscape.jpg"]
 
 
 def test_face_stage_supersedes_in_stage_face_confirmation(
@@ -1443,7 +1482,7 @@ def test_cancel_waits_for_stage_pool_to_drain_before_cache_store(
         worker_finished.set()
         return []
 
-    def cancel_exact(*_a, **_k):
+    def cancel_human(*_a, **_k):
         assert worker_active.wait(2)
         raise InterruptedError("scan cancelled")
 
@@ -1454,14 +1493,185 @@ def test_cancel_waits_for_stage_pool_to_drain_before_cache_store(
         return real_store_all(self, records)
 
     monkeypatch.setattr(engine_mod, "find_similar_image_groups", slow_images)
-    monkeypatch.setattr(engine_mod, "find_exact_groups", cancel_exact)
+    monkeypatch.setattr(engine_mod, "find_no_human_files", cancel_human)
     monkeypatch.setattr(HashCache, "store_all", guarded_store_all)
 
     with pytest.raises(InterruptedError, match="scan cancelled"):
         run_scan(
             [tmp_path],
+            exact=False,
+            similar=True,
+            find_no_humans=True,
             cache_path=tmp_path / "hashes.sqlite3",
             find_low_resolution=False,
             random_review_count=0,
         )
     assert saw_active_during_store == [False]
+
+
+def test_aligned_audio_ranges_skips_verify_for_equal_duration_videos(monkeypatch) -> None:
+    import dedupe.engine as engine_mod
+    from dedupe.models import FileRecord, MediaType
+
+    calls: list[float] = []
+
+    def fake_verify(_a, _b, offset, _cancelled, **_kwargs):
+        calls.append(offset)
+        return {"ranges": {"/a.mp4": [1.0, 6.0], "/b.mp4": [0.0, 5.0]}}
+
+    monkeypatch.setattr(engine_mod, "_verify_video_offset", fake_verify)
+
+    a = FileRecord("/a.mp4", 100, 1.0, MediaType.VIDEO, ".mp4", duration=10.0)
+    b = FileRecord("/b.mp4", 100, 1.0, MediaType.VIDEO, ".mp4", duration=10.3)
+    ranges = engine_mod._aligned_audio_ranges(a, b, None)
+    assert calls == []
+    assert ranges == {"/a.mp4": [0.0, 10.0], "/b.mp4": [0.0, 10.0]}
+
+    c = FileRecord("/c.mp4", 100, 1.0, MediaType.VIDEO, ".mp4", duration=12.0)
+    ranges2 = engine_mod._aligned_audio_ranges(a, c, None)
+    assert calls == [0.0]
+    assert ranges2 == {"/a.mp4": [1.0, 6.0], "/b.mp4": [0.0, 5.0]}
+
+
+def test_image_only_scan_skips_video_stage_and_parallel_pixel_exact_classifies(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import dedupe.engine as engine_mod
+
+    for idx in range(2):
+        img = Image.new("RGB", (80, 80), (20 + idx * 90, 120, 200 - idx * 80))
+        for x in range(10, 60, 2):
+            for y in range(10, 60, 3):
+                img.putpixel((x, y), (220, 40 + idx * 60, 40))
+        p_a = tmp_path / f"pair{idx}_a.jpg"
+        p_b = tmp_path / f"pair{idx}_b.jpg"
+        exif = img.getexif()
+        exif[0x010E] = f"caption-{idx}"
+        img.save(p_a, format="JPEG", quality=95, exif=exif.tobytes())
+        raw = p_a.read_bytes()
+        dqt_pos = raw.find(b"\xff\xdb")
+        p_b.write_bytes(b"\xff\xd8\xff\xfe\x00\x06INFO" + raw[dqt_pos:])
+
+    video_called = False
+
+    def fail_video(*_a, **_k):
+        nonlocal video_called
+        video_called = True
+        return []
+
+    monkeypatch.setattr(engine_mod, "find_similar_video_groups", fail_video)
+
+    result = run_scan(
+        [tmp_path],
+        exact=True,
+        similar=True,
+        find_low_resolution=False,
+        random_review_count=0,
+        use_cache=False,
+        workers=4,
+    )
+    assert not video_called
+    assert result.diagnostics.stages["similar_video"].duration_seconds == 0.0
+    sim_groups = [g for g in result.groups if g.kind == GroupKind.SIMILAR]
+    assert len(sim_groups) == 2
+    assert all(g.match_basis == "pixel_exact" for g in sim_groups)
+
+
+def test_warm_no_exact_scan_preserves_byte_identical_similar_group(tmp_path: Path) -> None:
+    """Warm --no-exact scan with cached sha256 must still group identical files in SIMILAR."""
+    a = tmp_path / "a.jpg"
+    b = tmp_path / "b.jpg"
+    _save(a, (30, 120, 210), quality=95)
+    b.write_bytes(a.read_bytes())
+    cache_path = tmp_path / "hashes.sqlite3"
+
+    cold = run_scan(
+        [tmp_path],
+        exact=True,
+        similar=True,
+        find_low_resolution=False,
+        random_review_count=0,
+        cache_path=cache_path,
+    )
+    assert cold.exact_groups == 1
+
+    warm_no_exact = run_scan(
+        [tmp_path],
+        exact=False,
+        similar=True,
+        find_low_resolution=False,
+        random_review_count=0,
+        cache_path=cache_path,
+    )
+    assert warm_no_exact.exact_groups == 0
+    assert warm_no_exact.similar_groups == 1
+    sim = next(g for g in warm_no_exact.groups if g.kind == GroupKind.SIMILAR)
+    assert {m.path for m in sim.members} == {str(a.resolve()), str(b.resolve())}
+
+
+def test_warm_scan_reuses_optional_stage_content_cache_across_folders(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Folder B hydrated from hashes reuses folder A's optional-stage content_cache fields."""
+    folder_a = tmp_path / "a"
+    folder_b = tmp_path / "b"
+    folder_a.mkdir()
+    folder_b.mkdir()
+    img_a = folder_a / "photo.jpg"
+    img_b = folder_b / "photo.jpg"
+    _save(img_a, (60, 120, 180), quality=95)
+    img_b.write_bytes(img_a.read_bytes())
+    cache_path = tmp_path / "hashes.sqlite3"
+
+    # Initial default scan populates hashes (including sha256 + phash) for both folders.
+    run_scan(
+        [folder_a, folder_b],
+        exact=True,
+        similar=True,
+        find_low_resolution=False,
+        random_review_count=0,
+        cache_path=cache_path,
+    )
+
+    # Scan folder A with count_faces enabled -> populates content_cache with face_count.
+    def fake_count_a(records, **_kwargs):
+        for rec in records:
+            rec.face_count = 2
+            rec.male_face_count = 1
+            rec.female_face_count = 1
+            rec.face_detector = "opencv_yunet"
+            rec.face_detection_signature = "face-sig-v1"
+        return records
+
+    monkeypatch.setattr("dedupe.engine.count_faces_in_files", fake_count_a)
+    run_scan(
+        [folder_a],
+        exact=False,
+        similar=False,
+        count_faces=True,
+        find_low_resolution=False,
+        random_review_count=0,
+        cache_path=cache_path,
+    )
+
+    # Now scan folder B with count_faces enabled: folder B's record hits hashes
+    # (already having width/height/phash/sha256) and must inherit face_count from
+    # content_cache BEFORE count_faces_in_files runs.
+    seen_before_face: list[int | None] = []
+
+    def spy_count_b(records, **_kwargs):
+        seen_before_face.extend(r.face_count for r in records)
+        return records
+
+    monkeypatch.setattr("dedupe.engine.count_faces_in_files", spy_count_b)
+    res_b = run_scan(
+        [folder_b],
+        exact=False,
+        similar=False,
+        count_faces=True,
+        find_low_resolution=False,
+        random_review_count=0,
+        cache_path=cache_path,
+    )
+    assert seen_before_face == [2]
+    assert res_b.faces_files == 1

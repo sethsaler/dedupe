@@ -110,10 +110,24 @@ def test_file_record_new_fields_and_effective_pixels() -> None:
         video_codec="h264",
         video_bitrate=5_000_000,
         has_audio=True,
+        video_flipped_fingerprint=["0" * 16] * 8,
+        video_informative=True,
+        video_chroma="c1:128,128,128",
         capture_metadata=True,
     )
-    restored = FileRecord.from_dict(rec.to_dict(compact=True))
+    payload = rec.to_dict(compact=True)
+    restored = FileRecord.from_dict(payload)
     assert restored == rec
+    # Defensive list copy on to_dict
+    payload["video_flipped_fingerprint"].append("extra")
+    assert len(rec.video_flipped_fingerprint) == 8
+    # Legacy dicts without new fields deserialize to None
+    for key in ("video_flipped_fingerprint", "video_informative", "video_chroma"):
+        payload.pop(key)
+    legacy = FileRecord.from_dict(payload)
+    assert legacy.video_flipped_fingerprint is None
+    assert legacy.video_informative is None
+    assert legacy.video_chroma is None
     assert rec.effective_pixels == 1920 * 1080
 
     # 7-part border_crop with chrome flag and exact dimensions

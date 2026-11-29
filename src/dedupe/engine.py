@@ -39,6 +39,7 @@ from .human_detection import (
     DEFAULT_PHOTON_MODEL,
     find_no_human_files,
 )
+from .human_policy import has_retained_human_face
 from .jobs import file_identity
 from .keep_decisions import kept_paths
 from .models import (
@@ -179,12 +180,10 @@ def _aligned_audio_ranges(
     db = float(member.duration or 0.0)
     fallback_end = min(da, db)
     fallback = {keeper.path: [0.0, fallback_end], member.path: [0.0, fallback_end]}
-    if min(da, db) <= 0.0:
+    if min(da, db) <= 0.0 or abs(da - db) <= 0.5:
         return fallback
-    offsets = [0.0]
-    if abs(da - db) > 0.5:
-        diff = da - db
-        offsets.extend((diff, diff / 2.0))
+    diff = da - db
+    offsets = [0.0, diff, diff / 2.0]
     verify_kwargs: dict[str, object] = {"min_overlap": min(5.0, min(da, db))}
     if frame_cache is not None and _accepts_kwarg(_verify_video_offset, "frame_cache"):
         verify_kwargs["frame_cache"] = frame_cache
@@ -488,7 +487,9 @@ def run_scan(
                 for group in built:
                     on_group(group)
 
-    def publish(kind: GroupKind, member_lists: list[list]) -> int:
+    def publish(
+        kind: GroupKind, member_lists: list[list], *, px_workers: int = 1
+    ) -> int:
         """Build groups for one phase and stream them via on_group. Returns count added."""
         nonlocal first_duplicate_seconds
         built: list[DuplicateGroup] = []
@@ -504,15 +505,42 @@ def run_scan(
             g = build_one_group(kind, members)
             if g is None:
                 continue
-            if kind == GroupKind.SIMILAR:
-                basis, explanations = classify_pixel_exact_group(
-                    g.members, keeper_path=g.suggested_keep, cancelled=is_cancelled
-                )
-                if basis:
-                    g.match_basis = basis
-                if explanations:
-                    g.match_explanations.update(explanations)
             built.append(g)
+
+        if kind == GroupKind.SIMILAR and built:
+            px_targets = [
+                g
+                for g in built
+                if len(g.members) >= 2
+                and all(m.media_type == MediaType.IMAGE for m in g.members)
+            ]
+            if px_targets:
+                if len(px_targets) >= 2 and px_workers > 1:
+                    px_results = map_parallel(
+                        lambda grp: classify_pixel_exact_group(
+                            grp.members,
+                            keeper_path=grp.suggested_keep,
+                            cancelled=is_cancelled,
+                        ),
+                        px_targets,
+                        workers=min(px_workers, len(px_targets)),
+                        backend="thread",
+                        cancelled=is_cancelled,
+                    )
+                else:
+                    px_results = [
+                        classify_pixel_exact_group(
+                            grp.members,
+                            keeper_path=grp.suggested_keep,
+                            cancelled=is_cancelled,
+                        )
+                        for grp in px_targets
+                    ]
+                for grp, (basis, explanations) in zip(px_targets, px_results, strict=True):
+                    if basis:
+                        grp.match_basis = basis
+                    if explanations:
+                        grp.match_explanations.update(explanations)
 
         if not built:
             return 0
@@ -630,19 +658,22 @@ def run_scan(
             )
         return protected_ancestors[path]
 
-    for record in records:
-        record.protected = (
-            (record.device, record.inode) in protected_identities
-            or is_protected(Path(record.path).parent)
-        )
-        record.keeper_preference = next(
-            (
-                len(preferred_roots) - index
-                for index, folder in enumerate(preferred_roots)
-                if Path(record.path).is_relative_to(folder)
-            ),
-            0,
-        )
+    if protected_roots:
+        for record in records:
+            record.protected = (
+                (record.device, record.inode) in protected_identities
+                or is_protected(Path(record.path).parent)
+            )
+    if preferred_roots:
+        for record in records:
+            record.keeper_preference = next(
+                (
+                    len(preferred_roots) - index
+                    for index, folder in enumerate(preferred_roots)
+                    if Path(record.path).is_relative_to(folder)
+                ),
+                0,
+            )
 
     # Propagate protection across hardlinks sharing the same (device, inode)
     # even when the unprotected link lives outside protected folder trees.
@@ -680,6 +711,9 @@ def run_scan(
             emit("cache", 0, 0, f"Cache unavailable: {exc}")
             cache = None
 
+    initial_sha256_count = sum(1 for r in records if r.sha256)
+    post_exact_sha256_count = initial_sha256_count
+
     if not incremental_empty:
         share_exact_sibling_analysis(records)
 
@@ -689,9 +723,14 @@ def run_scan(
         else records
     )
 
+    image_count = sum(
+        1 for r in records if r.media_type in (MediaType.IMAGE, MediaType.GIF)
+    )
+    video_count = sum(1 for r in records if r.media_type == MediaType.VIDEO)
+
     run_exact = exact and bool(records) and not incremental_empty
-    run_similar_images = similar and bool(records) and not incremental_empty
-    run_similar_videos = (similar or video_versions) and bool(records) and not incremental_empty
+    run_similar_images = similar and bool(image_count) and not incremental_empty
+    run_similar_videos = (similar or video_versions) and bool(video_count) and not incremental_empty
     run_similar = run_similar_images or run_similar_videos
     run_semantic = semantic and bool(records) and not incremental_empty
     run_dimensions = find_low_resolution and bool(independent_records) and not incremental_empty
@@ -738,19 +777,6 @@ def run_scan(
 
     if run_any_stage:
         check_cancelled()
-        distinct = (
-            cache.distinct_reviews(records)
-            if ((run_similar or run_semantic) and cache is not None)
-            else DistinctReviews.empty()
-        )
-        # Release the SQLite connection while multi-minute scan stages run so
-        # WAL checkpointing and concurrent streams are never pinned open.
-        if cache is not None:
-            cache.suspend()
-        image_count = len(
-            [r for r in records if r.media_type in (MediaType.IMAGE, MediaType.GIF)]
-        )
-        video_count = len([r for r in records if r.media_type == MediaType.VIDEO])
         human_records = independent_records
         face_candidates = [
             record for record in independent_records if record.media_type in FACE_MEDIA_TYPES
@@ -769,7 +795,6 @@ def run_scan(
         )
         normalized_human_backend = human_backend.strip().lower()
 
-        active_exact = 1 if run_exact else 0
         active_image = 1 if run_similar_images and image_count else 0
         active_video = 1 if run_similar_videos and video_count else 0
         semantic_count = len(
@@ -779,18 +804,32 @@ def run_scan(
         active_human = 1 if run_human and normalized_human_backend == "opencv" else 0
         active_faces = 1 if run_faces else 0
         active_borders = 1 if run_borders else 0
+        # Exact runs first (before launching media stages), and when both face
+        # counting and person detection are enabled, person detection waits on
+        # face counts to short-circuit files with detected faces — so neither
+        # pair competes for CPU cores simultaneously.
         cpu_stage_count = _concurrent_cpu_stage_count(
-            exact=bool(active_exact),
+            exact=False,
             borders=bool(active_borders),
             image=bool(active_image),
             video=bool(active_video),
             semantic=bool(active_semantic),
-            human=bool(active_human),
+            human=bool(active_human and not active_faces),
             faces=bool(active_faces),
         )
         cpu_workers = split_cpu_budget(n_workers, cpu_stage_count)
         exact_workers = (
-            cpu_workers if workers_chosen else min(cpu_workers, DEFAULT_EXACT_WORKERS_CAP)
+            n_workers if workers_chosen else min(n_workers, DEFAULT_EXACT_WORKERS_CAP)
+        )
+        border_stage_count = (
+            1
+            + active_semantic
+            + (1 if (active_human or active_faces) else 0)
+        )
+        border_workers = (
+            split_cpu_budget(n_workers, border_stage_count)
+            if active_borders
+            else cpu_workers
         )
         # The image cap keeps an automatic scan light on memory; a count the
         # user chose is their budget and is passed on as given.
@@ -1066,6 +1105,23 @@ def run_scan(
                 # Always unblock similar publishing, even on cancel/error.
                 exact_done.set()
 
+        def _expand_exact_groups(
+            member_lists: list[list], rep_to_siblings: dict[str, list]
+        ) -> list[list]:
+            if not rep_to_siblings:
+                return member_lists
+            expanded: list[list] = []
+            for members in member_lists:
+                out = list(members)
+                seen = {m.path for m in out}
+                for m in members:
+                    for sib in rep_to_siblings.get(m.path, ()):
+                        if sib.path not in seen:
+                            out.append(sib)
+                            seen.add(sib.path)
+                expanded.append(out)
+            return expanded
+
         def _border_stage() -> float:
             started_at = time.monotonic()
             try:
@@ -1077,13 +1133,20 @@ def run_scan(
                         total,
                     )
 
+                work_records = (
+                    [r for r in border_records if r.path not in border_non_rep_paths]
+                    if border_non_rep_paths
+                    else border_records
+                )
                 stage_errors["black_borders"] = analyze_borders(
-                    border_records,
+                    work_records,
                     level=crop_aggressiveness,
-                    workers=cpu_workers,
+                    workers=border_workers,
                     progress=border_progress,
                     cancelled=is_cancelled,
                 )
+                if border_non_rep_paths:
+                    share_exact_sibling_analysis(border_records)
                 crop_pool = (
                     [r for r in border_records if not r.protected]
                     if arrival_paths is not None
@@ -1116,17 +1179,36 @@ def run_scan(
                         img_distinct.filter_active = False
                     img_progress(phase, processed, total)
 
+                img_input = (
+                    [r for r in records if r.path not in media_non_rep_paths]
+                    if media_non_rep_paths
+                    else records
+                )
                 img_groups = find_similar_image_groups(
-                    records,
+                    img_input,
                     threshold=image_threshold,
                     distinct=img_distinct if arrival_paths is not None else distinct,
                     progress=_img_progress if arrival_paths is not None else img_progress,
                     workers=image_workers,
                     cancelled=is_cancelled,
                 )
+                if media_non_rep_paths:
+                    img_only = [
+                        r for r in records if r.media_type in (MediaType.IMAGE, MediaType.GIF)
+                    ]
+                    share_exact_sibling_analysis(img_only)
+                    for rep_path, sibs in media_rep_to_siblings.items():
+                        rep = records_by_path.get(rep_path)
+                        if rep is not None and rep.error and rep.error.startswith(
+                            ERROR_IMAGE_HASH_FAILED
+                        ):
+                            for sib in sibs:
+                                if not sib.error:
+                                    sib.error = rep.error
+                    img_groups = _expand_exact_groups(img_groups, media_rep_to_siblings)
                 _wait_event(exact_done)
                 check_cancelled()
-                count = publish(GroupKind.SIMILAR, img_groups)
+                count = publish(GroupKind.SIMILAR, img_groups, px_workers=image_workers)
                 stage_errors["similar_image"] = list(
                     dict.fromkeys(
                         record.error
@@ -1168,8 +1250,13 @@ def run_scan(
                             vid_distinct.filter_active = False
                         vid_progress(phase, processed, total, message)
 
+                    vid_input = (
+                        [r for r in records if r.path not in media_non_rep_paths]
+                        if media_non_rep_paths
+                        else records
+                    )
                     vid_groups = find_similar_video_groups(
-                        records,
+                        vid_input,
                         threshold=video_threshold,
                         distinct=vid_distinct if arrival_paths is not None else distinct,
                         progress=_vid_progress if arrival_paths is not None else vid_progress,
@@ -1177,6 +1264,18 @@ def run_scan(
                         cancelled=is_cancelled,
                         exact_done=exact_done,
                     )
+                    if media_non_rep_paths:
+                        vid_only = [r for r in records if r.media_type == MediaType.VIDEO]
+                        share_exact_sibling_analysis(vid_only)
+                        for rep_path, sibs in media_rep_to_siblings.items():
+                            rep = records_by_path.get(rep_path)
+                            if rep is not None and rep.error and rep.error.startswith(
+                                ERROR_VIDEO_FINGERPRINT_FAILED
+                            ):
+                                for sib in sibs:
+                                    if not sib.error:
+                                        sib.error = rep.error
+                        vid_groups = _expand_exact_groups(vid_groups, media_rep_to_siblings)
                     if video_versions:
                         _stage_finished(
                             "video",
@@ -1547,6 +1646,10 @@ def run_scan(
         def _human_stage() -> float:
             started_at = time.monotonic()
             try:
+                if run_faces:
+                    _wait_event(face_done)
+                    check_cancelled()
+                    started_at = time.monotonic()
 
                 def human_progress(
                     phase: str,
@@ -1561,27 +1664,54 @@ def run_scan(
                         total,
                     )
 
-                no_human_files = find_no_human_files(
-                    human_records,
-                    backend=human_backend,
-                    photon_model=photon_model,
-                    workers=human_workers,
-                    progress=human_progress,
-                    cancelled=is_cancelled,
-                    confirm_with_faces=not run_faces,
-                )
-                stage_errors["human_detection"] = [
-                    record.error or "person analysis failed"
-                    for record in human_records
-                    if record.human_detection_status == "analysis_failed"
-                ]
                 if run_faces:
+                    # Files with a trusted face count >= 1 can never enter Non-Human
+                    # review (may_enter_no_person_review vetoes them), so skip
+                    # running person detection on them.
+                    pending_human = [
+                        record
+                        for record in human_records
+                        if not has_retained_human_face(record)
+                    ]
+                    if pending_human:
+                        find_no_human_files(
+                            pending_human,
+                            backend=human_backend,
+                            photon_model=photon_model,
+                            workers=human_workers,
+                            progress=human_progress,
+                            cancelled=is_cancelled,
+                            confirm_with_faces=False,
+                        )
+                    stage_errors["human_detection"] = [
+                        record.error or "person analysis failed"
+                        for record in human_records
+                        if record.human_detection_status == "analysis_failed"
+                    ]
+                    confirmed = build_no_human_groups(human_records)
+                    confirmed_count = sum(len(group.members) for group in confirmed)
+                    publish_prebuilt(confirmed)
                     _stage_finished(
                         "human",
-                        "Person detection finished; face counts will confirm "
-                        "Non-Human candidates",
+                        f"Found {confirmed_count} file"
+                        f"{'' if confirmed_count == 1 else 's'} "
+                        "without detected people",
                     )
                 else:
+                    no_human_files = find_no_human_files(
+                        human_records,
+                        backend=human_backend,
+                        photon_model=photon_model,
+                        workers=human_workers,
+                        progress=human_progress,
+                        cancelled=is_cancelled,
+                        confirm_with_faces=True,
+                    )
+                    stage_errors["human_detection"] = [
+                        record.error or "person analysis failed"
+                        for record in human_records
+                        if record.human_detection_status == "analysis_failed"
+                    ]
                     publish_prebuilt(build_no_human_groups(no_human_files))
                     _stage_finished(
                         "human",
@@ -1591,7 +1721,6 @@ def run_scan(
                     )
                 return time.monotonic() - started_at
             finally:
-                # Always unblock Non-Human publishing in the face stage.
                 human_done.set()
 
         def _face_stage() -> float:
@@ -1627,27 +1756,144 @@ def run_scan(
                 )
                 duration = time.monotonic() - started_at
                 publish_prebuilt(build_faces_groups(face_candidates))
-                if find_no_humans:
-                    _wait_event(human_done)
-                    check_cancelled()
-                    confirmed = build_no_human_groups(human_records)
-                    confirmed_count = sum(len(group.members) for group in confirmed)
-                    publish_prebuilt(confirmed)
-                    _stage_finished(
-                        "human",
-                        f"Found {confirmed_count} file"
-                        f"{'' if confirmed_count == 1 else 's'} "
-                        "without detected people",
-                    )
                 return duration
             finally:
+                # Always unblock person detection waiting for counted faces.
                 face_done.set()
 
-        stage_jobs: dict[str, Callable[[], float]] = {}
+        # Run exact deduplication first (with cache still open) so exact groups
+        # publish immediately, newly discovered sha256 copies hit content_cache
+        # before media decoding begins, and downstream stages skip redundant
+        # hashing/border checks of byte-identical siblings without splitting
+        # the CPU worker budget with exact.
+        stage_results: dict[str, float] = {}
         if run_exact:
-            stage_jobs["exact"] = _exact_stage
+            try:
+                stage_results["exact"] = _exact_stage()
+            except BaseException:
+                if cache is not None:
+                    try:
+                        cache.reopen()
+                        share_exact_sibling_analysis(records)
+                        cache.reuse_content_analysis(records)
+                        cache.store_all(records)
+                        cache.close()
+                    except Exception:
+                        pass
+                    cache = None
+                raise
+            share_exact_sibling_analysis(records)
+            post_exact_sha256_count = sum(1 for r in records if r.sha256)
         else:
             exact_done.set()
+
+        if cache is not None:
+            if post_exact_sha256_count > initial_sha256_count:
+                try:
+                    cache.reuse_content_analysis(records)
+                except Exception:
+                    pass
+            else:
+                stage_enrichment_targets = [
+                    r
+                    for r in records
+                    if r.size > 0
+                    and r.sha256
+                    and (
+                        (run_borders and is_croppable(r) and r.border_crop is None)
+                        or (
+                            run_faces
+                            and r.media_type in FACE_MEDIA_TYPES
+                            and r.face_count is None
+                        )
+                        or (run_human and r.human_detection_status is None)
+                        or (
+                            run_similar_videos
+                            and r.media_type == MediaType.VIDEO
+                            and (
+                                not r.video_fingerprint
+                                or r.video_flipped_fingerprint is None
+                                or r.video_informative is None
+                                or r.video_chroma is None
+                            )
+                        )
+                        or (
+                            run_similar_images
+                            and r.media_type in (MediaType.IMAGE, MediaType.GIF)
+                            and not r.phash
+                        )
+                    )
+                ]
+                if stage_enrichment_targets:
+                    try:
+                        cache.reuse_content_analysis(stage_enrichment_targets)
+                    except Exception:
+                        pass
+
+        distinct = (
+            cache.distinct_reviews(records)
+            if ((run_similar or run_semantic) and cache is not None)
+            else DistinctReviews.empty()
+        )
+        # Release the SQLite connection while multi-minute scan stages run so
+        # WAL checkpointing and concurrent streams are never pinned open.
+        if cache is not None:
+            cache.suspend()
+
+        # Build representative maps for exact-identical siblings so borders and
+        # perceptual hashing only decode one representative per exact cluster.
+        records_by_path = {r.path: r for r in records}
+        border_non_rep_paths: set[str] = set()
+        media_rep_to_siblings: dict[str, list] = {}
+        media_non_rep_paths: set[str] = set()
+        if arrival_paths is None:
+            distinct_involved = distinct.involved_paths() if distinct else set()
+            exact_keeper_by_key: dict[tuple[int, str, MediaType], str] = {}
+            for grp in groups:
+                if grp.kind == GroupKind.EXACT and grp.suggested_keep and grp.members:
+                    first_m = grp.members[0]
+                    if first_m.size > 0 and first_m.sha256:
+                        exact_keeper_by_key[
+                            (int(first_m.size), first_m.sha256, first_m.media_type)
+                        ] = grp.suggested_keep
+            exact_content_buckets: dict[tuple[int, str, MediaType], list] = {}
+            for rec in records:
+                if rec.size > 0 and rec.sha256:
+                    exact_content_buckets.setdefault(
+                        (int(rec.size), rec.sha256, rec.media_type), []
+                    ).append(rec)
+            for content_key, bucket in exact_content_buckets.items():
+                if len(bucket) < 2:
+                    continue
+                keeper_path = exact_keeper_by_key.get(content_key)
+                rep = (
+                    next((r for r in bucket if r.path == keeper_path), None)
+                    if keeper_path
+                    else None
+                )
+                if rep is None:
+                    analyzed = [
+                        r
+                        for r in bucket
+                        if r.phash or r.video_fingerprint or r.border_crop is not None
+                    ]
+                    pool = analyzed or bucket
+                    rep = min(
+                        pool,
+                        key=lambda r: (not r.protected, -r.keeper_preference, r.path),
+                    )
+                siblings = [r for r in bucket if r is not rep]
+                croppable_bucket = [r for r in bucket if is_croppable(r)]
+                if len(croppable_bucket) >= 2:
+                    border_rep = rep if is_croppable(rep) else croppable_bucket[0]
+                    border_non_rep_paths.update(
+                        r.path for r in croppable_bucket if r is not border_rep
+                    )
+                if run_exact and not any(r.path in distinct_involved for r in bucket):
+                    media_rep_to_siblings[rep.path] = siblings
+                    media_non_rep_paths.update(s.path for s in siblings)
+
+        stage_jobs: dict[str, Callable[[], float]] = {}
         if run_borders:
             stage_jobs["borders"] = _border_stage
         else:
@@ -1679,7 +1925,6 @@ def run_scan(
         if _build_review_active:
             stage_jobs["review"] = _review_stage
 
-        stage_results: dict[str, float] = {}
         stage_exc: BaseException | None = None
         if stage_jobs:
             with ThreadPoolExecutor(
@@ -1773,7 +2018,8 @@ def run_scan(
                 # stat-only; now that the scan re-hashed everything, give
                 # them the content identity that survives metadata drift.
                 cache.backfill_distinct_content(records)
-            cache.reuse_content_analysis(records)
+            if sum(1 for r in records if r.sha256) > post_exact_sha256_count:
+                cache.reuse_content_analysis(records)
             cache.store_all(records)
         except Exception as exc:
             cache_errors.append(f"cache store failed: {exc}")

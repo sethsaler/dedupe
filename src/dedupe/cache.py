@@ -13,7 +13,7 @@ from .human_policy import CACHEABLE_HUMAN_STATUSES, MANUALLY_CONFIRMED_HUMAN_STA
 from .models import FileRecord, MediaType
 
 CACHE_ALGORITHM_VERSION = "dedupe-hashes-v2"
-CACHE_SCHEMA_VERSION = 4
+CACHE_SCHEMA_VERSION = 5
 # Rows per executemany batch when persisting a scan.
 STORE_BATCH_SIZE = 1000
 # Records per hydration query batch; each path is one bind variable and SQLite's
@@ -80,7 +80,58 @@ _HASH_COLUMNS = (
     "video_codec",
     "video_bitrate",
     "has_audio",
+    "video_flipped_fingerprint",
+    "video_informative",
+    "video_chroma",
 )
+_HASH_SELECT_SQL = ", ".join(_HASH_COLUMNS)
+_HASH_COL = {name: idx for idx, name in enumerate(_HASH_COLUMNS)}
+_H_PATH = _HASH_COL["path"]
+_H_SIZE = _HASH_COL["size"]
+_H_MTIME = _HASH_COL["mtime"]
+_H_MTIME_NS = _HASH_COL["mtime_ns"]
+_H_DEVICE = _HASH_COL["device"]
+_H_INODE = _HASH_COL["inode"]
+_H_ALGO = _HASH_COL["algorithm_version"]
+_H_MEDIA_TYPE = _HASH_COL["media_type"]
+_H_WIDTH = _HASH_COL["width"]
+_H_HEIGHT = _HASH_COL["height"]
+_H_SHA256 = _HASH_COL["sha256"]
+_H_PARTIAL_HASH = _HASH_COL["partial_hash"]
+_H_PHASH = _HASH_COL["phash"]
+_H_DHASH = _HASH_COL["dhash"]
+_H_TILE_PHASHES = _HASH_COL["tile_phashes"]
+_H_ORIENTATION_PHASHES = _HASH_COL["orientation_phashes"]
+_H_VIDEO_FINGERPRINT = _HASH_COL["video_fingerprint"]
+_H_DURATION = _HASH_COL["duration"]
+_H_HUMAN_STATUS = _HASH_COL["human_detection_status"]
+_H_HUMAN_DETECTOR = _HASH_COL["human_detector"]
+_H_HUMAN_SIG = _HASH_COL["human_detection_signature"]
+_H_HUMAN_FRAMES = _HASH_COL["human_frames_analyzed"]
+_H_HUMAN_CONF = _HASH_COL["human_max_confidence"]
+_H_FACE_COUNT = _HASH_COL["face_count"]
+_H_MALE_FACE_COUNT = _HASH_COL["male_face_count"]
+_H_FEMALE_FACE_COUNT = _HASH_COL["female_face_count"]
+_H_FACE_DETECTOR = _HASH_COL["face_detector"]
+_H_FACE_SIG = _HASH_COL["face_detection_signature"]
+_H_CTIME_NS = _HASH_COL["ctime_ns"]
+_H_PEOPLE_SCORE = _HASH_COL["people_score"]
+_H_PEOPLE_SIG = _HASH_COL["people_score_signature"]
+_H_NON_PERSON_COV = _HASH_COL["non_person_coverage"]
+_H_NON_PERSON_SIG = _HASH_COL["non_person_coverage_signature"]
+_H_BORDER_CROP = _HASH_COL["border_crop"]
+_H_BORDER_SIG = _HASH_COL["border_signature"]
+_H_BORDER_CONS = _HASH_COL["border_crop_conservative"]
+_H_BORDER_AGGR = _HASH_COL["border_crop_aggressive"]
+_H_BORDER_LEVELS_SIG = _HASH_COL["border_levels_signature"]
+_H_CAPTURE_META = _HASH_COL["capture_metadata"]
+_H_SHARPNESS = _HASH_COL["sharpness"]
+_H_VIDEO_CODEC = _HASH_COL["video_codec"]
+_H_VIDEO_BITRATE = _HASH_COL["video_bitrate"]
+_H_HAS_AUDIO = _HASH_COL["has_audio"]
+_H_VIDEO_FLIPPED = _HASH_COL["video_flipped_fingerprint"]
+_H_VIDEO_INFORMATIVE = _HASH_COL["video_informative"]
+_H_VIDEO_CHROMA = _HASH_COL["video_chroma"]
 
 _IDENTITY_UNCHANGED_SQL = (
     "hashes.algorithm_version = excluded.algorithm_version "
@@ -161,7 +212,22 @@ _UPSERT_SQL = f"""
         {_coalesce_if_unchanged("sharpness")},
         {_coalesce_if_unchanged("video_codec")},
         {_coalesce_if_unchanged("video_bitrate")},
-        {_coalesce_if_unchanged("has_audio")}
+        {_coalesce_if_unchanged("has_audio")},
+        video_flipped_fingerprint=CASE
+            WHEN ({_IDENTITY_UNCHANGED_SQL})
+                AND excluded.video_fingerprint IS hashes.video_fingerprint
+            THEN COALESCE(excluded.video_flipped_fingerprint, hashes.video_flipped_fingerprint)
+            ELSE excluded.video_flipped_fingerprint END,
+        video_informative=CASE
+            WHEN ({_IDENTITY_UNCHANGED_SQL})
+                AND excluded.video_fingerprint IS hashes.video_fingerprint
+            THEN COALESCE(excluded.video_informative, hashes.video_informative)
+            ELSE excluded.video_informative END,
+        video_chroma=CASE
+            WHEN ({_IDENTITY_UNCHANGED_SQL})
+                AND excluded.video_fingerprint IS hashes.video_fingerprint
+            THEN COALESCE(excluded.video_chroma, hashes.video_chroma)
+            ELSE excluded.video_chroma END
 """
 
 _CONTENT_COLUMNS = (
@@ -202,6 +268,9 @@ _CONTENT_COLUMNS = (
     "video_codec",
     "video_bitrate",
     "has_audio",
+    "video_flipped_fingerprint",
+    "video_informative",
+    "video_chroma",
 )
 
 
@@ -273,7 +342,33 @@ _CONTENT_UPSERT_SQL = f"""
         {_content_coalesce("sharpness")},
         {_content_coalesce("video_codec")},
         {_content_coalesce("video_bitrate")},
-        {_content_coalesce("has_audio")}
+        {_content_coalesce("has_audio")},
+        video_flipped_fingerprint=CASE
+            WHEN content_cache.algorithm_version = excluded.algorithm_version
+                AND (
+                    excluded.video_fingerprint IS NULL
+                    OR excluded.video_fingerprint = content_cache.video_fingerprint
+                )
+            THEN COALESCE(
+                excluded.video_flipped_fingerprint, content_cache.video_flipped_fingerprint
+            )
+            ELSE excluded.video_flipped_fingerprint END,
+        video_informative=CASE
+            WHEN content_cache.algorithm_version = excluded.algorithm_version
+                AND (
+                    excluded.video_fingerprint IS NULL
+                    OR excluded.video_fingerprint = content_cache.video_fingerprint
+                )
+            THEN COALESCE(excluded.video_informative, content_cache.video_informative)
+            ELSE excluded.video_informative END,
+        video_chroma=CASE
+            WHEN content_cache.algorithm_version = excluded.algorithm_version
+                AND (
+                    excluded.video_fingerprint IS NULL
+                    OR excluded.video_fingerprint = content_cache.video_fingerprint
+                )
+            THEN COALESCE(excluded.video_chroma, content_cache.video_chroma)
+            ELSE excluded.video_chroma END
 """
 
 
@@ -289,7 +384,29 @@ def _opt_float(value: object) -> float | None:
     return None if value is None else float(value)
 
 
+def _encode_str_list(value: list[str] | tuple[str, ...] | None) -> str | None:
+    if value is None:
+        return None
+    return json.dumps([str(item) for item in value], separators=(",", ":"))
+
+
+def _decode_str_list(value: object) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value]
+    if isinstance(value, str) and value:
+        try:
+            parsed = json.loads(value)
+        except (ValueError, TypeError):
+            return None
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed]
+    return None
+
+
 def _upsert_row(rec: FileRecord) -> tuple:
+    has_vfp = bool(rec.video_fingerprint)
     return (
         rec.path,
         int(rec.size),
@@ -334,11 +451,15 @@ def _upsert_row(rec: FileRecord) -> tuple:
         rec.video_codec,
         _opt_int(rec.video_bitrate),
         _opt_bool_int(rec.has_audio),
+        _encode_str_list(rec.video_flipped_fingerprint) if has_vfp else None,
+        _opt_bool_int(rec.video_informative) if has_vfp else None,
+        rec.video_chroma if has_vfp else None,
     )
 
 
 def _row_snapshot(row: dict) -> tuple:
     """Canonical snapshot matching ``_upsert_row`` for dirty-row comparison."""
+    has_vfp = bool(row.get("video_fingerprint"))
     return (
         row["path"],
         int(row["size"]),
@@ -383,10 +504,67 @@ def _row_snapshot(row: dict) -> tuple:
         row.get("video_codec"),
         _opt_int(row.get("video_bitrate")),
         _opt_bool_int(row.get("has_audio")),
+        row.get("video_flipped_fingerprint") if has_vfp else None,
+        _opt_bool_int(row.get("video_informative")) if has_vfp else None,
+        row.get("video_chroma") if has_vfp else None,
+    )
+
+
+def _tuple_snapshot(row) -> tuple:
+    """Canonical snapshot directly from a ``_HASH_COLUMNS`` tuple row."""
+    has_vfp = bool(row[_H_VIDEO_FINGERPRINT])
+    return (
+        row[_H_PATH],
+        int(row[_H_SIZE]),
+        float(row[_H_MTIME]),
+        _opt_int(row[_H_MTIME_NS]),
+        _opt_int(row[_H_DEVICE]),
+        _opt_int(row[_H_INODE]),
+        row[_H_ALGO] or "",
+        row[_H_MEDIA_TYPE],
+        _opt_int(row[_H_WIDTH]),
+        _opt_int(row[_H_HEIGHT]),
+        row[_H_SHA256],
+        row[_H_PARTIAL_HASH],
+        row[_H_PHASH],
+        row[_H_DHASH],
+        row[_H_TILE_PHASHES],
+        row[_H_ORIENTATION_PHASHES],
+        row[_H_VIDEO_FINGERPRINT],
+        _opt_float(row[_H_DURATION]),
+        row[_H_HUMAN_STATUS],
+        row[_H_HUMAN_DETECTOR],
+        row[_H_HUMAN_SIG],
+        _opt_int(row[_H_HUMAN_FRAMES]),
+        _opt_float(row[_H_HUMAN_CONF]),
+        _opt_int(row[_H_FACE_COUNT]),
+        _opt_int(row[_H_MALE_FACE_COUNT]),
+        _opt_int(row[_H_FEMALE_FACE_COUNT]),
+        row[_H_FACE_DETECTOR],
+        row[_H_FACE_SIG],
+        _opt_int(row[_H_CTIME_NS]),
+        _opt_float(row[_H_PEOPLE_SCORE]),
+        row[_H_PEOPLE_SIG],
+        _opt_float(row[_H_NON_PERSON_COV]),
+        row[_H_NON_PERSON_SIG],
+        row[_H_BORDER_CROP],
+        row[_H_BORDER_SIG],
+        row[_H_BORDER_CONS],
+        row[_H_BORDER_AGGR],
+        row[_H_BORDER_LEVELS_SIG],
+        _opt_bool_int(row[_H_CAPTURE_META]),
+        _opt_float(row[_H_SHARPNESS]),
+        row[_H_VIDEO_CODEC],
+        _opt_int(row[_H_VIDEO_BITRATE]),
+        _opt_bool_int(row[_H_HAS_AUDIO]),
+        row[_H_VIDEO_FLIPPED] if has_vfp else None,
+        _opt_bool_int(row[_H_VIDEO_INFORMATIVE]) if has_vfp else None,
+        row[_H_VIDEO_CHROMA] if has_vfp else None,
     )
 
 
 def _content_row(rec: FileRecord) -> tuple:
+    has_vfp = bool(rec.video_fingerprint)
     return (
         int(rec.size),
         rec.sha256,
@@ -425,6 +603,9 @@ def _content_row(rec: FileRecord) -> tuple:
         rec.video_codec,
         _opt_int(rec.video_bitrate),
         _opt_bool_int(rec.has_audio),
+        _encode_str_list(rec.video_flipped_fingerprint) if has_vfp else None,
+        _opt_bool_int(rec.video_informative) if has_vfp else None,
+        rec.video_chroma if has_vfp else None,
     )
 
 
@@ -527,6 +708,16 @@ class DistinctReviews:
             if any(entry.stat_ok for entry in entries)
         }
 
+    def involved_paths(self) -> set[str]:
+        """Paths appearing in any resolved reviewed-distinct pair."""
+        if not self._entries:
+            return set()
+        out: set[str] = set()
+        for left, right in self._entries:
+            out.add(left)
+            out.add(right)
+        return out
+
 
 class HashCache:
     def __init__(self, path: str | Path | None = None) -> None:
@@ -537,6 +728,14 @@ class HashCache:
         self._hydrated_snapshots: dict[str, tuple] = {}
         self._content_snapshots: dict[tuple[int, str], tuple] = {}
         self._init()
+        self._known_empty = (
+            self._conn.execute(
+                "SELECT 1 FROM hashes WHERE algorithm_version = ? LIMIT 1",
+                (CACHE_ALGORITHM_VERSION,),
+            ).fetchone()
+            is None
+        )
+        self._empty_checked_changes = self._conn.total_changes
 
     def _open_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.path), timeout=30.0)
@@ -568,6 +767,7 @@ class HashCache:
         if self._closed:
             self._conn = self._open_connection()
             self._closed = False
+            self._known_empty = False
 
     def _init(self) -> None:
         version_row = self._conn.execute("PRAGMA user_version").fetchone()
@@ -618,7 +818,10 @@ class HashCache:
                 sharpness REAL,
                 video_codec TEXT,
                 video_bitrate INTEGER,
-                has_audio INTEGER
+                has_audio INTEGER,
+                video_flipped_fingerprint TEXT,
+                video_informative INTEGER,
+                video_chroma TEXT
             )
             """
         )
@@ -662,6 +865,9 @@ class HashCache:
                 video_codec TEXT,
                 video_bitrate INTEGER,
                 has_audio INTEGER,
+                video_flipped_fingerprint TEXT,
+                video_informative INTEGER,
+                video_chroma TEXT,
                 PRIMARY KEY (size, sha256)
             )
             """
@@ -733,11 +939,28 @@ class HashCache:
             "video_codec": "TEXT",
             "video_bitrate": "INTEGER",
             "has_audio": "INTEGER",
+            "video_flipped_fingerprint": "TEXT",
+            "video_informative": "INTEGER",
+            "video_chroma": "TEXT",
         }
         for column, declaration in migrations.items():
             if column not in existing:
                 self._conn.execute(
                     f"ALTER TABLE hashes ADD COLUMN {column} {declaration}"
+                )
+        content_existing = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(content_cache)").fetchall()
+        }
+        content_migrations = {
+            "video_flipped_fingerprint": "TEXT",
+            "video_informative": "INTEGER",
+            "video_chroma": "TEXT",
+        }
+        for column, declaration in content_migrations.items():
+            if column not in content_existing:
+                self._conn.execute(
+                    f"ALTER TABLE content_cache ADD COLUMN {column} {declaration}"
                 )
         # Create indexes after column migrations so caches from early releases
         # still open cleanly when they predate the identity/version fields.
@@ -827,6 +1050,43 @@ class HashCache:
             if not inode_rename and int(cached_ctime) != int(rec.ctime_ns):
                 return None
         return cached
+
+    @staticmethod
+    def _validate_tuple(rec: FileRecord, row) -> bool:
+        """Validate a ``_HASH_COLUMNS`` tuple/Row against ``rec`` without dict allocation."""
+        cached_size = row[_H_SIZE]
+        if cached_size is not None and int(cached_size) != rec.size:
+            return False
+        cached_mtime_ns = row[_H_MTIME_NS]
+        if rec.mtime_ns is not None and cached_mtime_ns is not None:
+            if int(cached_mtime_ns) != int(rec.mtime_ns):
+                return False
+        elif abs(float(row[_H_MTIME]) - rec.mtime) >= 0.001:
+            return False
+        cached_dev = row[_H_DEVICE]
+        if rec.device is not None and cached_dev is not None and int(rec.device) != int(cached_dev):
+            return False
+        cached_ino = row[_H_INODE]
+        if rec.inode is not None and cached_ino is not None and int(rec.inode) != int(cached_ino):
+            return False
+        if rec.ctime_ns is not None:
+            cached_ctime = row[_H_CTIME_NS]
+            if cached_ctime is None:
+                return False
+            same_path = row[_H_PATH] == rec.path
+            inode_rename = (
+                not same_path
+                and rec.device is not None
+                and rec.inode is not None
+                and cached_dev is not None
+                and cached_ino is not None
+                and int(cached_dev) == int(rec.device)
+                and int(cached_ino) == int(rec.inode)
+                and row[_H_MEDIA_TYPE] == rec.media_type.value
+            )
+            if not inode_rename and int(cached_ctime) != int(rec.ctime_ns):
+                return False
+        return True
 
     def get(self, rec: FileRecord) -> dict | None:
         row = self._conn.execute(
@@ -1271,9 +1531,107 @@ class HashCache:
             rec.video_bitrate = int(row["video_bitrate"])
         if row.get("has_audio") is not None:
             rec.has_audio = bool(row["has_audio"])
+        if rec.video_fingerprint:
+            flipped = _decode_str_list(row.get("video_flipped_fingerprint"))
+            if flipped is not None:
+                rec.video_flipped_fingerprint = flipped
+            if row.get("video_informative") is not None:
+                rec.video_informative = bool(row["video_informative"])
+            if row.get("video_chroma") is not None:
+                rec.video_chroma = row["video_chroma"]
+        else:
+            rec.video_flipped_fingerprint = None
+            rec.video_informative = None
+            rec.video_chroma = None
         if row.get("media_type"):
             try:
                 rec.media_type = MediaType(row["media_type"])
+            except ValueError:
+                pass
+
+    @staticmethod
+    def _apply_tuple(rec: FileRecord, row) -> None:
+        """Apply a ``_HASH_COLUMNS`` tuple/Row onto ``rec`` without dict lookups."""
+        if row[_H_WIDTH] is not None:
+            rec.width = row[_H_WIDTH]
+        if row[_H_HEIGHT] is not None:
+            rec.height = row[_H_HEIGHT]
+        if row[_H_SHA256]:
+            rec.sha256 = row[_H_SHA256]
+        if row[_H_PARTIAL_HASH]:
+            rec.partial_hash = row[_H_PARTIAL_HASH]
+        if row[_H_PHASH]:
+            rec.phash = row[_H_PHASH]
+        if row[_H_DHASH]:
+            rec.dhash = row[_H_DHASH]
+        if row[_H_TILE_PHASHES]:
+            rec.tile_phashes = row[_H_TILE_PHASHES]
+        if row[_H_ORIENTATION_PHASHES]:
+            rec.orientation_phashes = row[_H_ORIENTATION_PHASHES]
+        if _is_multi_frame_jpeg_hash(rec):
+            rec.phash = rec.dhash = rec.tile_phashes = rec.orientation_phashes = None
+        if row[_H_VIDEO_FINGERPRINT]:
+            rec.video_fingerprint = row[_H_VIDEO_FINGERPRINT]
+        if row[_H_DURATION] is not None:
+            rec.duration = row[_H_DURATION]
+        if row[_H_HUMAN_STATUS]:
+            rec.human_detection_status = row[_H_HUMAN_STATUS]
+        if row[_H_HUMAN_DETECTOR]:
+            rec.human_detector = row[_H_HUMAN_DETECTOR]
+        if row[_H_HUMAN_SIG]:
+            rec.human_detection_signature = row[_H_HUMAN_SIG]
+        if row[_H_HUMAN_FRAMES] is not None:
+            rec.human_frames_analyzed = row[_H_HUMAN_FRAMES]
+        if row[_H_HUMAN_CONF] is not None:
+            rec.human_max_confidence = row[_H_HUMAN_CONF]
+        if row[_H_FACE_COUNT] is not None:
+            rec.face_count = row[_H_FACE_COUNT]
+        if row[_H_MALE_FACE_COUNT] is not None:
+            rec.male_face_count = int(row[_H_MALE_FACE_COUNT])
+        if row[_H_FEMALE_FACE_COUNT] is not None:
+            rec.female_face_count = int(row[_H_FEMALE_FACE_COUNT])
+        if row[_H_FACE_DETECTOR]:
+            rec.face_detector = row[_H_FACE_DETECTOR]
+        if row[_H_FACE_SIG]:
+            rec.face_detection_signature = row[_H_FACE_SIG]
+        if row[_H_PEOPLE_SCORE] is not None and row[_H_PEOPLE_SIG]:
+            rec.people_score = float(row[_H_PEOPLE_SCORE])
+            rec.people_score_signature = row[_H_PEOPLE_SIG]
+        if row[_H_NON_PERSON_COV] is not None and row[_H_NON_PERSON_SIG]:
+            rec.non_person_coverage = float(row[_H_NON_PERSON_COV])
+            rec.non_person_coverage_signature = row[_H_NON_PERSON_SIG]
+        if row[_H_BORDER_SIG] and row[_H_BORDER_CROP] is not None:
+            rec.border_crop = row[_H_BORDER_CROP]
+            rec.border_signature = row[_H_BORDER_SIG]
+        if row[_H_BORDER_LEVELS_SIG]:
+            rec.border_crop_conservative = row[_H_BORDER_CONS]
+            rec.border_crop_aggressive = row[_H_BORDER_AGGR]
+            rec.border_levels_signature = row[_H_BORDER_LEVELS_SIG]
+        if row[_H_CAPTURE_META] is not None:
+            rec.capture_metadata = bool(row[_H_CAPTURE_META])
+        if row[_H_SHARPNESS] is not None:
+            rec.sharpness = float(row[_H_SHARPNESS])
+        if row[_H_VIDEO_CODEC]:
+            rec.video_codec = row[_H_VIDEO_CODEC]
+        if row[_H_VIDEO_BITRATE] is not None:
+            rec.video_bitrate = int(row[_H_VIDEO_BITRATE])
+        if row[_H_HAS_AUDIO] is not None:
+            rec.has_audio = bool(row[_H_HAS_AUDIO])
+        if rec.video_fingerprint:
+            flipped = _decode_str_list(row[_H_VIDEO_FLIPPED])
+            if flipped is not None:
+                rec.video_flipped_fingerprint = flipped
+            if row[_H_VIDEO_INFORMATIVE] is not None:
+                rec.video_informative = bool(row[_H_VIDEO_INFORMATIVE])
+            if row[_H_VIDEO_CHROMA] is not None:
+                rec.video_chroma = row[_H_VIDEO_CHROMA]
+        else:
+            rec.video_flipped_fingerprint = None
+            rec.video_informative = None
+            rec.video_chroma = None
+        if row[_H_MEDIA_TYPE]:
+            try:
+                rec.media_type = MediaType(row[_H_MEDIA_TYPE])
             except ValueError:
                 pass
 
@@ -1307,6 +1665,25 @@ class HashCache:
             if not rec.video_fingerprint and row.get("video_fingerprint"):
                 rec.video_fingerprint = row["video_fingerprint"]
                 changed = True
+            if rec.video_fingerprint and (
+                not row.get("video_fingerprint")
+                or row.get("video_fingerprint") == rec.video_fingerprint
+            ):
+                if rec.video_flipped_fingerprint is None:
+                    flipped = _decode_str_list(row.get("video_flipped_fingerprint"))
+                    if flipped is not None:
+                        rec.video_flipped_fingerprint = flipped
+                        changed = True
+                if rec.video_informative is None and row.get("video_informative") is not None:
+                    rec.video_informative = bool(row["video_informative"])
+                    changed = True
+                if rec.video_chroma is None and row.get("video_chroma") is not None:
+                    rec.video_chroma = row["video_chroma"]
+                    changed = True
+            elif not rec.video_fingerprint:
+                rec.video_flipped_fingerprint = None
+                rec.video_informative = None
+                rec.video_chroma = None
             if rec.duration is None and row.get("duration") is not None:
                 rec.duration = float(row["duration"])
                 changed = True
@@ -1448,81 +1825,122 @@ class HashCache:
         updated_paths.update(_share_exact_sibling_paths(targets))
         return len(updated_paths)
 
+    @staticmethod
+    def _needs_content_enrichment(rec: FileRecord) -> bool:
+        """Whether a hydrated record still lacks core content-derived analysis."""
+        if not (rec.width and rec.height):
+            return True
+        if rec.media_type in (MediaType.IMAGE, MediaType.GIF):
+            return not rec.phash
+        if rec.media_type == MediaType.VIDEO:
+            return (
+                not rec.video_fingerprint
+                or rec.duration is None
+                or rec.video_flipped_fingerprint is None
+                or rec.video_informative is None
+                or rec.video_chroma is None
+            )
+        return False
+
     def hydrate(self, records: list[FileRecord]) -> int:
         """Fill records from cache. Returns number of cache hits.
 
         Batched: one chunked ``IN`` query per ~400 paths (plus one batched
         device/inode fallback pass for path misses, and a content_cache pass
-        when ``sha256`` is already present).
+        when ``sha256`` is already present and analysis is still missing).
         """
+        if not records:
+            return 0
+        if (
+            self._known_empty
+            and isinstance(self._conn, sqlite3.Connection)
+            and self._conn.total_changes == self._empty_checked_changes
+            and not any(rec.size > 0 and rec.sha256 for rec in records)
+        ):
+            return 0
+
         hits = 0
         hit_paths: set[str] = set()
         fallback_candidates: list[FileRecord] = []
-        for start in range(0, len(records), HYDRATE_BATCH_SIZE):
-            chunk = records[start : start + HYDRATE_BATCH_SIZE]
-            paths = [rec.path for rec in chunk]
-            placeholders = ",".join("?" for _ in paths)
-            # Look up the primary keys first. Including algorithm_version in
-            # this predicate can make SQLite scan every row of that version
-            # for each batch instead of seeking the requested paths.
-            rows_by_path = {
-                row["path"]: row
+        raw_conn = isinstance(self._conn, sqlite3.Connection)
+        prev_factory = self._conn.row_factory if raw_conn else None
+        if raw_conn:
+            self._conn.row_factory = None
+        try:
+            for start in range(0, len(records), HYDRATE_BATCH_SIZE):
+                chunk = records[start : start + HYDRATE_BATCH_SIZE]
+                paths = [rec.path for rec in chunk]
+                placeholders = ",".join("?" for _ in paths)
+                # Look up the primary keys first. Including algorithm_version in
+                # this predicate can make SQLite scan every row of that version
+                # for each batch instead of seeking the requested paths.
+                rows_by_path = {
+                    row[_H_PATH]: row
+                    for row in self._conn.execute(
+                        f"SELECT {_HASH_SELECT_SQL} FROM hashes WHERE path IN ({placeholders})",
+                        paths,
+                    )
+                    if row[_H_ALGO] == CACHE_ALGORITHM_VERSION
+                }
+                for rec in chunk:
+                    row = rows_by_path.get(rec.path)
+                    if row is not None and self._validate_tuple(rec, row):
+                        hits += 1
+                        hit_paths.add(rec.path)
+                        self._hydrated_snapshots[rec.path] = _tuple_snapshot(row)
+                        self._apply_tuple(rec, row)
+                    elif rec.device is not None and rec.inode is not None:
+                        if (
+                            row is not None
+                            and row[_H_DEVICE] == rec.device
+                            and row[_H_INODE] == rec.inode
+                        ):
+                            # Same path + same inode failed validation -> in-place edit;
+                            # never fall back to a stale hardlink alias.
+                            continue
+                        fallback_candidates.append(rec)
+
+            # Identity fallback for path misses: reuse hashes after a rename/move
+            # on the same filesystem (same device+inode, size, mtime, and media type).
+            for start in range(0, len(fallback_candidates), IDENTITY_HYDRATE_BATCH_SIZE):
+                chunk = fallback_candidates[start : start + IDENTITY_HYDRATE_BATCH_SIZE]
+                pairs = ",".join("(?,?,?,?)" for _ in chunk)
+                params: list = [CACHE_ALGORITHM_VERSION]
+                for rec in chunk:
+                    params.extend((rec.device, rec.inode, rec.size, rec.media_type.value))
+                identities: dict[tuple, list] = {}
                 for row in self._conn.execute(
-                    f"SELECT * FROM hashes WHERE path IN ({placeholders})", paths
-                )
-                if row["algorithm_version"] == CACHE_ALGORITHM_VERSION
-            }
-            for rec in chunk:
-                row = rows_by_path.get(rec.path)
-                cached = self._validate_row(rec, row) if row is not None else None
-                if cached is not None:
-                    hits += 1
-                    hit_paths.add(rec.path)
-                    self._hydrated_snapshots[rec.path] = _row_snapshot(cached)
-                    self._apply_row(rec, cached)
-                elif rec.device is not None and rec.inode is not None:
-                    if (
-                        row is not None
-                        and row["device"] == rec.device
-                        and row["inode"] == rec.inode
-                    ):
-                        # Same path + same inode failed validation -> in-place edit;
-                        # never fall back to a stale hardlink alias.
-                        continue
-                    fallback_candidates.append(rec)
+                    f"SELECT {_HASH_SELECT_SQL} FROM hashes WHERE algorithm_version = ? "
+                    f"AND (device, inode, size, media_type) IN ({pairs})",
+                    params,
+                ):
+                    key = (row[_H_DEVICE], row[_H_INODE], row[_H_SIZE], row[_H_MEDIA_TYPE])
+                    identities.setdefault(key, []).append(row)
+                for candidates in identities.values():
+                    if len(candidates) > 1:
+                        candidates.sort(key=lambda item: item[_H_PATH])
+                for rec in chunk:
+                    key = (rec.device, rec.inode, rec.size, rec.media_type.value)
+                    for row in identities.get(key, ()):
+                        if not self._validate_tuple(rec, row):
+                            continue
+                        hits += 1
+                        hit_paths.add(rec.path)
+                        self._apply_tuple(rec, row)
+                        break
+        finally:
+            if raw_conn:
+                self._conn.row_factory = prev_factory
 
-        # Identity fallback for path misses: reuse hashes after a rename/move
-        # on the same filesystem (same device+inode, size, mtime, and media type).
-        for start in range(0, len(fallback_candidates), IDENTITY_HYDRATE_BATCH_SIZE):
-            chunk = fallback_candidates[start : start + IDENTITY_HYDRATE_BATCH_SIZE]
-            pairs = ",".join("(?,?,?,?)" for _ in chunk)
-            params: list = [CACHE_ALGORITHM_VERSION]
-            for rec in chunk:
-                params.extend((rec.device, rec.inode, rec.size, rec.media_type.value))
-            identities: dict[tuple, list[sqlite3.Row]] = {}
-            for row in self._conn.execute(
-                f"SELECT * FROM hashes WHERE algorithm_version = ? "
-                f"AND (device, inode, size, media_type) IN ({pairs})",
-                params,
-            ):
-                key = (row["device"], row["inode"], row["size"], row["media_type"])
-                identities.setdefault(key, []).append(row)
-            for candidates in identities.values():
-                if len(candidates) > 1:
-                    candidates.sort(key=lambda item: item["path"])
-            for rec in chunk:
-                key = (rec.device, rec.inode, rec.size, rec.media_type.value)
-                for row in identities.get(key, ()):
-                    cached = self._validate_row(rec, row)
-                    if cached is None:
-                        continue
-                    hits += 1
-                    hit_paths.add(rec.path)
-                    self._apply_row(rec, cached)
-                    break
-
-        # Content-keyed fallback & enrichment when sha256 is already populated.
-        sha_records = [rec for rec in records if rec.size > 0 and rec.sha256]
+        # Content-keyed fallback & enrichment only when sha256 is already present
+        # and the record missed path/inode lookup or still lacks core analysis.
+        sha_records = [
+            rec
+            for rec in records
+            if rec.size > 0
+            and rec.sha256
+            and (rec.path not in hit_paths or self._needs_content_enrichment(rec))
+        ]
         if sha_records:
             by_key = self._lookup_content_cache(sha_records)
             for rec in sha_records:
@@ -1568,16 +1986,18 @@ class HashCache:
             if not worth_caching:
                 continue
             row = _upsert_row(rec)
-            dirty_hash = self._hydrated_snapshots.get(rec.path) != row
+            hydrated_snap = self._hydrated_snapshots.get(rec.path)
+            dirty_hash = hydrated_snap != row
             if dirty_hash:
                 rows.append(row)
-            if rec.size > 0 and rec.sha256:
+            if rec.size > 0 and rec.sha256 and (dirty_hash or hydrated_snap is None):
                 crow = _content_row(rec)
                 ckey = (int(rec.size), rec.sha256)
                 if self._content_snapshots.get(ckey) != crow:
                     content_rows_by_key[ckey] = crow
         if not rows and not content_rows_by_key:
             return
+        self._known_empty = False
         # One bounded transaction per batch instead of holding a write lock
         # across the entire library at scan completion.
         for start in range(0, len(rows), STORE_BATCH_SIZE):
@@ -1626,6 +2046,25 @@ def _copy_record_analysis(donor: FileRecord, target: FileRecord) -> bool:
         if not target.video_fingerprint and donor.video_fingerprint:
             target.video_fingerprint = donor.video_fingerprint
             changed = True
+        if target.video_fingerprint and (
+            not donor.video_fingerprint or donor.video_fingerprint == target.video_fingerprint
+        ):
+            if (
+                target.video_flipped_fingerprint is None
+                and donor.video_flipped_fingerprint is not None
+            ):
+                target.video_flipped_fingerprint = list(donor.video_flipped_fingerprint)
+                changed = True
+            if target.video_informative is None and donor.video_informative is not None:
+                target.video_informative = donor.video_informative
+                changed = True
+            if target.video_chroma is None and donor.video_chroma is not None:
+                target.video_chroma = donor.video_chroma
+                changed = True
+        elif not target.video_fingerprint:
+            target.video_flipped_fingerprint = None
+            target.video_informative = None
+            target.video_chroma = None
         if target.duration is None and donor.duration is not None:
             target.duration = donor.duration
             changed = True

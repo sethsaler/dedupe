@@ -154,6 +154,9 @@ class FileRecord:
     video_codec: str | None = None
     video_bitrate: int | None = None
     has_audio: bool | None = None
+    video_flipped_fingerprint: list[str] | None = None
+    video_informative: bool | None = None
+    video_chroma: str | None = None
 
     @property
     def path_obj(self) -> Path:
@@ -205,12 +208,16 @@ class FileRecord:
             # Session readers default missing optional fields to None. Keep
             # meaningful zero, False and empty-string detector verdicts.
             d = {
-                name: value
+                name: (list(value) if isinstance(value, list) else value)
                 for name in _FILE_FIELD_NAMES
                 if (value := getattr(self, name)) is not None or name not in _NULLABLE_FILE_FIELDS
             }
         else:
-            d = {name: getattr(self, name) for name in _FILE_FIELD_NAMES}
+            d = {
+                name: (list(value) if isinstance(value, list) else value)
+                for name in _FILE_FIELD_NAMES
+                for value in (getattr(self, name),)
+            }
         d["media_type"] = self.media_type.value
         return d
 
@@ -268,6 +275,17 @@ class FileRecord:
             has_audio=(
                 bool(data["has_audio"]) if data.get("has_audio") is not None else None
             ),
+            video_flipped_fingerprint=(
+                [str(item) for item in data["video_flipped_fingerprint"]]
+                if isinstance(data.get("video_flipped_fingerprint"), (list, tuple))
+                else None
+            ),
+            video_informative=(
+                bool(data["video_informative"])
+                if data.get("video_informative") is not None
+                else None
+            ),
+            video_chroma=data.get("video_chroma"),
             border_crop=data.get("border_crop"),
             border_signature=data.get("border_signature"),
             border_crop_conservative=data.get("border_crop_conservative"),
