@@ -108,7 +108,7 @@ def _border_stats(rec: FileRecord) -> tuple[bool, bool, float]:
     return (not has_chrome, removed < 0.05, round(-removed, 4))
 
 
-def rank_keep_candidate(rec: FileRecord) -> tuple:
+def rank_keep_candidate(rec: FileRecord, *, skip_capture_metadata: bool = False) -> tuple:
     """
     Higher is better for 'automatic' keep.
     Protection, folder preferences, effective resolution (with bounded EXIF/export
@@ -116,7 +116,7 @@ def rank_keep_candidate(rec: FileRecord) -> tuple:
     borders precede size, date, and path tie-breakers.
     These hints never establish whether files are duplicates.
     """
-    capture_meta = _has_capture_metadata(rec)
+    capture_meta = False if skip_capture_metadata else _has_capture_metadata(rec)
     ext = (rec.extension or Path(rec.path).suffix).lower()
     is_raw = rec.media_type == MediaType.IMAGE and ext in _RAW_IMAGE_EXTS
     camera_origin = capture_meta or is_raw
@@ -154,9 +154,12 @@ def rank_keep_candidate(rec: FileRecord) -> tuple:
     )
 
 
-def _keep_sort_key(rec: FileRecord) -> tuple:
+def _keep_sort_key(rec: FileRecord, *, skip_capture_metadata: bool = False) -> tuple:
     """Total order shared by clustering and suggested-keeper selection."""
-    return (rank_keep_candidate(rec), rec.path)
+    return (
+        rank_keep_candidate(rec, skip_capture_metadata=skip_capture_metadata),
+        rec.path,
+    )
 
 
 def cluster_around_best(
@@ -228,8 +231,16 @@ def cluster_around_best(
     return groups
 
 
-def pick_suggested_keep(members: list[FileRecord]) -> str:
-    best = max(members, key=_keep_sort_key)
+def pick_suggested_keep(
+    members: list[FileRecord], *, skip_capture_metadata: bool = False
+) -> str:
+    if skip_capture_metadata:
+        best = max(
+            members,
+            key=lambda rec: _keep_sort_key(rec, skip_capture_metadata=True),
+        )
+    else:
+        best = max(members, key=_keep_sort_key)
     return best.path
 
 
@@ -266,7 +277,11 @@ def build_one_group(
         # Skip if this set is wholly contained in some exact group
         if any(paths <= eps for eps in exact_path_sets):
             return None
-    keep = pick_suggested_keep(members)
+    # Byte-identical exact copies share identical capture metadata, so reading
+    # EXIF from disk cannot change keeper order and is skipped.
+    keep = pick_suggested_keep(
+        members, skip_capture_metadata=(kind is GroupKind.EXACT)
+    )
     g = DuplicateGroup(
         id=make_group_id(kind, members),
         kind=kind,
@@ -697,11 +712,14 @@ def apply_smart_select(group: DuplicateGroup, rule: SmartRule) -> None:
     if rule == SmartRule.SELECT_CANDIDATES:
         return
 
+    skip_capture_meta = group.kind is GroupKind.EXACT
     if group.anchor_path is None:
-        group.anchor_path = group.suggested_keep or pick_suggested_keep(members)
+        group.anchor_path = group.suggested_keep or pick_suggested_keep(
+            members, skip_capture_metadata=skip_capture_meta
+        )
 
     if rule == SmartRule.AUTOMATIC:
-        keep = pick_suggested_keep(members)
+        keep = pick_suggested_keep(members, skip_capture_metadata=skip_capture_meta)
         group.suggested_keep = keep
         group.selected_for_removal = [
             m.path for m in members if m.path != keep and not m.protected
@@ -729,7 +747,7 @@ def apply_smart_select(group: DuplicateGroup, rule: SmartRule) -> None:
             key=lambda m: (len(Path(m.path).parts), len(m.path), m.path),
         ).path
     else:
-        keep = pick_suggested_keep(members)
+        keep = pick_suggested_keep(members, skip_capture_metadata=skip_capture_meta)
 
     group.suggested_keep = keep
     group.selected_for_removal = [

@@ -23,7 +23,7 @@ DEFAULT_WORKERS_CAP = 12
 DEFAULT_EXACT_WORKERS_CAP = 4
 # Concurrent image decodes (Pillow + pHash are CPU + RAM heavy on big JPEGs/HEIC).
 # Bounds the automatic budget only; an explicit worker count is used as given.
-DEFAULT_IMAGE_WORKERS_CAP = 8
+DEFAULT_IMAGE_WORKERS_CAP = 12
 # Direct-seek fingerprint jobs are short-lived; four keeps modern SSDs/CPUs busy
 # without returning to the contention caused by parallel full-timeline decodes.
 DEFAULT_VIDEO_WORKERS_CAP = 4

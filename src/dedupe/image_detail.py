@@ -181,7 +181,6 @@ def _warp_affine_inverse(arr, rotation, offset, cv2, *, constant_zero: bool = Fa
 def _register(left, right, valid, cv2=None):
     """Fit only a small whole-frame turn/translation, never local subject motion."""
     import numpy as np
-    from scipy.optimize import minimize
 
     factor = min(1.0, 128 / max(left.shape))
     if cv2 is not None:
@@ -243,6 +242,8 @@ def _register(left, right, valid, cv2=None):
     initial = float(np.minimum(np.abs(a_proxy[mask] - b_masked), 12).mean())
     if initial < 1.0:
         return left, valid
+    from scipy.optimize import minimize
+
     result = minimize(
         loss,
         (0, 0, 0),

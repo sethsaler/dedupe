@@ -67,7 +67,7 @@ DENSE_CACHE_SIZE = 128
 # Fine verification is lazy: only hash candidates decode these frames. The
 # bounded grayscale cache stays light in RAM while avoiding cross-thread thrash.
 DETAIL_MAX_SIDE = 768
-DETAIL_CACHE_SIZE = 32
+DETAIL_CACHE_SIZE = 128
 
 # pHash/dHash only need ~32×32 DCT input; anything larger is wasted decode/RAM.
 # 512 keeps edge structure for rescaled/quality variants without loading full HEIC/JPEG.
@@ -1632,8 +1632,12 @@ def find_similar_image_groups(
             if n_workers > 1 and len(need) >= PROCESS_POOL_MIN_IMAGES
             else "thread"
         )
+        # Chunk only for process pools to amortize IPC; threads pull 1 file at
+        # a time so slow PNGs never bunch into a tail straggler chunk.
         hash_chunk = (
-            min(16, max(1, len(need) // max(1, n_workers))) if n_workers > 1 else 1
+            min(16, max(1, len(need) // max(1, n_workers)))
+            if backend == "process" and n_workers > 1
+            else 1
         )
         results = map_parallel(
             _image_hash_job,

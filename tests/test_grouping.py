@@ -876,3 +876,30 @@ def test_cluster_around_best_honors_cancellation() -> None:
             {a.path: {b.path}, b.path: {a.path}},
             cancelled=lambda: True,
         )
+
+
+def test_exact_group_skips_capture_metadata_and_keeps_deterministic_keeper(monkeypatch) -> None:
+    """Byte-identical EXACT copies share EXIF, so ranking skips _has_capture_metadata."""
+    import dedupe.grouping as grouping_module
+
+    def fail_capture_meta(_rec: FileRecord) -> bool:
+        raise AssertionError("_has_capture_metadata must not be called for GroupKind.EXACT")
+
+    monkeypatch.setattr(grouping_module, "_has_capture_metadata", fail_capture_meta)
+
+    original = _rec("/photos/shot.png", size=12345, mtime=100.0, w=1800, h=1350)
+    original.extension = ".png"
+    copy = _rec("/photos/nested/shot_copy.png", size=12345, mtime=200.0, w=1800, h=1350)
+    copy.extension = ".png"
+
+    group = build_one_group(GroupKind.EXACT, [copy, original])
+    assert group is not None
+    assert group.suggested_keep == original.path
+    assert group.selected_for_removal == [copy.path]
+
+    # Re-applying AUTOMATIC (and resetting anchor_path) also skips capture metadata.
+    group.anchor_path = None
+    group.suggested_keep = None
+    apply_smart_select(group, SmartRule.AUTOMATIC)
+    assert group.suggested_keep == original.path
+    assert group.selected_for_removal == [copy.path]
