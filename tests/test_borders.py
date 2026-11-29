@@ -4144,3 +4144,114 @@ def test_probe_video_stream_honors_cancellation_and_cached_dims_skip_probe(
         height=360,
     )
     assert borders.analyze_borders([rec], workers=1) == []
+
+
+def test_border_fast_paths_avoid_redundant_work_and_populate_dims(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify border fast paths: chrome prefix check, single strict pass, lazy luma,
+    zero-copy RGB flatten, once-only HEIF, ffprobe caps, and dimension backfill."""
+    import numpy as np
+
+    # 1. _flattened returns RGB images without copying.
+    rng = np.random.default_rng(99)
+    noisy_arr = rng.integers(30, 225, size=(1200, 1800, 3), dtype=np.uint8)
+    rgb_img = Image.fromarray(noisy_arr, mode="RGB")
+    assert borders._flattened(rgb_img) is rgb_img
+
+    # 2. _edge_chrome only measures the first gap+1 rows on a busy photo edge.
+    seen_row_counts: list[int] = []
+    orig_measure = borders._measure_rows
+
+    def spy_measure(window):
+        seen_row_counts.append(len(window))
+        return orig_measure(window)
+
+    monkeypatch.setattr(borders, "_measure_rows", spy_measure)
+    strip = noisy_arr[:, :720]
+    assert (
+        borders._edge_chrome(
+            strip, 1200, borders.CHROME_TOP, center_empty=False, certain=False, width=1800
+        )
+        == 0
+    )
+    assert seen_row_counts == [max(2, int(1200 * 0.004)) + 1]
+    monkeypatch.undo()
+
+    # 3. _level_bars calls detect_borders_in_array only once when loose_allowed=True.
+    strict_calls = 0
+    orig_strict = borders.detect_borders_in_array
+
+    def spy_strict(*args, **kwargs):
+        nonlocal strict_calls
+        strict_calls += 1
+        return orig_strict(*args, **kwargs)
+
+    monkeypatch.setattr(borders, "detect_borders_in_array", spy_strict)
+    luma_sample = np.full((200, 300), 120, dtype=np.uint8)
+    luma_sample[:20, :] = 0
+    luma_sample[-20:, :] = 0
+    levels = borders._level_bars(luma_sample, loose_allowed=True)
+    assert strict_calls == 1
+    assert levels["conservative"] == (20, 20, 0, 0)
+    assert levels["balanced"] == (20, 20, 0, 0)
+    assert levels["aggressive"] == (20, 20, 0, 0)
+    monkeypatch.undo()
+
+    # 4. _boxes_for and detect_crop_levels skip _luma on clean opaque images.
+    clean_jpg = tmp_path / "clean_photo.jpg"
+    exif = Image.Exif()
+    exif[0x010F] = "TestCam"  # camera Make -> not shape-matched screenshot
+    exif[0x0112] = 6  # 90-degree CW -> display size swaps 1800x1200 -> 1200x1800
+    rgb_img.save(clean_jpg, quality=92, exif=exif)
+
+    luma_calls = 0
+    orig_luma = borders._luma
+
+    def spy_luma(img):
+        nonlocal luma_calls
+        luma_calls += 1
+        return orig_luma(img)
+
+    monkeypatch.setattr(borders, "_luma", spy_luma)
+    assert borders._boxes_for(Image.fromarray(noisy_arr[:400, :400], "RGB")) == {
+        name: None for name in borders.CROP_LEVELS
+    }
+    assert luma_calls == 0
+
+    # 5. analyze_borders backfills full display-oriented dimensions on clean images.
+    st = clean_jpg.stat()
+    rec = FileRecord(
+        path=str(clean_jpg),
+        size=st.st_size,
+        mtime=st.st_mtime,
+        media_type=MediaType.IMAGE,
+        extension=".jpg",
+    )
+    assert borders.analyze_borders([rec], workers=1) == []
+    assert luma_calls == 0
+    assert (rec.width, rec.height) == (1200, 1800)
+    monkeypatch.undo()
+
+    # 6. _register_heif delegates to shared once-only ensure_heif_registered.
+    called_heif: list[bool] = []
+    monkeypatch.setattr(borders, "ensure_heif_registered", lambda: called_heif.append(True))
+    borders._register_heif()
+    assert called_heif == [True]
+    monkeypatch.undo()
+
+    # 7. _probe_video_stream passes -analyzeduration and -probesize before -i.
+    captured_cmd: list[str] = []
+
+    def fake_run(cmd, **_kwargs):
+        captured_cmd.extend(cmd)
+        return 0, b'{"streams":[{"width":1920,"height":1080,"duration":"5.0"}]}', b""
+
+    monkeypatch.setattr(borders, "_run_cancellable_command", fake_run)
+    probe = borders._probe_video_stream(tmp_path / "sample.mp4")
+    assert probe is not None and (probe["width"], probe["height"]) == (1920, 1080)
+    idx_i = captured_cmd.index("-i")
+    idx_ad = captured_cmd.index("-analyzeduration")
+    idx_ps = captured_cmd.index("-probesize")
+    assert idx_ad < idx_i and captured_cmd[idx_ad + 1] == "2000000"
+    assert idx_ps < idx_i and captured_cmd[idx_ps + 1] == "5000000"

@@ -47,6 +47,7 @@ from typing import Any
 
 from .models import FileRecord, MediaType
 from .parallel import map_parallel
+from .similar_image import ensure_heif_registered
 
 # Bump when the detection rules change so cached verdicts are recomputed.
 # A user's dismissal under an earlier signature still stands.
@@ -640,12 +641,7 @@ def adjust_crop_box(suggestion: CropBox, edges, *, video: bool = False) -> CropB
 
 
 def _register_heif() -> None:
-    try:
-        from pillow_heif import register_heif_opener
-
-        register_heif_opener()
-    except Exception:
-        pass
+    ensure_heif_registered()
 
 
 def _scale_integer_luma(image):
@@ -1414,7 +1410,8 @@ def _level_bars(
         balanced_black = strict
         aggressive_black = strict
     else:
-        balanced_black = _combined_bars(luma, speck=speck)
+        balanced_loose = detect_borders_aggressive(luma, _BALANCED_LOOSE)
+        balanced_black = _merge_bars_monotone(strict, balanced_loose, width, height)
         loose = detect_borders_aggressive(luma, _AGGRESSIVE_LOOSE)
         aggressive_black = _merge_bars_monotone(balanced_black, loose, width, height)
 
@@ -1729,10 +1726,12 @@ def _flattened(image):
     """``image`` with transparency composited onto white, as 8-bit RGB."""
     from PIL import Image
 
+    if image.mode == "RGB":
+        return image
     if image.mode in ("RGBA", "LA", "PA") or (
         image.mode == "P" and "transparency" in image.info
     ):
-        rgba = image.convert("RGBA")
+        rgba = image if image.mode == "RGBA" else image.convert("RGBA")
         background = Image.new("RGB", rgba.size, (255, 255, 255))
         background.paste(rgba, mask=rgba.getchannel("A"))
         return background
@@ -2642,14 +2641,22 @@ def _edge_chrome(strip, height: int, edge: ChromeEdge, *, center_empty: bool,
     if limit < 4:
         return 0
     lookahead = int(height * CHROME_LOOKAHEAD)
-    window = strip[: limit + lookahead + 2].astype(np.int16)
-    rows = _measure_rows(window)
     gap = max(2, int(height * 0.004))
+    window_end = min(len(strip), limit + lookahead + 2)
+    head_len = min(window_end, gap + 1)
+    head_window = strip[:head_len].astype(np.int16)
+    head_rows = _measure_rows(head_window)
     # An earlier crop may have cut through a shape — a reply field's border —
     # that fills the edge row or more; the band is the first plain row past it.
-    plain = np.flatnonzero(rows.one_colour[: gap + 1])
-    if rows.ink[0] > 1.0 - CHROME_EDGE_FLAT and not plain.size:
+    plain = np.flatnonzero(head_rows.one_colour)
+    if head_rows.ink[0] > 1.0 - CHROME_EDGE_FLAT and not plain.size:
         return 0  # the picture runs to the edge; anything there is drawn over it
+    if head_len == window_end:
+        window = head_window
+        rows = head_rows
+    else:
+        window = strip[:window_end].astype(np.int16)
+        rows = _measure_rows(window)
     band_min = max(3, int(height * 0.003))
     busy_min = max(3, int(height * CHROME_BUSY_ROWS))
     cluster_rows = int(height * edge.cluster_max)
@@ -3058,10 +3065,16 @@ def _boxes_for(
             )
             return {name: (box if box.is_valid() else None) for name in CROP_LEVELS}
 
-    rgb_full = np.asarray(_flattened(upright))
-    luma_full = _luma(upright)
-    if not any(chrome_4) and not _has_candidate_edge(luma_full if see_through else rgb_full):
-        return {name: None for name in CROP_LEVELS}
+    if see_through:
+        luma_full = _luma(upright)
+        if not any(chrome_4) and not _has_candidate_edge(luma_full):
+            return {name: None for name in CROP_LEVELS}
+        rgb_full = np.asarray(_flattened(upright))
+    else:
+        rgb_full = np.asarray(_flattened(upright))
+        if not any(chrome_4) and not _has_candidate_edge(rgb_full):
+            return {name: None for name in CROP_LEVELS}
+        luma_full = _luma(upright)
 
     def measure_inside(c_tuple):
         ct, cb, cl, cr = c_tuple
@@ -3210,6 +3223,7 @@ def detect_crop_levels(
     path: str | Path,
     *,
     cancelled: Callable[[], bool] | None = None,
+    _dims_out: list[tuple[int, int]] | None = None,
 ) -> dict[str, CropBox | None]:
     """Suggest the crop for ``path`` at every aggressiveness level.
 
@@ -3227,6 +3241,7 @@ def detect_crop_levels(
         if getattr(source, "is_animated", False) or getattr(source, "n_frames", 1) > 1:
             return {name: None for name in CROP_LEVELS}
         raw_size = source.size
+        src_format = source.format
         try:
             orient = source.getexif().get(0x0112, 1)
         except Exception:
@@ -3237,6 +3252,10 @@ def detect_crop_levels(
             source.draft("RGB", (SCREEN_MAX_SIDE, SCREEN_MAX_SIDE))
         screened = ImageOps.exif_transpose(source)
         screened.load()
+        if _dims_out is not None:
+            w, h = full_oriented_size if src_format in ("JPEG", "MPO") else screened.size
+            if w > 0 and h > 0:
+                _dims_out.append((int(w), int(h)))
         if evidence is None and max(screened.size) > SCREEN_MAX_SIDE:
             screened.thumbnail((SCREEN_MAX_SIDE, SCREEN_MAX_SIDE), Image.Resampling.BOX)
     if cancelled and cancelled():
@@ -3258,10 +3277,16 @@ def detect_crop_levels(
             upright = ImageOps.exif_transpose(source)
             upright.load()
         return _boxes_for(upright, speck=speck, evidence=evidence)
-    luma_s = _luma(screened)
-    rgb_s = None if see_through else np.asarray(_flattened(screened))
-    if not _has_candidate_edge(luma_s if see_through else rgb_s):
-        return {name: None for name in CROP_LEVELS}
+    if see_through:
+        luma_s = _luma(screened)
+        rgb_s = None
+        if not _has_candidate_edge(luma_s):
+            return {name: None for name in CROP_LEVELS}
+    else:
+        rgb_s = np.asarray(_flattened(screened))
+        if not _has_candidate_edge(rgb_s):
+            return {name: None for name in CROP_LEVELS}
+        luma_s = _luma(screened)
     screen = _level_bars(
         luma_s,
         speck=speck,
@@ -3282,6 +3307,9 @@ def detect_crop_levels(
         boxes["balanced"] = None
         boxes["conservative"] = None
     return boxes
+
+
+_DEFAULT_DETECT_CROP_LEVELS = detect_crop_levels
 
 
 def detect_black_borders(path: str | Path) -> CropBox | None:
@@ -3307,12 +3335,25 @@ def _probe_video_stream(
     signaling tags so HDR / wide-gamut streams keep their transfer metadata.
     """
     cmd = [
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "ffprobe",
+        "-v",
+        "error",
+        "-analyzeduration",
+        "2000000",
+        "-probesize",
+        "5000000",
+        "-select_streams",
+        "v:0",
         "-show_entries",
-        ("format=duration:stream=duration,width,height,codec_name,pix_fmt,"
-         "color_primaries,color_transfer,color_space,color_range"
-         ":stream_tags=rotate:stream_side_data=rotation"),
-        "-of", "json", str(path),
+        (
+            "format=duration:stream=duration,width,height,codec_name,pix_fmt,"
+            "color_primaries,color_transfer,color_space,color_range"
+            ":stream_tags=rotate:stream_side_data=rotation"
+        ),
+        "-of",
+        "json",
+        "-i",
+        str(path),
     ]
     try:
         rc, out, _err = _run_cancellable_command(cmd, cancelled=cancelled, timeout=60.0)
@@ -4392,12 +4433,33 @@ def analyze_borders(
                     video_kwargs["width"] = record.width
                     video_kwargs["height"] = record.height
                 boxes = detect_video_crop_levels(record.path, **video_kwargs)
+                if not (record.width and record.height):
+                    first_box = next((b for b in boxes.values() if b is not None), None)
+                    if first_box is not None and first_box.width > 0 and first_box.height > 0:
+                        record.width = int(first_box.width)
+                        record.height = int(first_box.height)
             else:
-                boxes = (
-                    detect_crop_levels(record.path, cancelled=cancelled)
-                    if cancelled is not None
-                    else detect_crop_levels(record.path)
-                )
+                dims_out: list[tuple[int, int]] = []
+                if detect_crop_levels is _DEFAULT_DETECT_CROP_LEVELS:
+                    boxes = detect_crop_levels(
+                        record.path,
+                        cancelled=cancelled,
+                        _dims_out=dims_out,
+                    )
+                else:
+                    boxes = (
+                        detect_crop_levels(record.path, cancelled=cancelled)
+                        if cancelled is not None
+                        else detect_crop_levels(record.path)
+                    )
+                if not (record.width and record.height):
+                    if dims_out:
+                        record.width, record.height = dims_out[0]
+                    else:
+                        first_box = next((b for b in boxes.values() if b is not None), None)
+                        if first_box is not None and first_box.width > 0 and first_box.height > 0:
+                            record.width = int(first_box.width)
+                            record.height = int(first_box.height)
         except InterruptedError:
             raise
         except Exception as exc:
