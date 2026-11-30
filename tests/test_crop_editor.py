@@ -163,12 +163,49 @@ def test_alt_arrows_move_the_top_and_left_edges_on_a_card(page, crop_review):
     expect(card.locator(".crop-box")).to_be_focused()
 
 
-def test_arrows_in_the_editor_move_by_a_screen_pixel(page, crop_review):
+def test_arrows_in_the_editor_move_by_a_picture_pixel(page, crop_review):
     crop_review.first.locator(".crop-adjust").click()
     page.keyboard.press("Shift+ArrowLeft")
     page.wait_for_function("() => window.adjustRequests.length === 1")
     # The picture is drawn larger than life, so one key is one picture pixel.
     assert _last_box(page) == {"left": 40, "top": 30, "right": 279, "bottom": 210}
+
+
+def test_scaled_editor_saves_the_exact_source_pixels(page, tmp_path):
+    # Non-uniform pixels distinguish the right size from the right boundaries.
+    path = tmp_path / "large.png"
+    source = Image.linear_gradient("L").resize((2048, 1536)).convert("RGB")
+    source.paste("red", (41, 29, 42, 1400))
+    source.paste("blue", (42, 29, 1900, 30))
+    source.save(path)
+    stat = path.stat()
+    record = FileRecord(
+        path=str(path), size=stat.st_size, mtime=stat.st_mtime, media_type=MediaType.IMAGE,
+        extension=".png", device=stat.st_dev, inode=stat.st_ino, mtime_ns=stat.st_mtime_ns,
+        width=2048, height=1536, border_crop="40,30,1900,1400,2048,1536",
+        border_signature=BORDER_SIGNATURE, border_levels_signature=BORDER_LEVELS_SIGNATURE,
+    )
+    app = create_app(ScanResult(roots=[str(tmp_path)], files=[record],
+                                groups=build_crop_groups([record])),
+                     review_session_path=tmp_path / "review.json")
+    with _serve_app(app) as url:
+        page.goto(url)
+        page.locator('.tab[data-kind="crop"]').click()
+        page.locator('.crop-adjust').click()
+        assert page.locator('#ceFrame').bounding_box()['width'] < 2048 / 1.5
+        expect(page.locator("#ceLeft")).to_have_value("40")
+        page.keyboard.press("Alt+ArrowRight")
+        expect(page.locator("#ceLeft")).to_have_value("41")
+        page.keyboard.press("Alt+ArrowUp")
+        expect(page.locator("#ceTop")).to_have_value("29")
+        with page.expect_response("**/api/crop/apply") as applied:
+            page.locator("#ceApply").click()  # even before the debounce expires
+        assert applied.value.ok, applied.value.text()
+        expect(page.locator("#cropEditor")).to_be_hidden()
+        with Image.open(path) as actual:
+            expected = source.crop((41, 29, 1900, 1400))
+            assert actual.size == expected.size
+            assert actual.convert("RGB").tobytes() == expected.tobytes()
 
 
 def test_crop_and_skip_in_the_editor_move_to_the_next_file(page, crop_review):

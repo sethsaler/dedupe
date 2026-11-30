@@ -319,6 +319,18 @@ Videos average up to five evenly spaced frames; animations use the first, middle
 and last frames. The feature uses the same local OpenCV model as people likelihood
 (and ffmpeg for video). It never selects or removes files.
 
+### Navigating long reviews
+
+Scroll normally, or drag the **Files** or **Groups** percentage bar to jump
+through the current results. Its range follows the active filters, not just
+the batch on screen. With the bar focused, arrow keys adjust the position
+and Home/End jump to the beginning or end.
+
+For a precise crop, open **Adjust** and enter the pixels to remove from each
+side, or use the arrows to move the zone one source pixel at a time. Hold
+Shift to adjust the right or bottom edge, or Alt for the left or top edge.
+Video steps are two pixels to keep the encoded crop aligned.
+
 ### People likelihood (least likely first)
 
 The Non-Human review answers yes/no. To *order* any set of files with the likeliest

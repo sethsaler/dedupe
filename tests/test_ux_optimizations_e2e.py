@@ -313,6 +313,23 @@ def test_crop_editor_video_scrubber(
     expect(page.locator("#ceVideo")).to_be_visible()
     expect(page.locator("#ceVideoStrip")).to_be_visible()
 
+    # An odd source-pixel drag translates the video zone onto the codec's
+    # two-pixel grid; it must not grow the zone by snapping both edges outward.
+    box = page.locator('#ceBox').bounding_box()
+    frame = page.locator('#ceFrame').bounding_box()
+    top = int(page.locator('#ceTop').input_value())
+    bottom = int(page.locator('#ceBottom').input_value())
+    x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x, y + 3 * frame['height'] / 240, steps=3)
+    page.mouse.up()
+    moved = int(page.locator('#ceTop').input_value()) - top
+    assert moved in (2, 4)
+    assert int(page.locator('#ceBottom').input_value()) == bottom - moved
+    page.keyboard.press('Alt+ArrowDown')
+    expect(page.locator('#ceTop')).to_have_value(str(top + moved + 2))
+
     chips = page.locator("#ceVideoStrip .ce-sample-chip")
     expect(chips).to_have_count(5)
 

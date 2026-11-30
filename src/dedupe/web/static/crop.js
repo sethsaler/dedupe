@@ -17,7 +17,11 @@
 
 import { undoAction } from "./actions.js";
 import { api } from "./api.js";
-import { applyResultControls, loadGroups, renderTabCounts, updateGroupListItem } from "./groups.js";
+import { setListPosition } from "./list-scroll.js";
+import {
+  activeMemberFilters, applyResultControls, loadGroups, memberMatchesSidebarFilters,
+  renderTabCounts, updateGroupListItem,
+} from "./groups.js";
 import { openLightbox } from "./lightbox.js";
 import { currentGroup, patchGroup } from "./model.js";
 import { scheduleRender } from "./render.js";
@@ -280,8 +284,13 @@ function draggedBoxDetailed(member, start, handle, dx, dy, snap = null) {
   const guidesX = [];
   const guidesY = [];
   if (handle === "move") {
-    const shiftX = clamp(dx, -start.left, frame.width - start.right);
-    const shiftY = clamp(dy, -start.top, frame.height - start.bottom);
+    // Quantize the translation, not the two endpoints independently: an
+    // odd-pixel video drag must never expand the crop it is only moving.
+    const unit = member.media_type === "video" ? 2 : 1;
+    const shift = (delta, low, high) => unit * clamp(delta / unit,
+      Math.ceil(low / unit), Math.floor(high / unit));
+    const shiftX = shift(dx, -start.left, frame.width - start.right);
+    const shiftY = shift(dy, -start.top, frame.height - start.bottom);
     edges = {
       left: start.left + shiftX, right: start.right + shiftX,
       top: start.top + shiftY, bottom: start.bottom + shiftY,
@@ -1171,6 +1180,8 @@ function hasScreenshotProvenance(member) {
 }
 
 function filterCropMembers(g, members) {
+  const filters = activeMemberFilters();
+  if (filters.anyActive) members = members.filter((m) => memberMatchesSidebarFilters(m, filters));
   const deleted = deletedSet(g);
   if (activeCropFilter === "pending") {
     return members.filter(
@@ -1352,6 +1363,13 @@ function renderCropReview(g) {
   const members = filtered.slice(pageStart, pageStart + CROP_PAGE_SIZE);
 
   syncCropPagination(filtered.length, pageStart, members.length);
+  setListPosition("members", filtered.length, pageStart, members.length, (index) => {
+    const page = Math.floor(index / CROP_PAGE_SIZE);
+    if (page === cropPage) return;
+    cropPage = page;
+    state.memberFocus = 0;
+    renderCropReview(currentGroup());
+  });
   state.memberFocus = members.length
     ? Math.max(0, Math.min(members.length - 1, state.memberFocus))
     : 0;

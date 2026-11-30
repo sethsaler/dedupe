@@ -60,9 +60,7 @@ function copyChipsHtml(g, member, isSelected, isSurvivor, keeper) {
   ].join("");
 }
 
-function copyRowHtml(g, member, index, survivors, keeper, lightboxIndex) {
-  const selected = new Set(g.selected_for_removal || []);
-  const deleted = new Set(g.deleted_paths || []);
+function copyRowHtml(g, member, index, selected, deleted, survivors, keeper, lightboxIndex) {
   const isSelected = selected.has(member.path);
   const isDeleted = deleted.has(member.path);
   const isSurvivor = !isSelected && !isDeleted;
@@ -431,7 +429,7 @@ function renderExactReview(g) {
         </div>
       </div>
       <div class="copy-list">
-        ${members.map((member, index) => copyRowHtml(g, member, index, survivors, keeper, lightboxIndexByPath.get(member.path) ?? index)).join("")}
+        ${members.map((member, index) => copyRowHtml(g, member, index, selected, deleted, survivors, keeper, lightboxIndexByPath.get(member.path) ?? index)).join("")}
       </div>
     </div>`;
 

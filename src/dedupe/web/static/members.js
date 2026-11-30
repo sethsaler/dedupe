@@ -1,6 +1,8 @@
 // The detail pane: member cards, review flows, per-candidate trash/undo.
 
 import { api } from "./api.js";
+import { mountGallery } from "./gallery-window.js";
+import { setListPosition } from "./list-scroll.js";
 import { renderCropReview } from "./crop.js";
 import { renderExactReview, syncCopyRow, syncExactSelectionState } from "./exact.js";
 import {
@@ -44,6 +46,16 @@ import {
 } from "./util.js";
 
 const MEMBER_PAGE_SIZE = 50;
+let gallery = null;
+function galleryCardAt(index) { return gallery?.cardAt(index); }
+function focusedMemberCard(liveOnly = false) {
+  const selector = liveOnly ? ".card:not(.deleted)" : ".card";
+  const focused = $("members").querySelector(`${selector}.focused`);
+  // Never let a window-relative index act on a different file after recycling.
+  if (focused || gallery) return focused;
+  const cards = $("members").querySelectorAll(selector);
+  return cards[state.memberFocus] || cards[0];
+}
 let renderedGroupSnapshot = "";
 let renderedGroupId = null;
 let renderedMemberFilterSig = "";
@@ -710,6 +722,7 @@ async function selectGroup(id, { silent = false, preservePlayback = false } = {}
     isIndependentReview(g) ? "Select reviewed candidates" : "Use suggested";
   renderMembers(g);
   if (focusedMemberPath) {
+    gallery?.cardAt(state.memberFocus);
     const focusedCard = $("members").querySelector(
       `.card[data-path="${CSS.escape(focusedMemberPath)}"]`,
     );
@@ -883,7 +896,7 @@ function currentLightboxSource(g) {
 function syncLightboxItemsAndIndices(g) {
   state.lightboxItems = currentLightboxSource(g).map((member) => lightboxItemFor(member, g));
   const indexByPath = new Map(state.lightboxItems.map((item, idx) => [item.path, idx]));
-  $("members").querySelectorAll(":scope > .card[data-path]").forEach((card) => {
+  $("members").querySelectorAll(".card[data-path]").forEach((card) => {
     const idx = indexByPath.get(card.dataset.path);
     if (idx == null) return;
     card.querySelectorAll(".thumb-wrap, .inspect-media").forEach((el) => {
@@ -954,6 +967,8 @@ function patchTriageCardDeleted(card, g, path, isDeleted) {
 
 function renderMembers(g, { append = false } = {}) {
   memberObserver.disconnect();
+  gallery?.disconnect();
+  gallery = null;
   // The Similar board owns the screen; the hidden detail pane stays as is.
   if (boardActive()) {
     renderedGroupSnapshot = "";
@@ -988,6 +1003,7 @@ function renderMembers(g, { append = false } = {}) {
   // model, lightbox list, and detail meta).
   if (g.kind === "similar" && state.similarView !== "grid") {
     updateMemberFilterNote(false, 0, 0);
+    setListPosition("members", 0); // a decision deck, not a scrollable list
     renderSwipeReview(g);
     requestAnimationFrame(fitReviewStage);
     return;
@@ -995,6 +1011,7 @@ function renderMembers(g, { append = false } = {}) {
   if (g.kind === "exact") {
     updateMemberFilterNote(false, 0, 0);
     renderExactReview(g);
+    setListPosition("members", g.members.length);
     return;
   }
   if (g.kind === "crop") {
@@ -1073,10 +1090,11 @@ function renderMembers(g, { append = false } = {}) {
     state.memberFocus = Math.max(0, Math.min(allMembers.length - 1, state.memberFocus));
     state.memberPage = state.memberFocus;
   }
+  const windowed = gridPaged && !singleReview && allMembers.length > MEMBER_PAGE_SIZE * 4;
   const pageStart = singleReview ? state.memberFocus : 0;
   const members = singleReview
     ? allMembers.slice(state.memberFocus, state.memberFocus + 1)
-    : gridPaged
+    : gridPaged && !windowed
       ? allMembers.slice(0, (state.memberPage + 1) * MEMBER_PAGE_SIZE)
       : allMembers;
   const resultCount = allMembers.length
@@ -1094,6 +1112,15 @@ function renderMembers(g, { append = false } = {}) {
       `Scroll for ${Math.min(MEMBER_PAGE_SIZE, allMembers.length - members.length)} more results`;
     memberObserver.observe(bottom);
   }
+  setListPosition("members", allMembers.length, pageStart, members.length, (index) => {
+    if (singleReview) {
+      state.memberFocus = index;
+      renderMembers(currentGroup());
+    } else if (!windowed && index >= members.length) {
+      state.memberPage = Math.floor(index / MEMBER_PAGE_SIZE);
+      renderMembers(currentGroup(), { append: true });
+    }
+  });
   const sortSelect = $("memberSort");
   if (sortSelect) {
     const options = memberSortOptions(g.kind);
@@ -1166,9 +1193,40 @@ function renderMembers(g, { append = false } = {}) {
   const keeperMember = g.kind === "similar"
     ? (g.members || []).find((item) => item.path === g.suggested_keep) || g.members?.[0]
     : null;
-  const offset = append ? box.querySelectorAll(".card").length : 0;
-  const rendered = document.createElement("div");
-  rendered.innerHTML = members.slice(offset)
+  let context = { g, keeperMember, selected, reviewedPaths, deletedPaths, lightboxIndexByPath,
+    triage, singleReview, decisionReview, memberSort };
+  if (windowed) {
+    // In-place Trash/Undo and selection patches may replace the group while
+    // a batch is offscreen. Rebuild its lookup tables once per model change.
+    let items = state.lightboxItems;
+    let liveByPath;
+    gallery = mountGallery(box, members.length, (from, count) => {
+      const live = currentGroup() || g;
+      if (context.g !== live) {
+        liveByPath = new Map(live.members.map((member) => [member.path, member]));
+        context = { ...context, g: live, selected: new Set(live.selected_for_removal),
+          reviewedPaths: new Set(live.reviewed_paths), deletedPaths: new Set(live.deleted_paths) };
+      }
+      if (items !== state.lightboxItems) {
+        items = state.lightboxItems;
+        context.lightboxIndexByPath = new Map(items.map((item, i) => [item.path, i]));
+      }
+      const batch = members.slice(from, from + count);
+      return memberCards(liveByPath ? batch.map((m) => liveByPath.get(m.path) || m) : batch, from, context);
+    }, unloadCardVideos);
+  } else {
+    const offset = append ? box.querySelectorAll(".card").length : 0;
+    const cards = memberCards(members.slice(offset), offset, context);
+    if (append) box.append(cards);
+    else box.replaceChildren(cards);
+  }
+  if (singleReview) requestAnimationFrame(fitReviewStage);
+}
+
+function memberCards(members, offset, { g, keeperMember, selected, reviewedPaths, deletedPaths,
+  lightboxIndexByPath, triage, singleReview, decisionReview, memberSort }) {
+  const rendered = document.createElement("template");
+  rendered.innerHTML = members
     .map((m, i) => {
       i += offset;
       const opts = cardOptionsFor(g, m, {
@@ -1249,24 +1307,20 @@ function renderMembers(g, { append = false } = {}) {
     })
     .join("");
 
-  rendered.querySelectorAll(".thumb-wrap").forEach((preview) => {
+  rendered.content.querySelectorAll(".thumb-wrap").forEach((preview) => {
     setPreviewAspectRatio(
       preview,
       preview.dataset.previewWidth,
       preview.dataset.previewHeight,
     );
   });
-  rendered.querySelectorAll(".thumb-image").forEach((image) => {
+  rendered.content.querySelectorAll(".thumb-image").forEach((image) => {
     if (image.complete && image.naturalWidth > 0) {
       setPreviewAspectRatio(image.closest(".thumb-wrap"), image.naturalWidth, image.naturalHeight);
     }
   });
 
-  if (!append) box.replaceChildren(...rendered.childNodes);
-  else box.append(...rendered.childNodes);
-
-  // The single-file stage has a stable height; decisions never move the page.
-  requestAnimationFrame(fitReviewStage);
+  return rendered.content;
 }
 
 // —— Serialized checkbox queue for Similar / duplicate list view ——
@@ -1292,7 +1346,7 @@ function flushListSelection(id) {
           patchGroup(updated);
           if (currentGroup()?.id === id) {
             const box = $("members");
-            box.querySelectorAll(":scope > .card[data-path]").forEach((card) => {
+            box.querySelectorAll(".card[data-path]").forEach((card) => {
               syncCardSelection(card, updated, card.dataset.path);
             });
             updateGroupSelectionText(updated);
@@ -1327,7 +1381,7 @@ function flushListSelection(id) {
   box.dataset.membersDelegated = "1";
 
   box.addEventListener("click", async (event) => {
-    const card = event.target.closest("#members > .card:not(.copy-row):not(.crop-card)");
+    const card = event.target.closest("#members .card:not(.copy-row):not(.crop-card)");
     if (!card) return;
     const g = currentGroup();
     if (!g) return;
@@ -1396,7 +1450,7 @@ function flushListSelection(id) {
   // Capturing listener so Space's non-bubbling synthetic change event from
   // keyboard.js also reaches the delegated handler.
   box.addEventListener("change", (event) => {
-    const cb = event.target.closest?.("#members > .card:not(.copy-row):not(.crop-card) .sel-cb");
+    const cb = event.target.closest?.("#members .card:not(.copy-row):not(.crop-card) .sel-cb");
     if (!cb) return;
     if (state.scanning || state.actionBusy) {
       cb.checked = !cb.checked;
@@ -1430,14 +1484,14 @@ function flushListSelection(id) {
   box.addEventListener("load", (event) => {
     const img = event.target;
     if (!img?.classList?.contains("thumb-image")) return;
-    if (!img.closest("#members > .card:not(.copy-row):not(.crop-card)")) return;
+    if (!img.closest("#members .card:not(.copy-row):not(.crop-card)")) return;
     setPreviewAspectRatio(img.closest(".thumb-wrap"), img.naturalWidth, img.naturalHeight);
   }, true);
 
   box.addEventListener("error", (event) => {
     const img = event.target;
     if (!img?.classList?.contains("thumb-image")) return;
-    if (!img.closest("#members > .card:not(.copy-row):not(.crop-card)")) return;
+    if (!img.closest("#members .card:not(.copy-row):not(.crop-card)")) return;
     const fallback = document.createElement("div");
     fallback.className = "thumb-fallback";
     fallback.textContent = "No preview";
@@ -1447,12 +1501,12 @@ function flushListSelection(id) {
   box.addEventListener("loadedmetadata", (event) => {
     const video = event.target;
     if (!video?.classList?.contains("hover-video")) return;
-    if (!video.closest("#members > .card:not(.copy-row):not(.crop-card)")) return;
+    if (!video.closest("#members .card:not(.copy-row):not(.crop-card)")) return;
     setPreviewAspectRatio(video.closest(".thumb-wrap"), video.videoWidth, video.videoHeight);
   }, true);
 
   box.addEventListener("pointerover", (event) => {
-    const wrap = event.target.closest?.("#members > .card:not(.copy-row):not(.crop-card) .thumb-wrap");
+    const wrap = event.target.closest?.("#members .card:not(.copy-row):not(.crop-card) .thumb-wrap");
     if (!wrap || wrap.contains(event.relatedTarget)) return;
     const card = wrap.closest(".card");
     const path = wrap.dataset.path;
@@ -1480,7 +1534,7 @@ function flushListSelection(id) {
   });
 
   box.addEventListener("pointerout", (event) => {
-    const wrap = event.target.closest?.("#members > .card:not(.copy-row):not(.crop-card) .thumb-wrap");
+    const wrap = event.target.closest?.("#members .card:not(.copy-row):not(.crop-card) .thumb-wrap");
     if (!wrap || wrap.contains(event.relatedTarget)) return;
     const video = wrap.querySelector(".hover-video");
     if (video) {
@@ -1709,7 +1763,7 @@ async function executeQueuedDelete(op) {
     const merged = applyPendingReviewOps(updated);
     patchGroup(merged);
     if (currentGroup()?.id === merged.id) {
-      const card = box.querySelector(`:scope > .card[data-path="${CSS.escape(path)}"]`);
+      const card = box.querySelector(`.card[data-path="${CSS.escape(path)}"]`);
       if (inPlace && card) {
         updateDetailMeta(merged);
         updateGroupSelectionText(merged);
@@ -1735,7 +1789,7 @@ async function executeQueuedDelete(op) {
     );
     patchGroup(reverted);
     if (currentGroup()?.id === reverted.id) {
-      const currentCard = box.querySelector(`:scope > .card[data-path="${CSS.escape(path)}"]`);
+      const currentCard = box.querySelector(`.card[data-path="${CSS.escape(path)}"]`);
       if (currentCard && patchTriageCardDeleted(currentCard, reverted, path, false)) {
         updateDetailMeta(reverted);
         updateGroupSelectionText(reverted);
@@ -1776,7 +1830,7 @@ async function executeQueuedUndo(op) {
     patchGroup(merged);
     state.trashedInPlace.delete(path);
     const box = $("members");
-    const card = box.querySelector(`:scope > .card[data-path="${CSS.escape(path)}"]`);
+    const card = box.querySelector(`.card[data-path="${CSS.escape(path)}"]`);
     if (currentGroup()?.id === merged.id) {
       if (!boardActive() && renderedGroupId === merged.id && card && patchTriageCardDeleted(card, merged, path, false)) {
         updateDetailMeta(merged);
@@ -1853,7 +1907,7 @@ async function trashReviewCandidate(group, path, { fromLightbox = false } = {}) 
   patchGroup(optimistic);
 
   const box = $("members");
-  const card = box.querySelector(`:scope > .card[data-path="${CSS.escape(path)}"]`);
+  const card = box.querySelector(`.card[data-path="${CSS.escape(path)}"]`);
   const inPlace = !boardActive() && renderedGroupId === optimistic.id
     && card && patchTriageCardDeleted(card, optimistic, path, true);
   if (inPlace) {
@@ -2130,4 +2184,6 @@ export {
   changeMemberPage,
   setMemberSelected,
   getRenderedMemberFilterSignature,
+  galleryCardAt,
+  focusedMemberCard,
 };

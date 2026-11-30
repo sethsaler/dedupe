@@ -126,6 +126,37 @@
 /* ---------- Group rail rows ---------- */
 .results .group-list { background: var(--lt-table); }
 
+.list-position {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: .65rem;
+  padding: 4px 10px;
+  color: var(--lt-ink);
+  background: var(--lt-table);
+  border-block-end: 1px solid var(--lt-sleeve);
+  font-size: .75rem;
+}
+.list-position[hidden] { display: none; }
+.list-position input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--lt-focus);
+  cursor: pointer;
+}
+.scroll-percent { min-width: 4ch; text-align: end; font-variant-numeric: tabular-nums; }
+#membersPosition { position: sticky; top: 0; z-index: 4; }
+#boardRowsPosition { flex-basis: 100%; grid-column: 1 / -1; }
+.member-batch {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  gap: inherit;
+}
+
 .results .group-item {
   gap: 4px;
   padding: 13px 16px;

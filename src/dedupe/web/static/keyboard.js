@@ -5,7 +5,7 @@ import { handleCropKey } from "./crop.js";
 import { cropEditorOpen, handleCropEditorKey } from "./cropeditor.js";
 import { openHelp } from "./help.js";
 import { closeLightbox, lightboxOpen, openLightbox, setFlicker, stepLightbox } from "./lightbox.js";
-import { reviewCandidate, changeMemberPage, selectGroup, trashReviewCandidate } from "./members.js";
+import { focusedMemberCard, galleryCardAt, reviewCandidate, changeMemberPage, selectGroup, trashReviewCandidate } from "./members.js";
 import { currentGroup, groupNeedsAttention, isDecisionReview, isPagedIndependentReview } from "./model.js";
 import { collapseScanPanel } from "./settings.js";
 import { state } from "./state.js";
@@ -270,7 +270,8 @@ document.addEventListener("keydown", async (e) => {
       e.preventDefault();
       return;
     }
-    const focused = document.querySelector("#members .card.focused .thumb-wrap");
+    const focused = focusedMemberCard()?.querySelector(".thumb-wrap");
+    if (!focused) return;
     const index = Number(focused?.dataset.index ?? state.memberFocus ?? 0);
     openLightbox(Number.isFinite(index) ? index : 0);
     e.preventDefault();
@@ -285,8 +286,7 @@ document.addEventListener("keydown", async (e) => {
     }
     const group = currentGroup();
     if (!isPagedIndependentReview(group)) return;
-    const cards = [...document.querySelectorAll("#members .card:not(.deleted)")];
-    const card = document.querySelector("#members .card.focused:not(.deleted)") || cards[state.memberFocus] || cards[0];
+    const card = focusedMemberCard(true);
     if (card?.dataset.path) {
       trashReviewCandidate(group, card.dataset.path);
       e.preventDefault();
@@ -302,16 +302,14 @@ document.addEventListener("keydown", async (e) => {
     }
     // Same Reveal as the card's button (and the lightbox's r): works in every
     // kind of group; decision-review cards have no Reveal control, so no-op.
-    const cards = [...document.querySelectorAll("#members .card:not(.deleted)")];
-    const card = document.querySelector("#members .card.focused:not(.deleted)") || cards[state.memberFocus] || cards[0];
+    const card = focusedMemberCard(true);
     const reveal = card?.querySelector(".reveal");
     if (reveal) {
       reveal.click();
       e.preventDefault();
     }
   } else if (e.key === " " && state.currentId) {
-    const cards = [...document.querySelectorAll("#members .card")];
-    const card = document.querySelector("#members .card.focused") || cards[state.memberFocus] || cards[0];
+    const card = focusedMemberCard();
     if (card) {
       const cb = card.querySelector(".sel-cb");
       if (cb) {
@@ -344,14 +342,17 @@ document.addEventListener("keydown", async (e) => {
     }
     const cards = document.querySelectorAll("#members .card");
     if (!cards.length) return;
-    if (e.key === "ArrowRight") state.memberFocus = Math.min(cards.length - 1, state.memberFocus + 1);
-    else state.memberFocus = Math.max(0, state.memberFocus - 1);
+    const origin = document.querySelector("#members .card.focused") || cards[0];
+    const next = Math.max(0, Number(origin.dataset.index) + (e.key === "ArrowRight" ? 1 : -1));
+    const target = galleryCardAt(next) || galleryCardAt(Number(origin.dataset.index))
+      || cards[Math.min(cards.length - 1, next)];
+    state.memberFocus = Number(target.dataset.index);
     cards.forEach((c) => c.classList.remove("focused"));
-    cards[state.memberFocus].classList.add("focused");
-    cards[state.memberFocus].scrollIntoView({ block: "nearest" });
+    target.classList.add("focused");
+    target.scrollIntoView({ block: "nearest" });
     // Focus follows the card: screen readers announce it, and Space/Enter keep
     // working through the thumb button's handlers.
-    cards[state.memberFocus]
+    target
       .querySelector(".thumb-wrap")
       ?.focus({ preventScroll: true });
     e.preventDefault();
