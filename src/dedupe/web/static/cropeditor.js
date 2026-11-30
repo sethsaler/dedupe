@@ -374,20 +374,17 @@ function setSide(side, pixels, { live = false } = {}) {
   }
 }
 
-// One arrow key in the editor: a screen pixel's worth of picture, so the
-// zone can be placed more finely here than on a card.
+// Work in source pixels, independent of zoom, display scale or frame size.
 function nudge(event) {
   const member = editorMember();
   const start = member && zoneBox(member);
   if (!start || working) return false;
-  const shown = $("ceFrame").getBoundingClientRect().width || start.width;
-  const even = member.media_type === "video" ? 2 : 1;
-  const stepSize = Math.max(even, Math.round(start.width / shown));
+  const stepSize = member.media_type === "video" ? 2 : 1;
   const next = nudgedBox(member, start, event, stepSize, stepSize);
   if (!sameEdges(next, start)) {
     queueZone(member.path, next);
     paint(member, next);
-    renderCropReview(currentGroup());
+    syncCardZone(member, next);
   }
   return true;
 }
