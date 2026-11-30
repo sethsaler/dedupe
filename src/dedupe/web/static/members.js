@@ -443,6 +443,7 @@ function syncScanningLock(g) {
     "btnMarkDistinct",
     "btnMarkRemainingHuman",
     "btnCropAll",
+    "btnCropImages",
     "cropLevelAll",
     "btnSkipAllCrops",
   ]) {
@@ -684,6 +685,8 @@ async function selectGroup(id, { silent = false, preservePlayback = false } = {}
   // distinct button only belongs to the list view.
   $("btnMarkDistinct").hidden = g.kind !== "similar" || swipeMode;
   $("btnCropAll").hidden = g.kind !== "crop";
+  // The Crop review decides when to offer it; everywhere else it is gone.
+  if (g.kind !== "crop") $("btnCropImages").hidden = true;
   $("cropLevelAllWrap").hidden = g.kind !== "crop";
   $("btnToggleCropZones").hidden = g.kind !== "crop";
   syncMarkReviewedButton(g);

@@ -239,3 +239,117 @@ def test_a_level_with_no_suggestion_starts_from_the_whole_picture(page, crop_rev
     page.keyboard.press("Escape")
     expect(card.locator(".crop-apply")).to_be_enabled()
     expect(card.locator(".evidence")).to_contain_text("25px left")
+
+
+def test_card_picture_holds_the_zone_without_nesting_it_in_a_button(page, crop_review):
+    card = crop_review.first
+    thumb = card.locator(".crop-thumb")
+    # HTML allows nothing focusable inside a <button>, and the crop zone is.
+    assert page.evaluate(
+        "() => document.querySelectorAll("
+        "'#members button [tabindex], #members button button').length"
+    ) == 0
+    assert thumb.evaluate("el => el.tagName") == "DIV"
+    expect(thumb).to_have_attribute("role", "group")
+    expect(card.locator(".crop-thumb .crop-box.editable")).to_have_count(1)
+
+    # The picture around the zone still opens the lightbox on a click...
+    frame = card.locator(".crop-frame").bounding_box()
+    page.mouse.click(frame["x"] + 6, frame["y"] + frame["height"] / 2)
+    expect(page.locator("#lightbox")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("#lightbox")).to_be_hidden()
+
+    # ...and from the keyboard, where it is still a tab stop.
+    thumb.focus()
+    expect(thumb).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page.locator("#lightbox")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("#lightbox")).to_be_hidden()
+
+    # A click inside the zone belongs to the zone, not to the lightbox.
+    zone = card.locator(".crop-box").bounding_box()
+    page.mouse.click(zone["x"] + zone["width"] / 2, zone["y"] + zone["height"] / 2)
+    expect(page.locator("#lightbox")).to_be_hidden()
+    expect(card.locator(".crop-box")).to_be_focused()
+
+
+def test_crop_images_only_leaves_the_videos_for_later(page, tmp_path, monkeypatch):
+    import shutil
+
+    from dedupe.web import app as web_app_module
+
+    trash = tmp_path / "Trash"
+
+    class _FakeBatch:
+        def send(self, src):
+            trash.mkdir(parents=True, exist_ok=True)
+            target = trash / Path(src).name
+            shutil.move(str(src), str(target))
+            return target
+
+    monkeypatch.setattr(web_app_module, "TrashBatch", _FakeBatch)
+    media = tmp_path / "media"
+    media.mkdir()
+    records = []
+    # The last file stands in for a video: the filter goes by media type, and
+    # setting it aside means it is never handed to ffmpeg.
+    for name, media_type in (
+        ("first.png", MediaType.IMAGE),
+        ("second.png", MediaType.IMAGE),
+        ("third.png", MediaType.VIDEO),
+    ):
+        path = media / name
+        Image.new("RGB", (320, 240), "blue").save(path)
+        stat = path.stat()
+        records.append(FileRecord(
+            path=str(path), size=stat.st_size, mtime=stat.st_mtime,
+            media_type=media_type, extension=".png", device=stat.st_dev,
+            inode=stat.st_ino, mtime_ns=stat.st_mtime_ns, width=320, height=240,
+            border_crop=BALANCED, border_signature=BORDER_SIGNATURE,
+            border_crop_conservative=BALANCED, border_crop_aggressive=AGGRESSIVE,
+            border_levels_signature=BORDER_LEVELS_SIGNATURE,
+        ))
+    app = create_app(
+        ScanResult(roots=[str(media)], files=records, groups=build_crop_groups(records)),
+        review_session_path=tmp_path / "review.json",
+    )
+    app.config["DEDUPE_CACHE_PATH"] = str(tmp_path / "cache.sqlite3")
+    with _serve_app(app) as url:
+        page.goto(url, wait_until="domcontentloaded")
+        page.locator('.tab[data-kind="crop"]').click()
+        page.locator(".group-item").first.click()
+        cards = page.locator("#members .crop-card")
+        expect(cards).to_have_count(3)
+
+        images_only = page.locator("#btnCropImages")
+        expect(page.locator("#btnCropAll")).to_have_text("Crop all 3 remaining")
+        expect(images_only).to_be_visible()
+        expect(images_only).to_have_text("Crop 2 images only")
+
+        images_only.click()
+        expect(page.locator("#modalTitle")).to_have_text("Crop 2 images?")
+        expect(page.locator("#modalBody")).to_contain_text("1 video stays undecided")
+        with page.expect_response("**/api/crop/apply-all") as applied:
+            page.locator("#modalConfirm").click()
+        assert applied.value.request.post_data_json["media_filter"] == "images"
+
+        expect(page.locator("#toastMessage")).to_contain_text("Cropped 2 files")
+        expect(cards.nth(0)).to_have_class(re.compile(r"\bcropped\b"))
+        expect(cards.nth(1)).to_have_class(re.compile(r"\bcropped\b"))
+        expect(cards.nth(2)).not_to_have_class(re.compile(r"\bcropped\b"))
+        for name in ("first.png", "second.png"):
+            with Image.open(media / name) as cropped:
+                assert cropped.size == (240, 180)
+        with Image.open(media / "third.png") as untouched:
+            assert untouched.size == (320, 240)
+        # Only the video is left, so there is no longer a narrower choice to offer.
+        expect(page.locator("#btnCropAll")).to_have_text("Crop all 1 remaining")
+        expect(page.locator("#btnCropAll")).to_be_enabled()
+        expect(images_only).to_be_hidden()
+
+
+def test_a_pile_of_images_alone_offers_no_images_only_choice(page, crop_review):
+    expect(page.locator("#btnCropAll")).to_be_visible()
+    expect(page.locator("#btnCropImages")).to_be_hidden()

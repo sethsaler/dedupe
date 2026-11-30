@@ -147,6 +147,8 @@ function croppableMembers(g) {
   return pendingMembers(g).filter((member) => effectiveBox(member));
 }
 
+const isVideo = (member) => member.media_type === "video";
+
 function edgesOf(box) {
   return { left: box.left, top: box.top, right: box.right, bottom: box.bottom };
 }
@@ -559,13 +561,13 @@ function cardHtml(g, member, index, lightboxIndex = index) {
   const evText = deleted ? "Moved to Trash · undoable" : evidenceFor(member, crop);
   return `
     <article class="card crop-card ${state_} ${zoneHidden ? "crop-zone-hidden" : ""} ${index === state.memberFocus ? "focused" : ""}" data-path="${escapeHtml(member.path)}" data-index="${index}" data-lightbox-index="${lightboxIndex}">
-      <button class="thumb-wrap crop-thumb" type="button" data-path="${escapeHtml(member.path)}" aria-label="Open ${escapeHtml(name)} in the lightbox">
+      <div class="thumb-wrap crop-thumb" tabindex="0" role="group" data-path="${escapeHtml(member.path)}" aria-label="Open ${escapeHtml(name)} in the lightbox">
         <span class="crop-frame" data-width="${width || ""}" data-height="${height || ""}">
-          <img class="crop-image" src="${thumbUrl(member)}" alt="Preview of ${escapeHtml(name)}" loading="lazy" decoding="async" />
+          <img class="crop-image" src="${thumbUrl(member)}" alt="Preview of ${escapeHtml(name)}" loading="lazy" decoding="async" draggable="false" />
           ${showsCrop ? cropBoxHtml(member, name, editable) : ""}
         </span>
         ${badge}
-      </button>
+      </div>
       <div class="card-body">
         <div class="name" title="${escapeHtml(member.path)}">${escapeHtml(name)}</div>
         <div class="path" title="${escapeHtml(member.path)}">${escapeHtml(member.path)}</div>
@@ -709,7 +711,8 @@ function replaceCard(previous, card) {
 
 function bindCard(card) {
   card.addEventListener("click", (event) => {
-    if (event.target.closest("button, a, input, label")) return;
+    // The picture has its own click (the lightbox), like the card's buttons.
+    if (event.target.closest("button, a, input, label, .crop-thumb")) return;
     focusCard(Number(card.dataset.index));
   });
   card.querySelector(".crop-thumb")?.addEventListener("click", () => {
@@ -1316,12 +1319,19 @@ function updateCropMeta(g) {
   const cropped = members.filter((m) => m.crop_state === "cropped").length;
   const skipped = members.filter((m) => m.crop_state === "skipped").length;
   const pending = pendingMembers(g).length;
-  const croppable = croppableMembers(g).length;
+  const toCrop = croppableMembers(g);
+  const croppable = toCrop.length;
   $("detailMeta").textContent =
     `${pending} to review · ${cropped} cropped · ${skipped} skipped · originals go to the Trash, so every crop can be undone`;
   const all = $("btnCropAll");
   all.hidden = croppable === 0;
   if (!all.disabled) all.textContent = `Crop all ${croppable} remaining`;
+  // Offered only for a mixed pile: a still is rewritten in a moment, while
+  // every video is re-encoded, so the stills need not wait behind them.
+  const stills = toCrop.filter((member) => !isVideo(member)).length;
+  const images = $("btnCropImages");
+  images.hidden = stills === 0 || stills === croppable;
+  if (!images.disabled) images.textContent = `Crop ${stills} image${stills === 1 ? "" : "s"} only`;
   const levelAll = $("cropLevelAll");
   if (levelAll && document.activeElement !== levelAll) {
     levelAll.value = g.crop_level || "balanced";
@@ -1779,33 +1789,43 @@ async function undoTrashCropMember(g, targetGroupId, path) {
   }
 }
 
-async function cropAllRemaining() {
+// Crop every pending file that has a zone — or, with ``imagesOnly``, every
+// such still, leaving the videos undecided for a later pass.
+async function cropAllRemaining({ imagesOnly = false } = {}) {
   const g = currentGroup();
   if (!g || g.kind !== "crop") return;
-  const initialPending = croppableMembers(g);
+  const wanted = (group) => {
+    const members = croppableMembers(group);
+    return imagesOnly ? members.filter((member) => !isVideo(member)) : members;
+  };
+  const initialPending = wanted(g);
   if (!initialPending.length) return;
   const scanId = state.scanId;
-  const videos = initialPending.filter((member) => member.media_type === "video").length;
+  const videos = initialPending.filter(isVideo).length;
+  const waiting = croppableMembers(g).length - initialPending.length;
+  const noun = imagesOnly ? "image" : "file";
   const ok = await confirmModal({
-    title: `Crop ${initialPending.length} file${initialPending.length === 1 ? "" : "s"}?`,
-    body: `<p>Each file is cropped to the zone shown on its card (dragged zones included) and rewritten in place. The originals go to the Trash, and each crop can be undone from its card.</p>${videos ? `<p>${videos} video${videos === 1 ? "" : "s"} will be re-encoded, which can take a while.</p>` : ""}<p class="muted">Skipped and already cropped files are left alone.</p>`,
+    title: `Crop ${initialPending.length} ${noun}${initialPending.length === 1 ? "" : "s"}?`,
+    body: `<p>Each ${noun} is cropped to the zone shown on its card (dragged zones included) and rewritten in place. The originals go to the Trash, and each crop can be undone from its card.</p>${videos ? `<p>${videos} video${videos === 1 ? "" : "s"} will be re-encoded, which can take a while.</p>` : ""}${waiting ? `<p>${waiting} video${waiting === 1 ? " stays" : "s stay"} undecided.</p>` : ""}<p class="muted">Skipped and already cropped files are left alone.</p>`,
     confirmLabel: `Crop ${initialPending.length}`,
     danger: false,
   });
   if (ok !== true || state.scanId !== scanId) return;
   const live = currentGroup();
   if (!live || live.id !== g.id || live.kind !== "crop") return;
-  const pending = croppableMembers(live);
+  const pending = wanted(live);
   if (!pending.length) return;
   if (pending.some((member) => busy.has(member.path))) {
     toast("Another crop operation is still running — please wait", "error");
     return;
   }
   for (const member of pending) busy.add(member.path);
-  const btn = $("btnCropAll");
+  const btn = $(imagesOnly ? "btnCropImages" : "btnCropAll");
+  const sibling = $(imagesOnly ? "btnCropAll" : "btnCropImages");
   try {
     btn.disabled = true;
-    btn.textContent = `Cropping ${pending.length} file${pending.length === 1 ? "" : "s"}…`;
+    sibling.disabled = true;
+    btn.textContent = `Cropping ${pending.length} ${noun}${pending.length === 1 ? "" : "s"}…`;
     // Freeze edits first, then drain each file's queue and save any newer
     // debounced (or previously failed) edit before applying the whole pile.
     for (const member of pending) {
@@ -1821,7 +1841,11 @@ async function cropAllRemaining() {
       }
     }
     if (state.scanId !== scanId || currentGroup()?.id !== g.id) return;
-    const updated = await post("/api/crop/apply-all", { group_id: g.id, scan_id: scanId });
+    const updated = await post("/api/crop/apply-all", {
+      group_id: g.id,
+      scan_id: scanId,
+      ...(imagesOnly ? { media_filter: "images" } : {}),
+    });
     if (state.scanId !== scanId) return;
     applyUpdate(updated);
     dismissCropUndoToast();
@@ -1851,12 +1875,14 @@ async function cropAllRemaining() {
   } finally {
     for (const member of pending) busy.delete(member.path);
     btn.disabled = false;
+    sibling.disabled = false;
     const current = currentGroup();
     if (current?.id === g.id && current.kind === "crop") updateCropMeta(current);
   }
 }
 
-$("btnCropAll")?.addEventListener("click", cropAllRemaining);
+$("btnCropAll")?.addEventListener("click", () => cropAllRemaining());
+$("btnCropImages")?.addEventListener("click", () => cropAllRemaining({ imagesOnly: true }));
 
 async function skipAllRemaining() {
   const g = currentGroup();

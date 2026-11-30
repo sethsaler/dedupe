@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
@@ -630,6 +631,39 @@ def test_web_crop_all_skips_decided_files(tmp_path: Path, monkeypatch) -> None:
     assert body["failures"] == []
     assert Path(skipped).read_bytes() == before
     assert set(body["cropped_paths"]) == {m.path for m in group.members} - {skipped}
+
+
+def test_web_crop_all_images_only_leaves_videos_undecided(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _app, client, headers, scan_id, group, _result = _crop_app(
+        tmp_path, monkeypatch, names=("a.png", "b.png", "clip.png")
+    )
+    # Stand in for a video: the filter must set it aside before any crop runs.
+    video = next(m for m in group.members if m.path.endswith("clip.png"))
+    video.media_type = MediaType.VIDEO
+    before = Path(video.path).read_bytes()
+    base = {"group_id": group.id, "scan_id": scan_id}
+
+    refused = client.post(
+        "/api/crop/apply-all", json={**base, "media_filter": "videos"}, headers=headers
+    )
+    assert refused.status_code == 400
+    assert refused.get_json()["error"] == 'media_filter must be "images" when given'
+
+    response = client.post(
+        "/api/crop/apply-all", json={**base, "media_filter": "images"}, headers=headers
+    )
+    assert response.status_code == 200, response.get_json()
+    body = response.get_json()
+    assert body["cropped_count"] == 2
+    assert body["failures"] == []
+    assert set(body["cropped_paths"]) == {m.path for m in group.members} - {video.path}
+    assert _member_of(body, video.path)["crop_state"] == "pending"
+    assert Path(video.path).read_bytes() == before
+    # The receipt covers exactly what was cropped, so Undo restores just those.
+    receipt = json.loads(Path(body["log_path"]).read_text(encoding="utf-8"))
+    assert {item["path"] for item in receipt["items"]} == set(body["cropped_paths"])
 
 
 def _member_of(body: dict, path: str) -> dict:
