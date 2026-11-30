@@ -28,7 +28,7 @@ from typing import TypeVar
 
 from .cache import DistinctReviews
 from .exact import PARTIAL_SIZE, file_partial_hash, file_sha256
-from .grouping import cluster_around_best, rank_keep_candidate
+from .grouping import cluster_around_best, rank_keep_candidate, verified_keeper_edges
 from .models import FileRecord, MediaType
 from .parallel import (
     DEFAULT_VIDEO_WORKERS_CAP,
@@ -746,6 +746,7 @@ def _extract_hash_yuv_frames_once(
     include_chroma: bool = True,
     cancelled: Callable[[], bool] | None = None,
     vf_prefix: str | None = None,
+    one_decoder: bool = False,
 ) -> tuple[list[bytes], list[bytes] | None]:
     y_bytes = HASH_FRAME_SIZE * HASH_FRAME_SIZE
     yuv_bytes = y_bytes * 3
@@ -793,15 +794,22 @@ def _extract_hash_yuv_frames_once(
     effective_hwaccel = hwaccel if len(timestamps) <= MAX_HWACCEL_MULTI_INPUTS else ()
     n = len(timestamps)
     cmd = [_ffmpeg_bin(), "-nostdin", "-hide_banner", "-loglevel", "error"]
-    for timestamp in timestamps:
-        cmd += [*effective_hwaccel, "-ss", f"{timestamp:.6f}", "-threads", "1", "-i", str(path)]
-    # ``vstack=inputs=N`` pulls one frame from every seek input concurrently
-    # (unlike ``concat``, which serializes inputs 0..N-1) while producing an
-    # identical row-major planar rawvideo layout on pipe:1.
-    filter_parts = [
-        f"[{index}:v]{vf},setsar=1,trim=end_frame=1,setpts=PTS-STARTPTS[v{index}];"
-        for index in range(n)
-    ]
+    if one_decoder:
+        # Decode a short timeline once rather than opening eight inputs and
+        # decoding overlapping GOPs. trim uses the input timeline, including
+        # any video/audio start offset. Scale only the eight selected frames.
+        cmd += ["-threads", "1", "-i", str(path)]
+        filter_parts = [f"[0:v:0]split={n}" + "".join(f"[s{i}]" for i in range(n)) + ";"]
+        sources = [f"[s{i}]trim=start={t:.6f}," for i, t in enumerate(timestamps)]
+    else:
+        for timestamp in timestamps:
+            cmd += [*effective_hwaccel, "-ss", f"{timestamp:.6f}", "-threads", "1", "-i", str(path)]
+        filter_parts = []
+        sources = [f"[{i}:v]" for i in range(n)]
+    filter_parts.extend(
+        f"{source}trim=end_frame=1,setpts=PTS-STARTPTS,{vf},setsar=1[v{i}];"
+        for i, source in enumerate(sources)
+    )
     filter_parts.append(
         "".join(f"[v{index}]" for index in range(n)) + f"vstack=inputs={n}[out]"
     )
@@ -1391,6 +1399,40 @@ def _cached_video_features_put(
             _VIDEO_FEATURE_CACHE.popitem(last=False)
 
 
+def _fingerprint_frames(
+    path: str | Path,
+    timestamps: list[float],
+    duration: float,
+    width: int | None,
+    height: int | None,
+    *,
+    software: bool = False,
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[list[bytes], list[bytes] | None]:
+    frames: list[bytes] = []
+    uv = None
+    if duration <= SINGLE_PASS_MAX_DURATION:
+        frames, uv = _extract_sequential_yuv_frames(
+            path, timestamps, software=software, cancelled=cancelled
+        )
+    elif (
+        duration <= 12 and width and height and width * height <= 1280 * 720
+        and (software or not _hwaccel_args())
+    ):
+        # For short SD/720p clips, opening one decoder per seek costs more
+        # than a few seconds of software decoding. Keep HD/long clips and
+        # hardware lanes on fast seeks and retry that path on incomplete output.
+        try:
+            frames, uv = _extract_hash_yuv_frames_once(
+                path, timestamps, (), cancelled=cancelled, one_decoder=True
+            )
+        except (TimeoutError, subprocess.TimeoutExpired):
+            pass
+    if len(frames) != len(timestamps):
+        return _extract_hash_yuv_frames(path, timestamps, software=software, cancelled=cancelled)
+    return frames, uv
+
+
 def _compute_video_fingerprint_with_frames(
     path: str | Path,
     *,
@@ -1440,16 +1482,9 @@ def _compute_video_fingerprint_with_frames(
 
     if duration is not None and duration > 0:
         timestamps = _sample_timestamps(duration)
-        raw_frames: list[bytes] = []
-        uv_frames: list[bytes] | None = None
-        if duration <= SINGLE_PASS_MAX_DURATION:
-            raw_frames, uv_frames = _extract_sequential_yuv_frames(
-                path, timestamps, software=software, cancelled=cancelled
-            )
-        if len(raw_frames) != len(timestamps):
-            raw_frames, uv_frames = _extract_hash_yuv_frames(
-                path, timestamps, software=software, cancelled=cancelled
-            )
+        raw_frames, uv_frames = _fingerprint_frames(
+            path, timestamps, duration, width, height, software=software, cancelled=cancelled
+        )
         if len(raw_frames) != len(timestamps):
             # Per-frame fallback for inputs the single-pass and batched passes cannot satisfy.
             raw_frames = []
@@ -1938,16 +1973,9 @@ def _ensure_cached_record_features(
     if not duration or duration <= 0:
         return None
     timestamps = _sample_timestamps(float(duration))
-    raw_frames: list[bytes] = []
-    uv_frames: list[bytes] | None = None
-    if duration <= SINGLE_PASS_MAX_DURATION:
-        raw_frames, uv_frames = _extract_sequential_yuv_frames(
-            record.path, timestamps, cancelled=cancelled
-        )
-    if len(raw_frames) != len(timestamps):
-        raw_frames, uv_frames = _extract_hash_yuv_frames(
-            record.path, timestamps, cancelled=cancelled
-        )
+    raw_frames, uv_frames = _fingerprint_frames(
+        record.path, timestamps, duration, record.width, record.height, cancelled=cancelled
+    )
     if len(raw_frames) != len(timestamps):
         return None
     primary = _fingerprint_hashes(record.video_fingerprint or "")
@@ -2250,11 +2278,7 @@ def _evaluate_candidate_pairs(
     distinct: DistinctReviews,
     cancelled: Callable[[], bool] | None,
     features: list[_VideoFeatures | None] | None = None,
-) -> tuple[
-    dict[str, set[str]],
-    list[tuple[FileRecord, FileRecord, bool, str | None, str | None, bool, bool]],
-    dict[tuple[int, int], tuple[bool, str | None, str | None, bool, bool]],
-]:
+) -> dict[tuple[int, int], tuple[bool, bool, str | None, str | None, bool, bool]]:
     """Compare primary and secondary (flipped/cropped) pairs within ±10% duration windows."""
     import numpy as np
 
@@ -2739,28 +2763,12 @@ def _evaluate_candidate_pairs(
                                 uses_crop_v=crop_v is not None,
                             )
 
-    adjacency: dict[str, set[str]] = {record.path: set() for record in hashed}
-    direct_meta: dict[tuple[int, int], tuple[bool, str | None, str | None, bool, bool]] = {}
-    for (first, second), meta in direct_candidates.items():
-        _mean, flip_b, crop_a, crop_b, uses_ca, uses_cb = meta
-        a, b = hashed[first], hashed[second]
-        adjacency[a.path].add(b.path)
-        adjacency[b.path].add(a.path)
-        direct_meta[(first, second)] = (flip_b, crop_a, crop_b, uses_ca, uses_cb)
-
-    to_verify = [
-        (
-            hashed[first],
-            hashed[second],
-            verify_candidates[(first, second)][1],
-            verify_candidates[(first, second)][2],
-            verify_candidates[(first, second)][3],
-            verify_candidates[(first, second)][4],
-            verify_candidates[(first, second)][5],
-        )
-        for first, second in sorted(verify_candidates)
-    ]
-    return adjacency, to_verify, direct_meta
+    # Keep the verifier's original direction (flip and crop are directional).
+    return {
+        pair: (direct, flip_b, crop_a, crop_b, uses_ca, uses_cb)
+        for direct, candidates in ((True, direct_candidates), (False, verify_candidates))
+        for pair, (_mean, flip_b, crop_a, crop_b, uses_ca, uses_cb) in candidates.items()
+    }
 
 
 class _FrameBatchCache:
@@ -3220,7 +3228,7 @@ def find_similar_video_groups(
 
     fingerprints = [_fingerprint_hashes(record.video_fingerprint or "") for record in hashed]
     max_frame_distance = max(threshold * 2, 4)
-    adjacency, to_verify, direct_meta = _evaluate_candidate_pairs(
+    candidates = _evaluate_candidate_pairs(
         hashed,
         fingerprints,
         threshold=threshold,
@@ -3230,7 +3238,6 @@ def find_similar_video_groups(
         features=features,
     )
 
-    index_by_path = {rec.path: idx for idx, rec in enumerate(hashed)}
     rgb_cache = _RgbThumbCache()
     feature_lock = threading.Lock()
 
@@ -3267,103 +3274,67 @@ def find_similar_video_groups(
                         return False
         return True
 
-    if direct_meta:
-        direct_items = list(direct_meta.items())
+    frame_cache = _FrameBatchCache()
 
-        def _validate_direct(item) -> tuple[str, str, bool]:
-            (first, second), (flip_b, crop_a, crop_b, uses_ca, uses_cb) = item
-            a, b = hashed[first], hashed[second]
-            if a.size > 0 and a.size == b.size and a.sha256 and a.sha256 == b.sha256:
-                return a.path, b.path, True
+    def verify(pair: tuple[int, int]) -> bool:
+        first, second = pair
+        a, b = hashed[first], hashed[second]
+        direct, flip_b, crop_a, crop_b, uses_ca, uses_cb = candidates[pair]
+        if a.size > 0 and a.size == b.size and a.sha256 and a.sha256 == b.sha256:
+            return True
+        if direct:
             if not Path(a.path).is_file() or not Path(b.path).is_file():
-                return a.path, b.path, True
+                return True
             if not _pair_is_informative(first, second, uses_ca, uses_cb):
-                return a.path, b.path, False
-            feat_a = features[first]
-            feat_b = features[second]
-            ok = _video_chroma_agrees(
-                a,
-                b,
-                flip_b=flip_b,
-                crop_a=crop_a,
-                crop_b=crop_b,
-                chroma_a=feat_a.chroma if feat_a is not None else None,
-                chroma_b=feat_b.chroma if feat_b is not None else None,
-                rgb_cache=rgb_cache,
-                cancelled=cancelled,
+                return False
+            feat_a, feat_b = features[first], features[second]
+            return _video_chroma_agrees(
+                a, b, flip_b=flip_b, crop_a=crop_a, crop_b=crop_b,
+                chroma_a=feat_a.chroma if feat_a else None,
+                chroma_b=feat_b.chroma if feat_b else None,
+                rgb_cache=rgb_cache, cancelled=cancelled,
             )
-            return a.path, b.path, ok
-
-        direct_checked = _run_on_video_lanes(
-            _validate_direct,
-            direct_items,
-            workers=workers,
-            cancelled=cancelled,
+        for idx, cropped in ((first, uses_ca), (second, uses_cb)):
+            feat = features[idx]
+            if feat and (not feat.cropped_informative if cropped else feat.informative is False):
+                return False
+        return _same_footage_after_reframing(
+            a, b, cancelled, frame_cache=frame_cache, flip_b=flip_b,
+            crop_a=crop_a, crop_b=crop_b, rgb_cache=rgb_cache,
         )
-        for path_a, path_b, keep in direct_checked:
-            if not keep:
-                adjacency[path_a].discard(path_b)
-                adjacency[path_b].discard(path_a)
 
-    if to_verify:
-        frame_cache = _FrameBatchCache()
-        remaining_verify: list[
-            tuple[FileRecord, FileRecord, bool, str | None, str | None]
-        ] = []
-        for a, b, flip_b, crop_a, crop_b, uses_ca, uses_cb in to_verify:
-            if a.size > 0 and a.size == b.size and a.sha256 and a.sha256 == b.sha256:
-                adjacency[a.path].add(b.path)
-                adjacency[b.path].add(a.path)
-                continue
-            idx_a, idx_b = index_by_path[a.path], index_by_path[b.path]
-            feat_a, feat_b = features[idx_a], features[idx_b]
-            if feat_a is not None and (
-                not feat_a.cropped_informative
-                if uses_ca
-                else feat_a.informative is False
-            ):
-                continue
-            if feat_b is not None and (
-                not feat_b.cropped_informative
-                if uses_cb
-                else feat_b.informative is False
-            ):
-                continue
-            remaining_verify.append((a, b, flip_b, crop_a, crop_b))
+    examined = 0
 
-        if remaining_verify:
-            def verify_progress(done: int, total_items: int) -> None:
+    def verify_batch(pairs):
+        nonlocal examined
+        # Direct checks can backfill legacy features used by offset verification.
+        # Finish those checks before starting near misses, as on an exhaustive scan.
+        for direct in (True, False):
+            batch = [pair for pair in pairs if candidates[pair][0] == direct]
+            if not batch:
+                continue
+
+            def report(done, _total, start=examined):
                 if progress:
-                    progress(
-                        "video-cluster",
-                        done,
-                        total_items,
-                        f"Verifying video matches: {done}/{total_items}",
-                    )
+                    count = start + done
+                    progress("video-cluster", count, len(candidates),
+                             f"Verifying video matches: {count}/{len(candidates)}")
 
-            verified = _run_on_video_lanes(
-                lambda item: _same_footage_after_reframing(
-                    item[0],
-                    item[1],
-                    cancelled,
-                    frame_cache=frame_cache,
-                    flip_b=item[2],
-                    crop_a=item[3],
-                    crop_b=item[4],
-                    rgb_cache=rgb_cache,
-                ),
-                remaining_verify,
-                workers=workers,
-                progress=verify_progress,
-                cancelled=cancelled,
+            results = _run_on_video_lanes(
+                verify, batch, workers=workers, progress=report, cancelled=cancelled
             )
-            for (a, b, _fb, _ca, _cb), matched in zip(
-                remaining_verify, verified, strict=True
-            ):
-                if matched:
-                    adjacency[a.path].add(b.path)
-                    adjacency[b.path].add(a.path)
+            examined += len(batch)
+            yield from (pair for pair, ok in zip(batch, results, strict=True) if ok)
 
+    # Duration-unknown hubs need every neighbor, and legacy records must get
+    # the same feature backfills. Never prune for either or for review vetoes.
+    exhaustive = bool(distinct) or any(
+        not rec.duration or rec.duration <= 0 or feat is None or feat.informative is None
+        for rec, feat in zip(hashed, features, strict=True)
+    )
+    adjacency = verified_keeper_edges(
+        hashed, candidates.keys(), verify_batch, exhaustive=exhaustive, cancelled=cancelled
+    )
     _prevent_unknown_hub_bridging(hashed, adjacency)
 
     if progress:

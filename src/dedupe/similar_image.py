@@ -142,17 +142,6 @@ _EXIF_TRANSPOSE_ORIENTATIONS = frozenset({2, 3, 4, 5, 6, 7, 8})
 _ICC_PROBE_LEVELS = (0, 64, 128, 192, 255)
 
 
-def _ensure_image_deps() -> None:
-    try:
-        import imagehash  # noqa: F401
-        from PIL import Image  # noqa: F401
-    except ImportError as exc:
-        raise ImportError(
-            "Image similar detection requires Pillow and ImageHash. "
-            "Install with: pip install Pillow ImageHash pillow-heif"
-        ) from exc
-
-
 def ensure_heif_registered() -> None:
     """Register pillow-heif opener once, safely across worker threads."""
     global _HEIF_REGISTERED
@@ -296,7 +285,6 @@ def _downscale_for_hash(img, max_side: int = HASH_MAX_SIDE, *, preserve_alpha: b
 
 def probe_image_dimensions(path: str | Path) -> tuple[int | None, int | None]:
     """Read display-oriented image/GIF dimensions without computing hashes."""
-    _ensure_image_deps()
     ensure_heif_registered()
 
     from PIL import Image, ImageOps
@@ -514,7 +502,6 @@ def _compute_image_fingerprint_full(
     str | None,
     bool,
 ]:
-    _ensure_image_deps()
     ensure_heif_registered()
 
     from PIL import Image
@@ -553,7 +540,15 @@ def _compute_image_fingerprint_full(
         tiles: tuple[str, ...] | None = None
         if with_tiles:
             try:
-                tiles = tuple(t for frame in frames for t in _tile_phashes_from_image(frame))
+                # Repeated playback samples may point to the same decoded GIF frame.
+                tile_values = []
+                previous = None
+                for frame in frames:
+                    if frame is not previous:
+                        frame_tiles = _tile_phashes_from_image(frame)
+                        previous = frame
+                    tile_values.extend(frame_tiles)
+                tiles = tuple(tile_values)
             except Exception:
                 tiles = None
 
@@ -655,10 +650,15 @@ def _hash_frames(
         starts.append(duration)
         duration += max(10.0, float(img.info.get("duration", 100) or 100))
     frames = []
+    previous = -1
     for sample in range(ANIMATION_HASH_FRAMES):
         timestamp = sample * (duration - 0.001) / (ANIMATION_HASH_FRAMES - 1)
-        img.seek(max(0, bisect_right(starts, timestamp) - 1))
-        frames.append(_downscale_for_hash(img, max_side, preserve_alpha=preserve_alpha))
+        index = max(0, bisect_right(starts, timestamp) - 1)
+        if index != previous:
+            img.seek(index)
+            frame = _downscale_for_hash(img, max_side, preserve_alpha=preserve_alpha)
+            previous = index
+        frames.append(frame)
     return frames
 
 
@@ -806,7 +806,6 @@ def _verification_frames_cached(path: str, size: int, mtime_ns: int, ctime_ns: i
     via ``ctime_ns``). For opaque images, ``rgba_frames`` is ``None`` so we
     avoid allocating full 768×768 RGBA buffers just to downscale to 128×128.
     """
-    _ensure_image_deps()
     ensure_heif_registered()
     from PIL import Image
 

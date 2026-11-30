@@ -25,14 +25,18 @@ def generate(root: Path) -> None:
     from PIL import Image
 
     exports = root / "exports"
+    large_exports = root / "exports-72"
     mixed = root / "mixed"
     videos = root / "videos"
-    for directory in (exports, mixed, videos):
+    for directory in (exports, large_exports, mixed, videos):
         directory.mkdir(parents=True, exist_ok=False)
     with Image.open(Path(__file__).resolve().parents[1] / "tests/fixtures/astronaut.png") as image:
         # Distinct JPEG encodings of the same photograph, not byte copies.
-        for quality in range(60, 96):
-            image.save(exports / f"export-{quality}.jpg", quality=quality)
+        for quality in range(24, 96):
+            name = f"export-{quality}.jpg"
+            image.save(large_exports / name, quality=quality)
+            if quality >= 60:
+                shutil.copyfile(large_exports / name, exports / name)
         for quality in (65, 80, 92):
             shutil.copyfile(exports / f"export-{quality}.jpg", mixed / f"export-{quality}.jpg")
         image.save(mixed / "original.png")

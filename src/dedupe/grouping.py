@@ -222,7 +222,9 @@ def verified_keeper_edges(
             raise InterruptedError("scan cancelled")
         if idx in claimed:
             continue
-        batch.extend(pair for pair in by_keeper.get(idx, ()) if not claimed.intersection(pair))
+        batch.extend(
+            pair for pair in by_keeper.get(idx, ()) if pair[0] not in claimed and pair[1] not in claimed
+        )
         if len(batch) >= 8:
             flush()
     if batch:

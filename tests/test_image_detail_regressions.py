@@ -19,6 +19,24 @@ FIXTURE = Path(__file__).parent / "fixtures" / "astronaut.png"
 DETAIL_CHANGES = ("smile", "hair", "eyes", "pose")
 
 
+@pytest.mark.parametrize("masked", [False, True])
+def test_byte_histogram_tone_curve_matches_numpy_exactly(masked):
+    import numpy as np
+
+    from dedupe.image_detail import _tone_curve_match
+
+    cv2 = pytest.importorskip("cv2")
+    rng = np.random.default_rng(45)
+    left = rng.integers(0, 256, (257, 193), dtype=np.uint8)
+    right = (left // 2 + rng.integers(0, 64, left.shape, dtype=np.uint8)).T.copy().T
+    valid = rng.random(left.shape) > 0.2 if masked else np.ones(left.shape, dtype=bool)
+    args = (left.astype(np.float32), right.astype(np.float32), valid)
+    kwargs = {"integer_inputs": True, "raw_left": left, "raw_right": right}
+    np.testing.assert_array_equal(
+        _tone_curve_match(*args, **kwargs, cv2=cv2), _tone_curve_match(*args, **kwargs),
+    )
+
+
 def _detail_pair(tmp_path: Path, change: str, brightness: float = 1.0, mirrored=False):
     with Image.open(FIXTURE) as image:
         base = image.convert("RGB")
