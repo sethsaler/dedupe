@@ -73,7 +73,6 @@ from .semantic import VERIFY_WORKERS as SEMANTIC_VERIFY_WORKERS
 from .similar_image import DEFAULT_THRESHOLD as IMG_THRESHOLD
 from .similar_image import (
     ERROR_IMAGE_HASH_FAILED,
-    ensure_heif_registered,
     find_similar_image_groups,
     probe_image_dimensions,
 )
@@ -128,9 +127,8 @@ def _concurrent_cpu_stage_count(
     return int(exact) + border_or_media + int(semantic) + int(human) + int(faces)
 
 
-def _configure_media_runtime() -> None:
-    """Register HEIF decoding once and cap OpenCV internal thread oversubscription."""
-    ensure_heif_registered()
+def _configure_cv_threads() -> None:
+    """Cap OpenCV threads before launching concurrent optional vision stages."""
     try:
         import cv2
 
@@ -364,7 +362,10 @@ def run_scan(
     similarity hashing when enabled, and Non-Human groups wait for face counts
     when faces are also being counted (a counted face vetoes membership).
     """
-    _configure_media_runtime()
+    # The image verifiers configure OpenCV on first use. Ordinary video,
+    # exact-only and cached scans don't need to load a vision backend.
+    if find_black_borders or find_no_humans or count_faces or semantic or decider:
+        _configure_cv_threads()
     crop_aggressiveness = validate_crop_level(crop_aggressiveness)
     n_workers = resolve_workers(workers)
     # Whether the user chose the count. A per-folder stream receives a share
@@ -2427,7 +2428,6 @@ def run_scans_parallel(
     """Scan each root as an independent, concurrent stream."""
     if protected_folders:
         raise ValueError("Protected libraries require comparing folders together")
-    _configure_media_runtime()
     resolved_roots, root_errors = _resolve_stream_roots(roots)
     attempted_roots_count = len({str(Path(r).expanduser().resolve(strict=False)) for r in roots})
     if not resolved_roots:

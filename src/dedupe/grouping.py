@@ -6,7 +6,7 @@ import hashlib
 import random
 import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterable
 from pathlib import Path
 
 from .cache import DistinctReviews
@@ -160,6 +160,76 @@ def _keep_sort_key(rec: FileRecord, *, skip_capture_metadata: bool = False) -> t
         rank_keep_candidate(rec, skip_capture_metadata=skip_capture_metadata),
         rec.path,
     )
+
+
+def verified_keeper_edges(
+    records: list[FileRecord],
+    pairs: Collection[tuple[int, int]],
+    verify_batch: Callable[[list[tuple[int, int]]], Iterable[tuple[int, int]]],
+    *,
+    exhaustive: bool = False,
+    cancelled: Callable[[], bool] | None = None,
+) -> dict[str, set[str]]:
+    """Verify enough edges to produce exactly the exhaustive keeper-star groups.
+
+    Once a keeper takes a *directly verified* neighbor, neither endpoint can
+    join any later group. No match is inferred through a third file. Callers
+    that need the full graph (e.g. review vetoes) must request exhaustive mode.
+    The verifier always receives the original pair orientation.
+    """
+    adjacency: dict[str, set[str]] = {}
+
+    def link(i: int, j: int) -> None:
+        a, b = records[i].path, records[j].path
+        adjacency.setdefault(a, set()).add(b)
+        adjacency.setdefault(b, set()).add(a)
+
+    if not pairs:
+        return adjacency
+    active = {idx for pair in pairs for idx in pair} if not exhaustive else set()
+    if exhaustive or len(pairs) < 16 or len(pairs) <= len(active):
+        for i, j in verify_batch(list(pairs)):
+            link(i, j)
+        return adjacency
+
+    ordered = sorted(active, key=lambda i: _keep_sort_key(records[i]), reverse=True)
+    rank = {idx: position for position, idx in enumerate(ordered)}
+    by_keeper: dict[int, list[tuple[int, int]]] = {}
+    for pair in pairs:
+        i, j = pair
+        keeper = i if rank[i] < rank[j] else j
+        by_keeper.setdefault(keeper, []).append(pair)
+
+    claimed: set[int] = set()
+    batch: list[tuple[int, int]] = []
+
+    def flush() -> None:
+        # Pack small stars together to keep workers busy, but apply their
+        # verdicts in keeper order even if the underlying workers finish out of order.
+        matches = set(verify_batch(batch))
+        for pair in batch:
+            if pair not in matches:
+                continue
+            i, j = pair
+            if i in claimed or j in claimed:
+                continue
+            link(i, j)
+            claimed.add(j if rank[i] < rank[j] else i)
+        batch.clear()
+
+    for idx in ordered:
+        if cancelled and cancelled():
+            raise InterruptedError("scan cancelled")
+        if idx in claimed:
+            continue
+        batch.extend(
+            pair for pair in by_keeper.get(idx, ()) if pair[0] not in claimed and pair[1] not in claimed
+        )
+        if len(batch) >= 8:
+            flush()
+    if batch:
+        flush()
+    return adjacency
 
 
 def cluster_around_best(

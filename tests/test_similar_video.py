@@ -232,6 +232,38 @@ def test_batched_extraction_matches_per_frame_frames(tmp_path: Path) -> None:
     assert batched == per_frame
 
 
+@pytest.mark.skipif(not ffmpeg_available(), reason="requires FFmpeg")
+def test_short_gop_batch_preserves_luma_and_chroma_at_each_seek(tmp_path: Path):
+    from dedupe.similar_video import _extract_hash_yuv_frames_once
+
+    video = tmp_path / "vfr.mkv"
+    subprocess.run([
+        "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+        "testsrc2=size=192x128:rate=30000/1001:duration=7",
+        "-vf", "select='not(eq(mod(n,5),2))'", "-fps_mode", "vfr",
+        "-c:v", "mpeg4", "-bf", "2", "-threads", "1", str(video),
+    ], check=True)
+    timestamps = _sample_timestamps(probe_duration(video))
+    expected = _extract_hash_yuv_frames_once(video, timestamps, ())
+    assert len(expected[0]) == 8 and len(expected[1]) == 8
+    assert _extract_hash_yuv_frames_once(video, timestamps, (), one_decoder=True) == expected
+
+
+def test_short_batch_retries_independent_seeks_on_incomplete_output(monkeypatch):
+    import dedupe.similar_video as module
+
+    attempts = []
+    def extract(*_args, one_decoder=False, **_kwargs):
+        attempts.append(one_decoder)
+        return ([b"short"], None) if one_decoder else ([b"frame"] * 8, [b"uv"] * 8)
+
+    monkeypatch.setattr(module, "_extract_hash_yuv_frames_once", extract)
+    assert module._fingerprint_frames(
+        "clip.mp4", _sample_timestamps(7), 7, 640, 480, software=True,
+    ) == ([b"frame"] * 8, [b"uv"] * 8)
+    assert attempts == [True, False]
+
+
 def test_video_fingerprint_rejects_incomplete_seek_frame(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("dedupe.similar_video.ffmpeg_available", lambda: True)
     monkeypatch.setattr("dedupe.similar_video.probe_video", lambda _path: (10.0, 640, 480))

@@ -100,6 +100,7 @@ def _tone_curve_match(
     integer_inputs: bool = False,
     raw_left=None,
     raw_right=None,
+    cv2=None,
 ):
     """Map ``left`` intensities onto ``right`` with a monotone curve.
 
@@ -113,24 +114,25 @@ def _tone_curve_match(
     if valid_count < 1024:
         return _exposure_match(left, right, valid)
     all_valid = valid_count == valid.size
-    if integer_inputs:
-        if raw_left is not None and raw_right is not None:
-            if all_valid:
-                source_levels = raw_left.ravel().astype(np.intp)
-                target_levels = raw_right.ravel().astype(np.intp)
-            else:
-                source_levels = raw_left[valid].astype(np.intp)
-                target_levels = raw_right[valid].astype(np.intp)
-        elif all_valid:
-            source_levels = left.ravel().astype(np.intp)
-            target_levels = right.ravel().astype(np.intp)
-        else:
-            source_levels = left[valid].astype(np.intp)
-            target_levels = right[valid].astype(np.intp)
+    if (
+        integer_inputs and cv2 is not None and raw_left is not None and raw_right is not None
+        and valid_count <= 2**24
+    ):
+        # Accumulate directly from the two byte planes instead of allocating
+        # three image-sized int64 arrays. Float histogram counts are exact up
+        # to 2**24; do all subsequent rank/median arithmetic as integers.
+        counts = cv2.calcHist(
+            [raw_left, raw_right], [0, 1], None if all_valid else valid.astype(np.uint8),
+            [256, 256], [0, 256, 0, 256],
+        ).astype(np.int64)
     else:
-        source_levels = np.clip(np.rint(left[valid]), 0, 255).astype(np.intp)
-        target_levels = np.clip(np.rint(right[valid]), 0, 255).astype(np.intp)
-    counts = np.bincount(source_levels * 256 + target_levels, minlength=256 * 256).reshape(256, 256)
+        a = raw_left if integer_inputs and raw_left is not None else left
+        b = raw_right if integer_inputs and raw_right is not None else right
+        a, b = (a.ravel(), b.ravel()) if all_valid else (a[valid], b[valid])
+        if not integer_inputs:
+            a, b = np.clip(np.rint(a), 0, 255), np.clip(np.rint(b), 0, 255)
+        bins = a.astype(np.intp) * 256 + b.astype(np.intp)
+        counts = np.bincount(bins, minlength=256 * 256).reshape(256, 256)
     totals = counts.sum(axis=1)
     min_samples = max(4, min(20, valid_count // 1024))
     known = totals >= min_samples
@@ -374,6 +376,7 @@ def aligned_detail_matches(left, right, *, valid=None) -> bool:
         integer_inputs=int_fast,
         raw_left=raw_a if int_fast else None,
         raw_right=raw_b if int_fast else None,
+        cv2=cv2,
     )
     min_dim = min(a.shape)
     small = min_dim <= SMALL_THUMBNAIL_SIDE
@@ -384,13 +387,13 @@ def aligned_detail_matches(left, right, *, valid=None) -> bool:
     )
     a, b = _gaussian_blur(a, sigma, cv2), _gaussian_blur(b, sigma, cv2)
     difference = np.abs(a - b)
-    if float(difference[mask].max()) <= LOCAL_RESIDUAL_MAX:
-        return True
-    p75 = float(np.percentile(difference[mask], 75))
-    residual_floor = max(LOCAL_RESIDUAL_MAX, min(RESIDUAL_FLOOR_CAP, 3.0 * p75))
-    solid_floor = max(SOLID_RESIDUAL_MIN, min(SOLID_RESIDUAL_CAP, 4.0 * p75))
-    checked = False
     whole_frame = bool(mask.all())
+    residuals = difference.ravel() if whole_frame else difference[mask]
+    if float(residuals.max()) <= LOCAL_RESIDUAL_MAX:
+        return True
+    residual_floor = LOCAL_RESIDUAL_MAX
+    solid_floor = None
+    checked = False
     valid_area = int(np.count_nonzero(mask))
     if small:
         windows = SMALL_DETAIL_WINDOWS
@@ -417,6 +420,16 @@ def aligned_detail_matches(left, right, *, valid=None) -> bool:
         high_residual = support & (local_diff > residual_floor)
         if np.count_nonzero(high_residual) < min_cc:
             continue
+        if solid_floor is None:
+            # Most re-encodes have no significant patch even at the minimum
+            # floor. Only partition the full image when a window could fail.
+            p75 = float(np.percentile(residuals, 75))
+            residual_floor = max(LOCAL_RESIDUAL_MAX, min(RESIDUAL_FLOOR_CAP, 3.0 * p75))
+            solid_floor = max(SOLID_RESIDUAL_MIN, min(SOLID_RESIDUAL_CAP, 4.0 * p75))
+            if residual_floor > LOCAL_RESIDUAL_MAX:
+                high_residual = support & (local_diff > residual_floor)
+                if np.count_nonzero(high_residual) < min_cc:
+                    continue
         solid_min = max(9 if small else 16, min_cc // 2)
         solid = support & (local_diff > solid_floor)
         if np.count_nonzero(solid) >= solid_min and _max_component_size(solid, cv2=cv2) >= solid_min:
