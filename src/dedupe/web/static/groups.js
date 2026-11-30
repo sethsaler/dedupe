@@ -1,5 +1,6 @@
 // The group review list: fetch, filter, sort, windowed rendering.
 
+import { setListPosition } from "./list-scroll.js";
 import { api } from "./api.js";
 import { boardActive, renderBoard } from "./board.js";
 import {
@@ -444,6 +445,12 @@ function wireGroupList() {
 function resetGroupListWindow() {
   state.groupListStart = 0;
   state.groupListLimit = GROUP_RENDER_CHUNK;
+  $("groupList").scrollTop = 0;
+}
+
+function syncGroupPosition() {
+  setListPosition("groupList", state.groups.length, state.groupListStart, state.groupListLimit,
+    (index) => ensureGroupVisible(state.groups[index]?.id));
 }
 
 function growGroupList() {
@@ -455,44 +462,40 @@ function growGroupList() {
     state.groupListLimit = to - state.groupListStart;
     list.insertAdjacentHTML("beforeend", state.groups.slice(from, to).map(groupItemHtml).join(""));
     $("groupMore").innerHTML = groupMoreHtml();
+    syncGroupPosition();
     return;
   }
   // The window is full: slide it down, evicting the top chunk from the DOM.
   shiftGroupListWindow(state.groupListStart + GROUP_RENDER_CHUNK);
 }
 
-function rowGapPx(list) {
-  return parseFloat(getComputedStyle(list).rowGap) || 0;
-}
-
 function shiftGroupListWindow(newStart) {
   const list = wireGroupList();
-  const scrollTop = list.scrollTop;
-  newStart = Math.max(
-    0,
-    Math.min(newStart, Math.max(0, state.groups.length - state.groupListLimit)),
-  );
-  const evictedCount = Math.max(0, newStart - state.groupListStart);
-  const rows = [...list.querySelectorAll(".group-item")].slice(0, evictedCount);
-  const evictedHeight = rows.reduce((sum, node) => sum + node.offsetHeight, 0)
-    + rowGapPx(list) * rows.length;
+  const start = state.groupListStart;
+  const size = state.groupListLimit;
+  newStart = Math.max(0, Math.min(newStart, state.groups.length - size));
+  const delta = newStart - start;
+  if (!delta) return;
+  // Retain overlapping nodes (including thumbnails and focus), and compensate
+  // only for the geometry that actually moved, including fractional row gaps.
+  const anchor = list.children[Math.max(0, delta)];
+  const top = () => anchor.getBoundingClientRect().top - list.getBoundingClientRect().top;
+  const before = top();
+  for (let i = 0; i < Math.abs(delta); i++) {
+    (delta > 0 ? list.firstElementChild : list.lastElementChild).remove();
+  }
+  const from = delta > 0 ? start + size : newStart;
+  list.insertAdjacentHTML(delta > 0 ? "beforeend" : "afterbegin",
+    state.groups.slice(from, from + Math.abs(delta)).map(groupItemHtml).join(""));
   state.groupListStart = newStart;
-  renderGroupList();
-  if (evictedHeight) list.scrollTop = Math.max(0, scrollTop - evictedHeight);
+  $("groupMore").innerHTML = groupMoreHtml();
+  syncEarlierSlot();
+  list.scrollTop += top() - before;
+  syncGroupPosition();
 }
 
 function shrinkGroupListWindow() {
-  if (!state.groupListStart) return;
-  const list = wireGroupList();
-  const scrollTop = list.scrollTop;
-  const previousStart = state.groupListStart;
-  state.groupListStart = Math.max(0, previousStart - GROUP_RENDER_CHUNK);
-  renderGroupList();
-  // Keep the viewport on the same rows: scroll past the newly added top chunk.
-  const addedCount = previousStart - state.groupListStart;
-  const rows = [...list.querySelectorAll(".group-item")].slice(0, addedCount);
-  list.scrollTop = scrollTop + rows.reduce((sum, node) => sum + node.offsetHeight, 0)
-    + rowGapPx(list) * rows.length;
+  shiftGroupListWindow(state.groupListStart - GROUP_RENDER_CHUNK);
 }
 
 function renderGroupList() {
@@ -550,6 +553,8 @@ function renderGroupList() {
         ?.focus({ preventScroll: true });
     }
   }
+
+  syncGroupPosition();
 
   // Re-filter the currently open single-group / independent review in place
   // whenever sidebar search or advanced filters change.

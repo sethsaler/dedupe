@@ -7,6 +7,8 @@
 // one Undo). "Not duplicates" marks a whole group distinct and collapses its
 // row in place with an Undo.
 
+import { mountGallery } from "./gallery-window.js";
+import { setListPosition } from "./list-scroll.js";
 import { api } from "./api.js";
 import { effectiveSelection } from "./actions.js";
 import {
@@ -286,7 +288,19 @@ function observeMore() {
   if (more) boardObserver.observe(more);
 }
 
+let boardWindow = null;
+function syncBoardPosition(entries) {
+  setListPosition("boardRows", entries.length, 0, boardWindow ? entries.length : state.boardLimit, (index) => {
+    if (!boardWindow && index >= state.boardLimit) {
+      state.boardLimit = index + 1;
+      renderBoard();
+    }
+  });
+}
+
 function renderBoard() {
+  boardWindow?.disconnect();
+  boardWindow = null;
   const active = boardActive();
   const wasActive = $("results").classList.contains("board-mode");
   $("results").classList.toggle("board-mode", active);
@@ -312,6 +326,7 @@ function renderBoard() {
       ${!categoryHasGroups && !state.scanning ? '<button class="btn ghost" type="button" data-board-empty="setup">Change scan setup</button>' : ""}
     </div>`;
     boardObserver.disconnect();
+    syncBoardPosition(entries);
     return;
   }
   if (!live.some((entry) => entry.group.id === state.boardFocus.id)) {
@@ -320,11 +335,25 @@ function renderBoard() {
   const focusIndex = entries.findIndex((entry) => entry.group.id === state.boardFocus.id);
   state.boardLimit = Math.max(state.boardLimit, focusIndex + 1);
   const hadFocus = Boolean(document.activeElement?.closest?.("#boardRows"));
-  rows.innerHTML = entries
-    .slice(0, state.boardLimit)
-    .map((entry, index) => rowHtml(entry, index + 1, entries.length))
-    .join("") + moreHtml(entries.length - state.boardLimit);
-  observeMore();
+  if (entries.length > BOARD_CHUNK * 4) {
+    boardObserver.disconnect();
+    boardWindow = mountGallery(rows, entries.length, (from, count) => {
+      const template = document.createElement("template");
+      template.innerHTML = entries.slice(from, from + count).map((entry, i) => {
+        const group = groupById(entry.group.id) || entry.group;
+        return rowHtml({ group, dismissed: state.boardDismissed.has(group.id) }, from + i + 1, entries.length);
+      }).join("");
+      return template.content;
+    });
+    if (hadFocus && focusIndex >= 0) boardWindow.cardAt(focusIndex);
+  } else {
+    rows.innerHTML = entries
+      .slice(0, state.boardLimit)
+      .map((entry, index) => rowHtml(entry, index + 1, entries.length))
+      .join("") + moreHtml(entries.length - state.boardLimit);
+    observeMore();
+  }
+  syncBoardPosition(entries);
   if (hadFocus) focusTile({ scroll: false });
 }
 
@@ -342,6 +371,7 @@ function showMoreRows() {
       .join("") + moreHtml(entries.length - state.boardLimit),
   );
   observeMore();
+  syncBoardPosition(entries);
 }
 
 function patchRowInPlace(node, g, entries) {
@@ -670,7 +700,8 @@ function moveRow(delta) {
     index: Math.min(state.boardFocus.index, Math.max(0, orderedMembers(next.group).length - 1)),
   };
   const position = entries.indexOf(next);
-  if (position >= state.boardLimit) {
+  if (boardWindow) boardWindow.cardAt(position);
+  else if (position >= state.boardLimit) {
     state.boardLimit = position + 1;
     renderBoard();
   }

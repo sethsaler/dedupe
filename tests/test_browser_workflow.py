@@ -3091,18 +3091,28 @@ def test_sidebar_partial_window_shift_keeps_scroll_anchor(page, live_dedupe_serv
       list.scrollTop = 7000;
       const anchor = () => document.querySelector('[data-id="test-100"]')
         .getBoundingClientRect().top - list.getBoundingClientRect().top;
+      const beforeNode = list.querySelector('[data-id="test-100"]');
       const before = anchor();
       document.querySelector('.group-more').click();
       const afterDown = anchor();
       const start = state.groupListStart;
       document.querySelector('.group-earlier').click();
       return {before, afterDown, afterUp: anchor(), start,
+        retained: beforeNode === list.querySelector('[data-id="test-100"]'),
         count: list.querySelectorAll('.group-item').length};
     }""")
+    assert offsets["retained"]
     assert offsets["start"] == 25
     assert offsets["count"] == 250
     assert offsets["afterDown"] == pytest.approx(offsets["before"], abs=1)
     assert offsets["afterUp"] == pytest.approx(offsets["before"], abs=1)
+    slider = page.get_by_role("slider", name="Groups scroll position", exact=True)
+    slider.press("End")
+    expect(page.locator("#groupListPosition .scroll-percent")).to_have_text("100%")
+    expect(page.locator("#groupList .group-item").last).to_have_attribute("data-id", "test-274")
+    slider.press("Home")
+    expect(page.locator("#groupListPosition .scroll-percent")).to_have_text("0%")
+    expect(page.locator("#groupList .group-item").first).to_have_attribute("data-id", "test-0")
 
 
 @pytest.mark.e2e
@@ -3474,9 +3484,11 @@ def test_cropping_keeps_the_crop_grid_still(page, live_dedupe_server: str, tmp_p
     page.locator("#btnScan").click()
     cards = page.locator("#members .crop-card")
     expect(cards).to_have_count(12, timeout=20_000)
-    page.mouse.move(700, 500)
-    page.mouse.wheel(0, 500)
-    page.wait_for_timeout(300)
+    # Measure at the actual click position; otherwise Playwright may first
+    # scroll the target into view, which isn't a jump caused by cropping.
+    apply = cards.nth(4).locator(".crop-apply")
+    apply.scroll_into_view_if_needed()
+    expect(apply).to_be_in_viewport()
 
     measure = """() => {
       const main = document.querySelector('main');
@@ -3499,7 +3511,7 @@ def test_cropping_keeps_the_crop_grid_still(page, live_dedupe_server: str, tmp_p
     before = page.evaluate(measure)
     assert before["scroll"] > 0
 
-    cards.nth(4).locator(".crop-apply").click()
+    apply.click()
     expect(cards.nth(4)).to_have_class(re.compile(r"\bcropped\b"))
     page.wait_for_timeout(300)
     cropped = page.evaluate(measure)

@@ -439,6 +439,14 @@
           </div>
           <button class="btn primary-soft" id="btnNextReview" type="button" title="Next unreviewed group or group that needs attention (])">Next to review <kbd>]</kbd></button>
         </search>
+        {% macro position(list, name) -%}
+        <label class="list-position" id="{{ list }}Position" hidden>
+          <span>{{ name }}</span>
+          <input aria-label="{{ name }} scroll position" aria-controls="{{ list }}" type="range" min="0" max="100" value="0" step="1" />
+          <span class="scroll-percent" aria-hidden="true">0%</span>
+        </label>
+        {%- endmacro %}
+        {{ position("groupList", "Groups") }}
         <div class="group-more-slot" id="groupEarlier"></div>
         <div class="group-list" id="groupList" aria-label="Duplicate groups"></div>
         <div class="group-more-slot" id="groupMore"></div>
@@ -586,6 +594,7 @@
             <button class="btn ghost crop-filter-chip" type="button" data-crop-filter="clear_bars" aria-pressed="false">Clear bars</button>
             <button class="btn ghost" id="btnSkipAllCrops" type="button" hidden>Skip remaining</button>
           </div>
+          {{ position("members", "Files") }}
           <div class="members" id="members"></div>
           <nav class="member-pagination member-pagination-bottom" id="memberPaginationBottom" aria-label="More review results" hidden>
             <button class="btn ghost member-prev" type="button">Previous</button>
@@ -596,6 +605,7 @@
       </main>
       <section class="similar-board" id="similarBoard" hidden aria-labelledby="boardTitle">
         <div class="board-toolbar">
+          {{ position("boardRows", "Groups") }}
           <div class="board-heading">
             <h2 id="boardTitle">Similar board</h2>
             <p class="muted" id="boardSummary" aria-live="polite"></p>
