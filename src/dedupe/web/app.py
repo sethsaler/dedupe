@@ -5279,7 +5279,7 @@ def create_app(
     @app.post("/api/action/undo")
     def api_action_undo():
         """Restore an executed trash, quarantine, or crop action from its receipt(s)."""
-        from ..receipts import ReceiptError
+        from ..receipts import ReceiptError, resolve_stored_receipt_path
 
         data = request.get_json(silent=True) or {}
         receipts = data.get("receipts") or []
@@ -5304,6 +5304,12 @@ def create_app(
             state["acting"] = True
 
         try:
+            # Only receipts Dedupe wrote are honoured. A receipt names the
+            # files a restore moves, so one read from an arbitrary path could
+            # send any file the user can write wherever its author chose.
+            receipts = [
+                str(resolve_stored_receipt_path(reference)) for reference in receipts
+            ]
             previews = [
                 undo_action(reference, dry_run=True, verify_hashes=dry_run)
                 for reference in receipts

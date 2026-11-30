@@ -408,6 +408,66 @@ def test_action_undo_validates_the_request(tmp_path: Path) -> None:
     assert stale.status_code == 409
 
 
+def test_action_undo_ignores_a_receipt_outside_the_receipts_directory(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A receipt names the files a restore moves, so the UI only honours its own.
+
+    A crop receipt planted elsewhere on disk would otherwise replace any file
+    the user can write with a file of the planter's choosing.
+    """
+    trashed: list[Path] = []
+    monkeypatch.setattr(
+        actions_module, "_send_to_trash", lambda src, batch=None: trashed.append(src)
+    )
+    app = create_app(_result(tmp_path))
+    client = app.test_client()
+    headers = {"X-Dedupe-Token": app.config["DEDUPE_CSRF_TOKEN"]}
+    scan_id = client.get("/api/status").get_json()["scan_id"]
+
+    victim = tmp_path / "outside" / "keep-me.txt"
+    victim.parent.mkdir()
+    victim.write_bytes(b"the user's own file")
+    planted = tmp_path / "planted"
+    planted.mkdir()
+    payload = planted / "payload.txt"
+    payload.write_bytes(b"replacement")
+    forged = planted / "action-20260101T000000.000000Z-forged00.json"
+    forged.write_text(
+        json.dumps(
+            {
+                "action": "crop",
+                "dry_run": False,
+                "items": [
+                    {
+                        "path": str(victim),
+                        "ok": True,
+                        "action": "crop",
+                        "destination": str(payload),
+                        "size": payload.stat().st_size,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for reference in (str(forged), forged.name, forged.stem):
+        response = client.post(
+            "/api/action/undo",
+            json={"receipts": [reference], "dry_run": True, "scan_id": scan_id},
+            headers=headers,
+        )
+        assert response.status_code == 404, reference
+        assert "preview_token" not in response.get_json()
+
+    assert victim.read_bytes() == b"the user's own file"
+    assert payload.read_bytes() == b"replacement"
+    assert trashed == []
+    # The refusal leaves the app free for the next action.
+    assert client.get("/api/status").get_json()["acting"] is False
+
+
 def test_default_scan_matches_within_and_across_folders(tmp_path: Path) -> None:
     from PIL import Image
 

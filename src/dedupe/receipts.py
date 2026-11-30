@@ -288,6 +288,26 @@ def resolve_receipt_path(reference: str | Path, log_dir: str | Path | None = Non
     )
 
 
+def resolve_stored_receipt_path(
+    reference: str | Path, log_dir: str | Path | None = None
+) -> Path:
+    """Resolve a reference to a receipt kept in the receipts directory itself.
+
+    :func:`resolve_receipt_path` also accepts any file on disk, which suits a
+    command the user types. A receipt names files to move, though, so a caller
+    acting on a reference it was handed (the web API) must not follow one to a
+    file planted elsewhere: that file could direct a restore at any path the
+    user can write. A symbolic link inside the directory is refused for the
+    same reason.
+    """
+    path = resolve_receipt_path(reference, log_dir)
+    base = resolve_log_dir(log_dir).resolve()
+    stored = {base / candidate.name for candidate in iter_receipt_paths(log_dir)}
+    if path not in stored:
+        raise ReceiptNotFoundError(f"no receipt matching '{reference}' in {base}")
+    return path
+
+
 def load_receipt(reference: str | Path, log_dir: str | Path | None = None) -> dict:
     """Load one receipt's raw JSON, with ``id`` and ``log_path`` guaranteed."""
     path = resolve_receipt_path(reference, log_dir)
