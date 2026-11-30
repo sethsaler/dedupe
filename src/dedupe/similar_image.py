@@ -24,7 +24,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .cache import DistinctReviews
-from .grouping import cluster_around_best
+from .grouping import cluster_around_best, verified_keeper_edges
 from .image_frames import is_animated_image
 from .models import FileRecord, MediaType
 from .parallel import DEFAULT_IMAGE_WORKERS_CAP, map_parallel, stage_workers
@@ -1735,8 +1735,6 @@ def find_similar_image_groups(
                 by_phash.setdefault(crop_phash, []).append((idx, True, False))
 
     tree = HammingIndex(by_phash, threshold)
-    adjacency: dict[str, set[str]] = {record.path: set() for record in hashed}
-    near_misses: list[tuple[FileRecord, FileRecord, tuple[int, int, int, int] | None, tuple[int, int, int, int] | None]] = []
 
     def verified_mode(
         rec: FileRecord,
@@ -1858,7 +1856,7 @@ def find_similar_image_groups(
     if cancelled and cancelled():
         raise InterruptedError("scan cancelled")
 
-    jobs: list[tuple[int, FileRecord, FileRecord, list[tuple[str | None, bool, bool]]]] = []
+    jobs: dict[tuple[int, int], list[tuple[str | None, bool, bool]]] = {}
     all_pairs = sorted(upright.keys() | cropped_upright | turns.keys())
     for i, j in all_pairs:
         rec, other = hashed[i], hashed[j]
@@ -1878,10 +1876,12 @@ def find_similar_image_groups(
             if mode_key not in seen_modes:
                 seen_modes.add(mode_key)
                 modes.append((orient_name, is_crop_mode, True))
-        jobs.append((i, rec, other, modes))
+        jobs[i, j] = modes
 
-    def verify_pair(job) -> tuple[bool, bool]:
-        _i, rec, other, modes = job
+    def verify_pair(pair) -> tuple[bool, bool]:
+        i, j = pair
+        rec, other = hashed[i], hashed[j]
+        modes = jobs[pair]
         if _is_byte_identical_pair(rec, other):
             return True, False
         crop_a = crop_rects.get(rec.path)
@@ -1906,86 +1906,53 @@ def find_similar_image_groups(
             return False, False
         return False, near_miss
 
-    def verify_run(run: list) -> list[tuple[bool, bool]]:
-        out = []
-        for job in run:
+    def verify_run(run: list) -> list[tuple[int, int]]:
+        from .edited_copy import verify_edited_copy
+
+        matches = []
+        for pair in run:
             if cancelled and cancelled():
                 raise InterruptedError("scan cancelled")
-            out.append(verify_pair(job))
-        return out
+            matched, near_miss = verify_pair(pair)
+            if near_miss:
+                a, b = (hashed[idx].path for idx in pair)
+                ca, cb = crop_rects.get(a), crop_rects.get(b)
+                matched = verify_edited_copy(a, b, crop_a=ca, crop_b=cb) and _color_balance_agrees(
+                    a, b, crop_a=ca, crop_b=cb
+                )
+            if matched:
+                matches.append(pair)
+        return matches
 
-    job_runs = _group_runs_by_first(jobs, lambda job: job[0])
-    last_cluster_emit = [0.0]
+    examined = 0
+    last_emit = 0.0
 
-    def cluster_progress(done: int, run_total: int, *, second_pass: bool = False) -> None:
-        if not (progress and run_total):
-            return
-        now = time.monotonic()
-        if (
-            done == run_total
-            or done == 1
-            or done % 4 == 0
-            or now - last_cluster_emit[0] >= VERIFY_PROGRESS_MIN_INTERVAL
-        ):
-            last_cluster_emit[0] = now
-            half = len(hashed) // 2
-            position = half * done // run_total + (half if second_pass else 0)
-            progress("image-cluster", min(position, len(hashed) - 1), len(hashed))
+    def verify_batch(pairs):
+        nonlocal examined
+        # Bound same-source chunks for reuse without serializing a whole keeper star.
+        chunk = min(MAX_VERIFY_RUN_SIZE, max(1, len(pairs) // (4 * n_workers)))
+        runs = _group_runs_by_first(pairs, lambda pair: pair[0], max_run_size=chunk)
 
-    try:
-        run_outcomes = map_parallel(
-            verify_run,
-            job_runs,
-            workers=n_workers,
-            backend="thread",
-            progress=cluster_progress,
+        def report(done, total):
+            nonlocal last_emit
+            now = time.monotonic()
+            if progress and (done in (1, total) or now - last_emit >= VERIFY_PROGRESS_MIN_INTERVAL):
+                last_emit = now
+                estimated = examined + len(pairs) * done // total
+                pos = min(len(hashed) - 1, len(hashed) * estimated // len(jobs))
+                progress("image-cluster", pos, len(hashed))
+
+        results = map_parallel(
+            verify_run, runs, workers=n_workers, backend="thread", progress=report,
             cancelled=cancelled,
         )
-        for run, outcomes in zip(job_runs, run_outcomes, strict=True):
-            for (_i, rec, other, _modes), (matched, near_miss) in zip(run, outcomes, strict=True):
-                if matched:
-                    adjacency[rec.path].add(other.path)
-                    adjacency[other.path].add(rec.path)
-                elif near_miss and not _is_byte_identical_pair(rec, other):
-                    near_misses.append(
-                        (rec, other, crop_rects.get(rec.path), crop_rects.get(other.path))
-                    )
+        examined += len(pairs)
+        return (pair for run in results for pair in run)
 
-        # A crop, border, or color edit misaligns the regional checks above
-        # even when the global hash agrees. Feature alignment verifies those
-        # copies with the same fine-detail bar, so poses stay separate.
-        pending = near_misses
-        if pending:
-            from .edited_copy import verify_edited_copy
-
-            def verify_edited_run(run: list) -> list[bool]:
-                out = []
-                for rec, other, ca, cb in run:
-                    if cancelled and cancelled():
-                        raise InterruptedError("scan cancelled")
-                    out.append(
-                        verify_edited_copy(rec.path, other.path, crop_a=ca, crop_b=cb)
-                        and _color_balance_agrees(rec.path, other.path, crop_a=ca, crop_b=cb)
-                    )
-                return out
-
-            pending_runs = _group_runs_by_first(pending, lambda item: item[0].path)
-            run_verdicts = map_parallel(
-                verify_edited_run,
-                pending_runs,
-                workers=n_workers,
-                backend="thread",
-                progress=lambda done, run_total: cluster_progress(
-                    done, run_total, second_pass=True
-                ),
-                cancelled=cancelled,
-            )
-            for run, verdicts in zip(pending_runs, run_verdicts, strict=True):
-                for (rec, other, _ca, _cb), same in zip(run, verdicts, strict=True):
-                    if same:
-                        adjacency[rec.path].add(other.path)
-                        adjacency[other.path].add(rec.path)
-
+    try:
+        adjacency = verified_keeper_edges(
+            hashed, jobs.keys(), verify_batch, exhaustive=bool(distinct), cancelled=cancelled
+        )
         if progress:
             progress("image-cluster", len(hashed), len(hashed))
     finally:

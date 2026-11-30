@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from itertools import combinations
 
 from dedupe.actions import collect_selected_paths
 from dedupe.cleanup import cleanup_opportunity
@@ -21,6 +22,7 @@ from dedupe.grouping import (
     ensure_all_files_groups,
     pick_suggested_keep,
     rank_keep_candidate,
+    verified_keeper_edges,
 )
 from dedupe.human_detection import human_detection_signature
 from dedupe.models import (
@@ -51,6 +53,49 @@ def _mark_no_person(record: FileRecord) -> FileRecord:
     record.human_detection_status = "no_person_detected"
     record.human_detection_signature = human_detection_signature()
     return record
+
+
+def test_keeper_first_matches_exhaustive_on_partial_nontransitive_graphs():
+    rng = random.Random(817)
+    records = [_rec(f"{i}.jpg", 42, 1) for i in range(32)]
+    for record in records:
+        record.capture_metadata = False
+    for _ in range(40):
+        rng.shuffle(records)  # include rank ties and keep original verifier orientation
+        candidates = [e for e in combinations(range(32), 2) if rng.random() < 0.35]
+        matches = {e for e in candidates if rng.random() < 0.5}
+        expected = {}
+        for i, j in matches:
+            a, b = records[i].path, records[j].path
+            expected.setdefault(a, set()).add(b)
+            expected.setdefault(b, set()).add(a)
+        seen = set()
+
+        def verify(batch, seen=seen, matches=matches):
+            assert not seen.intersection(batch)
+            seen.update(batch)
+            return [e for e in reversed(batch) if e in matches]
+
+        edges = verified_keeper_edges(records, candidates, verify)
+        assert cluster_around_best(records, edges) == cluster_around_best(records, expected)
+        assert seen <= set(candidates)
+
+
+def test_dense_set_verifies_each_member_against_keeper_only():
+    records = [_rec(f"{i}.jpg", i + 1, 1) for i in range(64)]
+    candidates = list(combinations(range(64), 2))
+    seen = []
+
+    def verify(batch):
+        seen.extend(batch)
+        return batch
+
+    graph = verified_keeper_edges(records, candidates, verify)
+    assert len(cluster_around_best(records, graph)[0]) == 64
+    assert seen == [(idx, 63) for idx in range(63)]
+    seen.clear()
+    verified_keeper_edges(records, candidates, verify, exhaustive=True)
+    assert seen == candidates
 
 
 def test_suggested_keep_prefers_resolution() -> None:
