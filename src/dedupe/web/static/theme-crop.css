@@ -42,6 +42,14 @@
   outline-offset: 3px;
 }
 
+/* The picture is a focusable group rather than a button (it holds the crop
+   zone, which a button may not); like a button, a press that starts on it
+   selects no text. */
+#members.crop-grid .crop-thumb {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 /* The picture at its own aspect ratio, contained in the square mat.
    overflow: visible lets flush corner/edge handles extend past the edge;
    ::after masks the 100vmax cut shade cleanly back to the frame bounds. */

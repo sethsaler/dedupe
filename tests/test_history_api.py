@@ -2,11 +2,14 @@
 
 import json
 import os
+import shutil
+import subprocess
 import threading
 import time
 from io import BytesIO
 from pathlib import Path
 
+import pytest
 from PIL import Image, ImageCms
 
 from dedupe import receipts
@@ -363,6 +366,136 @@ def test_video_thumbnail_bytes_fallback_clamp_flags_and_negative_cache(tmp_path,
     broken.write_bytes(b"replaced-longer-corrupt-payload")
     assert web_media.video_thumbnail_bytes(broken) is None
     assert len(fail_commands) == 4
+
+
+def _grey_jpeg(level: int) -> bytes:
+    out = BytesIO()
+    Image.new("RGB", (64, 48), (level, level, level)).save(out, "JPEG")
+    return out.getvalue()
+
+
+def _poster_from(tmp_path, monkeypatch, frames: dict[str, bytes], *, duration=20.0):
+    """Poster for a stand-in video whose frame at each seek is ``frames[seek]``."""
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"not-a-real-video")
+    web_media._video_fail_cache.clear()
+    monkeypatch.setattr(web_media.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    probes: list[Path] = []
+
+    def fake_duration(path):
+        probes.append(Path(path))
+        return duration
+
+    monkeypatch.setattr("dedupe.similar_video.probe_duration", fake_duration)
+    seeks: list[str] = []
+
+    def fake_run(cmd, **_kwargs):
+        seek = cmd[cmd.index("-ss") + 1]
+        seeks.append(seek)
+        if seek in frames:
+            Path(cmd[-1]).write_bytes(frames[seek])
+
+    monkeypatch.setattr(web_media.subprocess, "run", fake_run)
+    return web_media.video_thumbnail_bytes(video), seeks, probes
+
+
+def test_video_poster_moves_past_a_black_opening(tmp_path, monkeypatch):
+    black, dim, lit = _grey_jpeg(0), _grey_jpeg(5), _grey_jpeg(180)
+
+    # A fade-in: the 1s frame is black, so the first lit frame further in wins.
+    poster, seeks, _ = _poster_from(
+        tmp_path, monkeypatch, {"1": black, "5.000": dim, "10.000": lit}
+    )
+    assert poster == lit
+    assert seeks == ["1", "5.000", "10.000"]
+
+    # It stops at the first lit frame instead of sampling the rest.
+    poster, seeks, _ = _poster_from(tmp_path, monkeypatch, {"1": black, "5.000": lit})
+    assert poster == lit
+    assert seeks == ["1", "5.000"]
+
+    # A video that stays dark keeps the brightest frame tried.
+    poster, seeks, _ = _poster_from(
+        tmp_path, monkeypatch, {"1": black, "5.000": dim, "10.000": black}
+    )
+    assert poster == dim
+
+    # Frames that cannot be taken leave the opening frame in place.
+    poster, seeks, _ = _poster_from(tmp_path, monkeypatch, {"1": black})
+    assert poster == black
+    assert seeks[:1] == ["1"] and set(seeks[1:]) == {"5.000", "10.000"}
+
+
+def test_video_poster_keeps_a_lit_opening_frame_without_extra_work(tmp_path, monkeypatch):
+    lit = _grey_jpeg(180)
+    poster, seeks, probes = _poster_from(tmp_path, monkeypatch, {"1": lit, "5.000": lit})
+    assert poster == lit
+    assert seeks == ["1"]
+    assert probes == []
+
+    # A dark frame with a bright detail (titles, a night sky) is a picture too.
+    stars = Image.new("L", (64, 48), 0)
+    stars.paste(255, (8, 8, 24, 24))
+    out = BytesIO()
+    stars.save(out, "JPEG")
+    poster, seeks, probes = _poster_from(tmp_path, monkeypatch, {"1": out.getvalue()})
+    assert poster == out.getvalue()
+    assert seeks == ["1"] and probes == []
+
+
+def test_video_poster_only_looks_further_into_clips_long_enough(tmp_path, monkeypatch):
+    black, lit = _grey_jpeg(0), _grey_jpeg(180)
+
+    # 2s clip: a quarter and a half of it both sit on top of the 1s frame.
+    poster, seeks, _ = _poster_from(
+        tmp_path, monkeypatch, {"1": black, "0.500": lit, "1.000": lit}, duration=2.0
+    )
+    assert poster == black
+    assert seeks == ["1"]
+
+    # Unknown length: nothing further in can be named.
+    poster, seeks, _ = _poster_from(tmp_path, monkeypatch, {"1": black}, duration=None)
+    assert poster == black
+    assert seeks == ["1"]
+
+
+@pytest.mark.skipif(
+    not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
+    reason="ffmpeg/ffprobe not available",
+)
+def test_video_poster_of_a_real_clip_that_opens_on_black(tmp_path):
+    clip = tmp_path / "fade-in.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=160x120:r=10:d=3",
+            "-f", "lavfi", "-i", "testsrc=s=160x120:r=10:d=5",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1[v]", "-map", "[v]",
+            "-pix_fmt", "yuv420p", str(clip),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    web_media._video_fail_cache.clear()
+
+    poster = web_media.video_thumbnail_bytes(clip)
+
+    assert poster is not None
+    mean, _peak = web_media._poster_brightness(poster)
+    assert mean > 60  # the test pattern from 3s on, not the black first seconds
+
+
+def test_poster_revision_refreshes_video_thumbnails_only(tmp_path, monkeypatch):
+    photo, clip = tmp_path / "photo.jpg", tmp_path / "clip.mp4"
+    photo.write_bytes(b"img")
+    clip.write_bytes(b"vid")
+    photo_key = web_media.thumbnail_cache_key(photo, variant="thumb")
+    clip_key = web_media.thumbnail_cache_key(clip, variant="thumb")
+
+    monkeypatch.setattr(web_media, "VIDEO_POSTER_REVISION", "poster-next")
+
+    assert web_media.thumbnail_cache_key(photo, variant="thumb") == photo_key
+    assert web_media.thumbnail_cache_key(clip, variant="thumb") != clip_key
 
 
 def test_ensure_heif_registered_runs_once_per_process(monkeypatch):

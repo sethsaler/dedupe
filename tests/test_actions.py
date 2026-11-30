@@ -718,6 +718,40 @@ def test_undo_rejects_unknown_receipt_id(tmp_path: Path) -> None:
         undo_quarantine("nope-1234", receipt_dir=tmp_path / "logs")
 
 
+def test_stored_receipt_resolution_stays_inside_the_receipts_directory(
+    tmp_path: Path,
+) -> None:
+    logs = tmp_path / "logs"
+    receipt = Path(_quarantined(tmp_path).log_path)
+    resolve = receipts_module.resolve_stored_receipt_path
+
+    # Every way the app names one of its own receipts still resolves.
+    for reference in (receipt, str(receipt), receipt.name, receipt.stem):
+        assert resolve(reference, logs) == receipt.resolve()
+
+    # The same receipt copied anywhere else is not one of ours...
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    copy = elsewhere / "action-20260101T000000.000000Z-copied00.json"
+    copy.write_bytes(receipt.read_bytes())
+    assert receipts_module.resolve_receipt_path(copy, logs) == copy.resolve()
+    with pytest.raises(receipts_module.ReceiptNotFoundError):
+        resolve(copy, logs)
+
+    # ...and neither is a link to it from inside the directory...
+    link = logs / "action-20260101T000000.000000Z-linked00.json"
+    link.symlink_to(copy)
+    for reference in (link, link.stem):
+        with pytest.raises(receipts_module.ReceiptNotFoundError):
+            resolve(reference, logs)
+
+    # ...nor a file there that is not a receipt at all.
+    stray = logs / "notes.json"
+    stray.write_bytes(receipt.read_bytes())
+    with pytest.raises(receipts_module.ReceiptNotFoundError):
+        resolve(stray, logs)
+
+
 def _trashed(tmp_path: Path, monkeypatch) -> actions_module.ActionResult:
     """Execute a trash action against a redirected Trash directory."""
     trash_dir = tmp_path / "trash"

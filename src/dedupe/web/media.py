@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -23,6 +24,9 @@ from ..models import VIDEO_EXTS as VIDEO_EXTENSIONS
 BROWSER_SAFE_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".bmp"}
 
 THUMBNAIL_CACHE_VERSION = "dedupe-thumbs-v6"
+# Part of a video's cache key only, so a change to how posters are picked
+# refreshes them without discarding every cached image thumbnail.
+VIDEO_POSTER_REVISION = "poster-2"
 DEFAULT_THUMBNAIL_BUDGET_BYTES = 512 * 1024 * 1024
 PRUNE_MIN_INTERVAL_SECONDS = 120.0
 PRUNE_EVERY_N_WRITES = 32
@@ -45,6 +49,12 @@ _HEIF_REGISTERED = False
 VIDEO_FAIL_TTL_SECONDS = 30.0
 VIDEO_FAIL_CACHE_MAX = 512
 VIDEO_THUMB_TIMEOUT_SECONDS = 10
+# A poster this dark (mean and brightest pixel, 0–255) is a fade-in or a black
+# leader rather than a picture of the clip, and a later frame is tried.
+DARK_POSTER_MEAN = 8.0
+DARK_POSTER_PEAK = 28
+# A later frame must sit clear of the 1s frame already taken.
+LATER_POSTER_MIN_SECONDS = 1.5
 _video_fail_lock = threading.Lock()
 _video_fail_cache: dict[tuple[str, int | None, int | None, str], float] = {}
 
@@ -271,6 +281,72 @@ def _run_ffmpeg_frame(
     return output_path.read_bytes()
 
 
+def _poster_brightness(data: bytes) -> tuple[float, int] | None:
+    """Mean and brightest pixel of an encoded frame; None when it cannot be read."""
+    try:
+        from PIL import Image, ImageStat
+
+        with Image.open(BytesIO(data)) as img:
+            # A JPEG decodes straight to a small grey image: the poster may be
+            # full resolution, and a rough reading is all this needs.
+            img.draft("L", (96, 96))
+            stat = ImageStat.Stat(img.convert("L"))
+            return float(stat.mean[0]), int(stat.extrema[0][1])
+    except Exception:
+        return None
+
+
+def _is_dark_poster(brightness: tuple[float, int] | None) -> bool:
+    return (
+        brightness is not None
+        and brightness[0] < DARK_POSTER_MEAN
+        and brightness[1] < DARK_POSTER_PEAK
+    )
+
+
+def _later_poster_offsets(path: Path) -> list[float]:
+    """Seek points further into the video, for when it opens on black."""
+    try:
+        from ..similar_video import probe_duration
+
+        duration = probe_duration(path)
+    except Exception:
+        duration = None
+    if not duration or duration <= 0:
+        return []
+    return [
+        offset
+        for offset in (duration * 0.25, duration * 0.5)
+        if LATER_POSTER_MIN_SECONDS <= offset < duration
+    ]
+
+
+def _lit_poster(path: Path, first: bytes, grab: Callable[[str], bytes]) -> bytes:
+    """``first``, unless it is black and a later frame of the video is not.
+
+    Many videos fade in from black or open on a black leader, and a black
+    poster says nothing about the clip. The first lit frame further in is used
+    instead; when every frame tried is dark, the brightest of them is kept.
+    """
+    best_score = _poster_brightness(first)
+    if not _is_dark_poster(best_score):
+        return first
+    best = first
+    for offset in _later_poster_offsets(path):
+        try:
+            frame = grab(f"{offset:.3f}")
+        except Exception:
+            continue
+        score = _poster_brightness(frame) if frame else None
+        if score is None:
+            continue
+        if not _is_dark_poster(score):
+            return frame
+        if score > best_score:
+            best, best_score = frame, score
+    return best
+
+
 def video_thumbnail_bytes(path: Path, *, variant: str = "thumb") -> bytes | None:
     ffmpeg_bin = _resolve_ffmpeg()
     if not ffmpeg_bin:
@@ -289,24 +365,25 @@ def video_thumbnail_bytes(path: Path, *, variant: str = "thumb") -> bytes | None
     hwaccel = _video_thumb_hwaccel()
     with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
         output_path = Path(tmp.name)
-    try:
+
+    def grab(seek: str) -> bytes:
+        """One frame at ``seek``; software decode when hardware decode yields nothing."""
         data = _run_ffmpeg_frame(
-            path, output_path, seek="1", vf=vf, ffmpeg_bin=ffmpeg_bin, hwaccel=hwaccel
+            path, output_path, seek=seek, vf=vf, ffmpeg_bin=ffmpeg_bin, hwaccel=hwaccel
         )
         if not data and hwaccel:
             data = _run_ffmpeg_frame(
-                path, output_path, seek="1", vf=vf, ffmpeg_bin=ffmpeg_bin, hwaccel=()
+                path, output_path, seek=seek, vf=vf, ffmpeg_bin=ffmpeg_bin, hwaccel=()
             )
+        return data
+
+    try:
+        data = grab("1")
         if not data:
             # Clips shorter than 1s (e.g. Live Photos) produce 0 bytes at -ss 1.
-            data = _run_ffmpeg_frame(
-                path, output_path, seek="0", vf=vf, ffmpeg_bin=ffmpeg_bin, hwaccel=hwaccel
-            )
-            if not data and hwaccel:
-                data = _run_ffmpeg_frame(
-                    path, output_path, seek="0", vf=vf, ffmpeg_bin=ffmpeg_bin, hwaccel=()
-                )
+            data = grab("0")
         if data:
+            data = _lit_poster(path, data, grab)
             _clear_video_failure(fail_key)
             return data
         _record_video_failure(fail_key)
@@ -348,6 +425,7 @@ def thumbnail_cache_key(path: Path, *, variant: str) -> str:
             str(stat.st_mtime_ns),
             str(stat.st_size),
             variant,
+            *([VIDEO_POSTER_REVISION] if is_video(path) else []),
         ]
     )
     return hashlib.sha256(material.encode("utf-8", "surrogateescape")).hexdigest()

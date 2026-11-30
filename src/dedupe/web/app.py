@@ -3846,8 +3846,15 @@ def create_app(
 
     @app.post("/api/crop/apply-all")
     def api_crop_apply_all():
-        """Crop every file in the review that has no decision yet, recording each incrementally."""
+        """Crop every file in the review that has no decision yet, recording each incrementally.
+
+        ``media_filter: "images"`` leaves the videos undecided: a still is
+        rewritten in a moment, while every video is re-encoded.
+        """
         data = request.get_json(silent=True) or {}
+        media_filter = data.get("media_filter")
+        if media_filter not in (None, "images"):
+            return jsonify({"error": "media_filter must be \"images\" when given"}), 400
         with lock:
             group, refusal = begin_crop_work(data, allow_while_acting=False)
             if refusal:
@@ -3858,6 +3865,7 @@ def create_app(
                 if m.path not in decided
                 and not m.protected
                 and effective_crop(group, m) is not None
+                and (media_filter is None or m.media_type != MediaType.VIDEO)
             ]
             state["acting"] = True
             roots = list(state["result"].roots)
@@ -5279,7 +5287,7 @@ def create_app(
     @app.post("/api/action/undo")
     def api_action_undo():
         """Restore an executed trash, quarantine, or crop action from its receipt(s)."""
-        from ..receipts import ReceiptError
+        from ..receipts import ReceiptError, resolve_stored_receipt_path
 
         data = request.get_json(silent=True) or {}
         receipts = data.get("receipts") or []
@@ -5304,6 +5312,12 @@ def create_app(
             state["acting"] = True
 
         try:
+            # Only receipts Dedupe wrote are honoured. A receipt names the
+            # files a restore moves, so one read from an arbitrary path could
+            # send any file the user can write wherever its author chose.
+            receipts = [
+                str(resolve_stored_receipt_path(reference)) for reference in receipts
+            ]
             previews = [
                 undo_action(reference, dry_run=True, verify_hashes=dry_run)
                 for reference in receipts
