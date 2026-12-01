@@ -47,14 +47,16 @@ from typing import Any
 
 from .models import FileRecord, MediaType
 from .parallel import map_parallel
+from .screenshot_overlays import extend_phone_chrome, mask_runs
 from .similar_image import ensure_heif_registered
 
 # Bump when the detection rules change so cached verdicts are recomputed.
 # A user's dismissal under an earlier signature still stands.
-BORDER_SIGNATURE = "black-borders-v9"
+BORDER_SIGNATURE = "black-borders-v10"
 LEGACY_BORDER_SIGNATURES = frozenset(
     {"black-borders-v1", "black-borders-v2", "black-borders-v3", "black-borders-v4",
-     "black-borders-v5", "black-borders-v6", "black-borders-v7", "black-borders-v8"}
+     "black-borders-v5", "black-borders-v6", "black-borders-v7", "black-borders-v8",
+     "black-borders-v9"}
 )
 # Cached verdict for a file the user dismissed ("No crop needed").
 BORDER_DISMISSED = "dismissed"
@@ -72,7 +74,7 @@ BORDER_DISMISSED = "dismissed"
 # stamped with their own signature, bumped when their rules change.
 CROP_LEVELS = ("conservative", "balanced", "aggressive")
 DEFAULT_CROP_LEVEL = "balanced"
-BORDER_LEVELS_SIGNATURE = "crop-levels-v3"
+BORDER_LEVELS_SIGNATURE = "crop-levels-v4"
 
 
 def validate_crop_level(level: str | None) -> str:
@@ -1983,18 +1985,6 @@ def _measure_rows(window) -> _Rows:
     )
 
 
-def _runs_of(mask):
-    """``(starts, ends)`` of the runs of set columns in a row's mask."""
-    import numpy as np
-
-    edges = np.flatnonzero(mask[1:] != mask[:-1]) + 1
-    if mask[0]:
-        edges = np.concatenate(([0], edges))
-    if mask[-1]:
-        edges = np.concatenate((edges, [mask.size]))
-    return edges[0::2], edges[1::2]
-
-
 def _stretches(held, gap: int) -> Iterator[tuple[int, int]]:
     """``(start, end)`` of each run of held rows; runs fewer than ``gap`` apart merge."""
     count = len(held)
@@ -2044,7 +2034,7 @@ def _is_dynamic_island_bar(rows, start: int, end: int, inked) -> bool:
     for row in inked:
         if rows.longest[row] < 0.14 or rows.runs[row] < 3:
             continue
-        starts, ends = _runs_of(rows.far[row])
+        starts, ends = mask_runs(rows.far[row])
         if starts.size < 3:
             continue
         widths = ends - starts
@@ -2084,7 +2074,7 @@ def _is_centered_clock_bar(rows, start: int, end: int, inked, height: int) -> bo
     gutter_min = max(4, int(0.06 * columns))
     c_lo, c_hi = int(0.36 * columns), int(0.64 * columns)
     for row in inked[rows.glyph[inked]]:
-        starts, ends = _runs_of(rows.far[row])
+        starts, ends = mask_runs(rows.far[row])
         if starts.size < 4:
             continue
         in_center = (starts >= c_lo) & (ends <= c_hi)
@@ -2286,7 +2276,7 @@ def _is_dots(rows, start: int, end: int, height: int, scale: float) -> bool:
         return False
     columns = rows.far.shape[1]
     row = start + int(np.argmax(rows.ink[start:end]))  # the dots' equators
-    starts, ends = _runs_of(rows.far[row])
+    starts, ends = mask_runs(rows.far[row])
     marks = ends - starts >= 2  # not a stray pixel
     starts, ends = starts[marks], ends[marks]
     if starts.size < 2:
@@ -2369,7 +2359,7 @@ def _strip_end(rows, start: int, height: int, band, busy_min: int) -> int | None
                 level = drifted
                 distance = np.abs(line - level).max(axis=1)
         off = distance > CHROME_TOLERANCE
-        starts, ends = _runs_of(off)
+        starts, ends = mask_runs(off)
         widths = (ends - starts) / columns
         sized = (widths >= low) & (widths <= high)
         offs.append(off)
@@ -2403,7 +2393,7 @@ def _strip_end(rows, start: int, height: int, band, busy_min: int) -> int | None
     # The tiles stand in columns: the gaps between them run down the strip
     # (but for a row or two of compression ringing).
     banded = (~np.array([offs[row] for row in block])).sum(axis=0)
-    starts, ends = _runs_of(banded < 0.9 * block.size)
+    starts, ends = mask_runs(banded < 0.9 * block.size)
     widths = (ends - starts) / columns
     sized = (widths >= low) & (widths <= high)
     if int(sized.sum()) < CHROME_STRIP_TILES or widths[sized].sum() < 0.5 * widths.sum():
@@ -2428,7 +2418,7 @@ def _avatar_at(rows, start: int, end: int):
     on_band = np.abs(rows.medians[start:end] - band).max(axis=1) <= CHROME_TOLERANCE
     sides = np.zeros((2, end - start, 2))  # side, row, (first, last + 1) column
     for offset in np.flatnonzero(on_band):
-        starts, ends = _runs_of(rows.far[start + offset])
+        starts, ends = mask_runs(rows.far[start + offset])
         for side, near in enumerate((starts <= margin, ends >= columns - margin)):
             if near.any():
                 widest = np.flatnonzero(near)[int(np.argmax((ends - starts)[near]))]
@@ -2498,7 +2488,7 @@ def _has_words(rows, start: int, end: int, scale: float) -> bool:
     letter_width = max(2, int(columns * CHROME_LETTER_WIDTH))
     worded = 0
     for row in np.flatnonzero(rows.glyph[start:end]) + start:
-        starts, ends = _runs_of(rows.far[row])
+        starts, ends = mask_runs(rows.far[row])
         if starts.size < 4:
             continue
         letters = (ends - starts <= letter_width) & ((ends - starts) * scale <= 1.25 * (end - start))
@@ -2614,6 +2604,30 @@ def _one_paragraph(line: _Cluster, below: _Cluster) -> bool:
     return centred and not (line.content or below.content)
 
 
+def _is_status_privacy_dot(rows, start: int, end: int, height: int, scale: float) -> bool:
+    """A small green or orange dot above the system icons on a flat phone status bar."""
+    import numpy as np
+
+    if end > height * BAR_SPECK_ZONE:
+        return False
+    pixels = rows.pixels[start:end]
+    strong = np.abs(pixels - rows.medians[start:end, None, :]).max(axis=2) >= CHROME_CONTRAST
+    ys, xs = np.nonzero(strong)
+    if not xs.size:
+        return False
+    columns = pixels.shape[1]
+    diameter = (xs.max() - xs.min() + 1) * scale
+    tall = ys.max() - ys.min() + 1
+    if not (
+        xs.min() > 0.57 * columns and xs.max() < 0.98 * columns
+        and 0.006 * columns * scale <= diameter <= BAR_SPECK_FRACTION * columns * scale
+        and 0.65 * diameter <= tall <= 1.5 * diameter
+    ):
+        return False
+    red, green, blue = np.median(pixels[ys, xs], axis=0)
+    return bool(green > blue + 55 and (green > red + 45 or red > green + 45))
+
+
 def _edge_chrome(strip, height: int, edge: ChromeEdge, *, center_empty: bool,
                  certain: bool, width: int, require_picture: bool = False) -> int:
     """Rows of interface at the start of ``strip`` (rows ordered from the edge;
@@ -2673,6 +2687,7 @@ def _edge_chrome(strip, height: int, edge: ChromeEdge, *, center_empty: bool,
     position = 0  # the band holds from this row on
     clusters: list[_Cluster] = []
     first_kind = None
+    skipped_privacy_dot = False
     separators: list[int] = []  # rows where the background changes, after the first cluster
     switches: list[int] = []  # band changes the walk carried on through
     settled = 0  # clusters found before the latest band change
@@ -2780,7 +2795,15 @@ def _edge_chrome(strip, height: int, edge: ChromeEdge, *, center_empty: bool,
                     # A reply field's words, on a story viewer's black surround.
                     words=_is_dark(band) and _has_words(rows, start, end, scale),
                 )
-                if first_kind is None and _marks_a_dark_band(
+                if (
+                    first_kind is None and not skipped_privacy_dot and center_empty
+                    and _is_status_privacy_dot(rows, start, end, height, scale)
+                ):
+                    # The dot can precede the clock by a few rows. Only a
+                    # recognizable status bar after it may establish the cut.
+                    skipped_privacy_dot = True
+                    continue
+                if first_kind is None and not skipped_privacy_dot and _marks_a_dark_band(
                     rows, start, end, height, band, edge, scale=scale
                 ):
                     first_kind = "marks"
@@ -2918,6 +2941,8 @@ def detect_screenshot_chrome(image, *, certain: bool = True) -> tuple[int, int, 
     bottom = _edge_chrome(
         sample[::-1], height, CHROME_BOTTOM, center_empty=False, certain=certain, width=width
     )
+    if portrait:
+        top, bottom = extend_phone_chrome(flat_rgb, top, bottom, certain=certain)
     if height - top - bottom < height * MIN_CONTENT_FRACTION:
         top = bottom = 0
 
