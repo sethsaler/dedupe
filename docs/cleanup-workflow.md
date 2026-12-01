@@ -178,6 +178,18 @@ cached work** reruns the last scan configuration, reusing completed work and
 retrying uncached analysis. It is a full scan with cache reuse, not a retry limited
 to the displayed error list.
 
+If a completed crop scan reports `cannot identify image file`, check the path
+in **Scan quality**. Dedupe uses the filename extension to choose files to
+inspect, so a plain-text file named `sample.jpg` reaches the image decoder.
+That file gets no crop suggestion. You can still review the suggestions from
+files that decoded successfully.
+
+If the file should be a photo, restore a readable copy and retry the analysis.
+To leave it on disk and omit it from future scans, enter its path relative to
+the scan folder (for example, `imports/sample.jpg`) in **Scan settings → Exclude**.
+Choose **Check** to preview how many files the pattern matches, then start a new
+scan with the updated settings.
+
 Semantic analysis responds to cancellation while waiting for its helper. Stalled
 helper startup or requests time out, and completed embedding batches remain
 cached. Content-based reuse follows unchanged media through renames and moves.
