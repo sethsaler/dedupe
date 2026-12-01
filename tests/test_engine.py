@@ -271,6 +271,57 @@ def test_exact_stage_runs_before_similarity_and_dedups_exact_siblings(
     }
 
 
+def test_rescan_refreshes_crop_levels_on_exact_copies_and_keeps_dismissals(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from contextlib import closing
+
+    from dedupe import borders
+    from dedupe.cache import HashCache
+
+    original = tmp_path / "a.jpg"
+    _save(original, (30, 60, 90))
+    for name in ("b.jpg", "c.jpg", "d.jpg"):
+        (tmp_path / name).write_bytes(original.read_bytes())
+    scan_options = {
+        "cache_path": tmp_path / "cache.sqlite3", "similar": False,
+        "find_low_resolution": False, "random_review_count": 0,
+    }
+    previous = run_scan([tmp_path], **scan_options)
+    dismissed = next(g.suggested_keep for g in previous.groups if g.kind == GroupKind.EXACT)
+    previously_clean = next(r.path for r in previous.files if r.path != dismissed)
+    old_box = borders.CropBox(0, 2, 48, 47, 48, 48)
+    for record in previous.files:
+        record.border_signature = "black-borders-v1"
+        record.border_levels_signature = "old-levels"
+        record.border_crop = "" if record.path == previously_clean else old_box.encode()
+        if record.path == dismissed:
+            record.border_crop = borders.BORDER_DISMISSED
+        record.border_crop_conservative = record.border_crop_aggressive = old_box.encode()
+    with closing(HashCache(scan_options["cache_path"])) as cache:
+        cache.store_all(previous.files)
+
+    new_box = borders.CropBox(0, 5, 48, 40, 48, 48, chrome=("top", "bottom"))
+    measured = []
+
+    def measure(path, **kwargs):
+        measured.append(path)
+        return dict.fromkeys(borders.CROP_LEVELS, new_box)
+
+    monkeypatch.setattr(borders, "detect_crop_levels", measure)
+    for _ in range(2):
+        result = run_scan([tmp_path], find_black_borders=True, **scan_options)
+        crop_group = next(g for g in result.groups if g.kind == GroupKind.CROP)
+        assert {m.path for m in crop_group.members} == {r.path for r in result.files} - {dismissed}
+        for record in result.files:
+            if record.path == dismissed:
+                assert record.border_crop == borders.BORDER_DISMISSED
+            else:
+                for level in borders.CROP_LEVELS:
+                    assert borders.suggested_crop(record, level) == new_box
+        assert len(measured) == 1
+
+
 def test_person_detection_overlaps_similarity_hashing(
     tmp_path: Path, monkeypatch
 ) -> None:

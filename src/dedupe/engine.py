@@ -10,7 +10,13 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import replace
 from pathlib import Path
 
-from .borders import analyze_borders, is_croppable, validate_crop_level
+from .borders import (
+    BORDER_DISMISSED,
+    _needs_border_measure,
+    analyze_borders,
+    is_croppable,
+    validate_crop_level,
+)
 from .cache import DistinctReviews, HashCache, share_exact_sibling_analysis
 from .decider import DeciderJudge
 from .exact import (
@@ -45,6 +51,7 @@ from .jobs import file_identity
 from .keep_decisions import kept_paths
 from .models import (
     DuplicateGroup,
+    FileRecord,
     GroupKind,
     MediaType,
     ScanDiagnostics,
@@ -1136,8 +1143,8 @@ def run_scan(
                     )
 
                 work_records = (
-                    [r for r in border_records if r.path not in border_non_rep_paths]
-                    if border_non_rep_paths
+                    [r for r in border_records if r.path not in border_representatives]
+                    if border_representatives
                     else border_records
                 )
                 stage_errors["black_borders"] = analyze_borders(
@@ -1147,7 +1154,19 @@ def run_scan(
                     progress=border_progress,
                     cancelled=is_cancelled,
                 )
-                if border_non_rep_paths:
+                if border_representatives:
+                    # General sibling sharing fills empty fields. A detector upgrade
+                    # also needs to replace previously measured boxes and clean verdicts.
+                    for record in border_records:
+                        rep = border_representatives.get(record.path)
+                        if rep is None or _needs_border_measure(rep, crop_aggressiveness):
+                            continue
+                        if _needs_border_measure(record, crop_aggressiveness):
+                            record.border_crop = rep.border_crop
+                            record.border_signature = rep.border_signature
+                            record.border_crop_conservative = rep.border_crop_conservative
+                            record.border_crop_aggressive = rep.border_crop_aggressive
+                            record.border_levels_signature = rep.border_levels_signature
                     share_exact_sibling_analysis(border_records)
                 crop_pool = (
                     [r for r in border_records if not r.protected]
@@ -1845,7 +1864,7 @@ def run_scan(
         # Build representative maps for exact-identical siblings so borders and
         # perceptual hashing only decode one representative per exact cluster.
         records_by_path = {r.path: r for r in records}
-        border_non_rep_paths: set[str] = set()
+        border_representatives: dict[str, FileRecord] = {}
         media_rep_to_siblings: dict[str, list] = {}
         media_non_rep_paths: set[str] = set()
         if arrival_paths is None:
@@ -1885,11 +1904,13 @@ def run_scan(
                         key=lambda r: (not r.protected, -r.keeper_preference, r.path),
                     )
                 siblings = [r for r in bucket if r is not rep]
-                croppable_bucket = [r for r in bucket if is_croppable(r)]
+                croppable_bucket = [
+                    r for r in bucket if is_croppable(r) and r.border_crop != BORDER_DISMISSED
+                ]
                 if len(croppable_bucket) >= 2:
-                    border_rep = rep if is_croppable(rep) else croppable_bucket[0]
-                    border_non_rep_paths.update(
-                        r.path for r in croppable_bucket if r is not border_rep
+                    border_rep = rep if rep in croppable_bucket else croppable_bucket[0]
+                    border_representatives.update(
+                        (r.path, border_rep) for r in croppable_bucket if r is not border_rep
                     )
                 if run_exact and not any(r.path in distinct_involved for r in bucket):
                     media_rep_to_siblings[rep.path] = siblings

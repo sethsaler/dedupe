@@ -1100,7 +1100,7 @@ def test_camera_photos_are_never_treated_as_screenshots(tmp_path: Path) -> None:
     assert detect_black_borders(path) is None
 
 
-def test_status_bar_drawn_over_a_photo_is_left_alone(tmp_path: Path) -> None:
+def test_plain_blocks_over_a_photo_are_insufficient_status_bar_evidence(tmp_path: Path) -> None:
     from PIL import ImageDraw
 
     image = Image.fromarray(_picture(1170, 2532, seed=3))
@@ -1109,6 +1109,22 @@ def test_status_bar_drawn_over_a_photo_is_left_alone(tmp_path: Path) -> None:
     image.save(path)
     box = detect_black_borders(path)
     assert box is None or "top" not in box.chrome
+
+
+@pytest.mark.parametrize("colour", [(255, 149, 0), (66, 205, 83)])
+def test_privacy_dot_above_status_bar_does_not_hide_the_photo_boundary(colour) -> None:
+    from PIL import ImageDraw
+
+    width, height = 750, 1624
+    image = Image.new("RGB", (width, height), "white")
+    image.paste(Image.fromarray(_picture(width, height - 100)), (0, 100))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((615, 10, 626, 21), fill=colour)
+    # A dot over a photo is insufficient evidence. The aligned system glyphs
+    # below it identify the otherwise interrupted band.
+    assert borders.detect_screenshot_chrome(image)[0] == 0
+    _status_glyphs(draw, width, 40, 63, (16, 16, 16))
+    assert borders.detect_screenshot_chrome(image)[0] == 100
 
 
 def test_ios_screenshot_tag_counts_as_evidence(tmp_path: Path) -> None:
