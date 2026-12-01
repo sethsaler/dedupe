@@ -604,7 +604,7 @@ def scan_done_summary(result: ScanResult, scan_kwargs: dict) -> str:
     if scan_kwargs.get("count_faces"):
         parts.append(f"{result.faces_files} with faces")
     if scan_kwargs.get("find_black_borders"):
-        parts.append(f"{result.crop_files} to crop")
+        parts.append(f"{result.pending_crop_count()} to crop")
     return ", ".join(parts) or f"{len(result.files)} files"
 
 
@@ -1000,6 +1000,12 @@ def create_app(
             raise ValueError("Waiting for missing folder: " + ", ".join(missing))
         return identities
 
+    def _verify_monitor_roots(identities: dict) -> None:
+        now = _monitor_root_identities(identities)
+        for root, identity in identities.items():
+            if now[root] != identity:
+                raise ValueError(f"Monitored path was replaced: {root}")
+
     def _stop_job_monitor(job_id: str) -> None:
         with monitor_control_lock:
             checks = monitor_checks.pop(job_id, None)
@@ -1018,6 +1024,18 @@ def create_app(
             if previous and previous.timer:
                 previous.timer.cancel()
             checks = monitor_checks[job_id] = _MonitorChecks()
+            saved = peek_review_session(
+                jobs.session_path(job_id),
+                include_legacy_crop_count=bool(job["settings"].get("find_black_borders")),
+            )
+            with lock:
+                result = state["result"]
+                count = (
+                    result.pending_crop_count(state["deleted_files"])
+                    if result is not None and result.job_id == job_id
+                    else saved.pending_crop_count or 0
+                )
+                _set_monitor_runtime(job_id, pending_crop_count=count)
             watched = monitor_service.start(job_id, _monitor_roots(job), job.get("settings") or {})
             _set_monitor_runtime(job_id, active=True, pending=True, error=None, watched=watched)
             # Watchers only see future events. One incremental pass catches files
@@ -1507,6 +1525,10 @@ def create_app(
                 1 for group in result.groups if group.kind == GroupKind.SETS
             )
             state["selected_count"] = len(effective_selected_paths(result.groups))
+            if result.job_id in state["monitors"]:
+                _set_monitor_runtime(
+                    result.job_id, pending_crop_count=result.pending_crop_count(state["deleted_files"])
+                )
         else:
             state["sets_groups"] = 0
             state["selected_count"] = 0
@@ -1623,6 +1645,7 @@ def create_app(
             job["monitor_watched"] = runtime.get("watched", [])
             job["monitor_last_event_at"] = runtime.get("last_event_at")
             job["monitor_last_scan_at"] = runtime.get("last_scan_at")
+            job["pending_crop_count"] = runtime.get("pending_crop_count", 0)
         return jsonify({"jobs": saved_jobs})
 
     @app.post("/api/jobs")
@@ -1785,6 +1808,7 @@ def create_app(
             "acting": state["acting"],
             "progress": prog.to_dict(),
             "has_result": result is not None,
+            "result_job_id": result.job_id if result is not None else None,
             "web_api_version": WEB_API_VERSION,
             "groups_version": state["groups_version"],
             "scan_id": state["scan_id"],
@@ -2001,13 +2025,27 @@ def create_app(
 
         try:
             try:
+                job_id = data.get("job_id")
                 source = (
-                    jobs.session_path(data["job_id"])
-                    if data.get("job_id") is not None
+                    jobs.session_path(job_id)
+                    if job_id is not None
                     else review_session_path
                 )
-                report = load_review_session(source)
-            except ValueError as exc:
+                monitored_roots = None
+                with lock:
+                    monitored_ids = set(state["monitors"])
+                if job_id is None and monitored_ids:
+                    job_id = peek_review_session(source).job_id
+                if job_id in monitored_ids:
+                    with jobs_io_lock:
+                        job = jobs.get_metadata(job_id)
+                    monitored_roots = _monitor_root_identities(_monitor_roots(job))
+                    # A disconnected drive can make every card look stale.
+                    # Defer pruning until the same roots are confirmed again.
+                    report = load_review_session(source, persist_pruning=False)
+                else:
+                    report = load_review_session(source)
+            except (OSError, ValueError) as exc:
                 return jsonify({"error": str(exc)}), 400
 
             if report.result is None:
@@ -2021,10 +2059,20 @@ def create_app(
             drop_marked_distinct_groups(report.result, app.config["DEDUPE_CACHE_PATH"])
             ensure_all_files_groups(report.result)
             refreshed = refresh_crop_groups(report.result)
-            remember_border_verdicts(refreshed)
             report.result.recompute_stats()
             report.group_count = len(report.result.groups)
             report.file_count = len(report.result.files)
+            if monitored_roots is not None:
+                try:
+                    _verify_monitor_roots(monitored_roots)
+                    if report.pruning_changed or refreshed:
+                        saved = save_review_session(
+                            report.result, source, report.deleted_files, job_name=report.job_name
+                        )
+                        report.saved_at = saved["saved_at"]
+                except (OSError, ValueError) as exc:
+                    return jsonify({"error": str(exc)}), 400
+            remember_border_verdicts(refreshed)
 
             with lock:
                 state["review_session"] = report
@@ -2602,7 +2650,9 @@ def create_app(
                     and bool(data.get("decider", False)),
                     "find_no_humans": bool(data.get("find_no_humans", False)),
                     "count_faces": bool(data.get("count_faces", False)),
-                    "find_black_borders": bool(data.get("find_black_borders", False)),
+                    "find_black_borders": (
+                        monitor_activation is not None or bool(data.get("find_black_borders"))
+                    ),
                     "crop_aggressiveness": crop_aggressiveness,
                     "find_low_resolution": bool(data.get("find_low_resolution", True)),
                     "low_resolution_images": bool(data.get("low_resolution_images", True)),
@@ -2718,12 +2768,7 @@ def create_app(
                     # its new baseline is durable; otherwise a follow-up arrival
                     # check or folder monitor can race ahead with a stale baseline.
                     if monitor_roots is not None:
-                        now = _monitor_root_identities(monitor_roots)
-                        for root, identity in monitor_roots.items():
-                            if now[root] != identity:
-                                raise ValueError(
-                                    f"Monitored path was replaced during the scan: {root}"
-                                )
+                        _verify_monitor_roots(monitor_roots)
                     try:
                         with jobs_io_lock:
                             jobs.finish_scan(result)

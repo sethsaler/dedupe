@@ -769,6 +769,7 @@
 .monitor-jobs-list { list-style: none; padding: 0; margin: 4px 0; }
 .monitor-jobs-list li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -776,6 +777,7 @@
   border-bottom: 1px solid var(--lt-sleeve);
   overflow-wrap: anywhere;
 }
+.monitor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .protected-setup .field-row { padding-top: 12px; }
 .history-panel { padding: 20px; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

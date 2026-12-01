@@ -12,6 +12,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .grouping import consolidate_crop_groups, retained_match_details
 from .models import FileRecord, GroupKind, ReviewPolicy, ScanResult
 from .review_session import default_review_session_path, save_review_session
 
@@ -67,7 +68,8 @@ class JobStore:
     def baseline_path(self, job_id: str) -> Path:
         return self._path(job_id).with_suffix(".baseline.json")
 
-    def _read_metadata(self, job_id: str) -> dict:
+    def get_metadata(self, job_id: str) -> dict:
+        """Read a job's settings and status without loading its inventory baseline."""
         path = self._path(job_id)
         if path.stat().st_size > _MAX_JOB_META_BYTES:
             raise ValueError("cleanup job is too large")
@@ -90,7 +92,7 @@ class JobStore:
         return baseline
 
     def get(self, job_id: str) -> dict:
-        data = self._read_metadata(job_id)
+        data = self.get_metadata(job_id)
         baseline = self._read_baseline(job_id)
         if baseline is not None:
             data["baseline"] = baseline
@@ -102,7 +104,7 @@ class JobStore:
             if not _JOB_ID_RE.fullmatch(path.stem):
                 continue
             try:
-                data = self._read_metadata(path.stem)
+                data = self.get_metadata(path.stem)
                 jobs.append({key: value for key, value in data.items() if key != "baseline"})
             except (OSError, ValueError, TypeError):
                 continue
@@ -128,7 +130,7 @@ class JobStore:
             raise ValueError("Give the job a name of 1–100 characters")
         if not isinstance(settings, dict) or len(json.dumps(settings)) > 64 * 1024:
             raise ValueError("invalid cleanup settings")
-        previous = self._read_metadata(job_id) if job_id is not None else {}
+        previous = self.get_metadata(job_id) if job_id is not None else {}
         # These belong to a request, not to a reusable job definition.
         settings = {key: value for key, value in settings.items()
                     if key not in {"job_id", "new_only", "scan_id", "retry"}}
@@ -152,7 +154,7 @@ class JobStore:
         return {key: value for key, value in data.items() if key != "baseline"}
 
     def set_monitor(self, job_id: str, enabled: bool) -> dict:
-        data = self._read_metadata(job_id)
+        data = self.get_metadata(job_id)
         if enabled and self._read_baseline(job_id) is None:
             raise ValueError("Run this saved job once before monitoring it")
         data["monitor"] = bool(enabled)
@@ -162,13 +164,13 @@ class JobStore:
 
     def save_review(self, result: ScanResult, deleted_files: dict | None = None) -> None:
         if result.job_id:
-            self._read_metadata(result.job_id)
+            self.get_metadata(result.job_id)
             save_review_session(result, self.session_path(result.job_id), deleted_files)
 
     def finish_scan(self, result: ScanResult) -> None:
         if not result.job_id:
             return
-        data = self._read_metadata(result.job_id)
+        data = self.get_metadata(result.job_id)
         data.pop("baseline", None)
         failed_paths = _failed_scan_paths(result)
         baseline = {
@@ -380,11 +382,9 @@ def _merge_cluster_components(entries: list[tuple[object, bool]], records: dict[
     return merged_groups
 
 
-def _merge_match_metadata(target, source, arrivals: set[str]) -> None:
+def _merge_match_metadata(target, source, unchanged_paths: set[str]) -> None:
     """Carry saved per-member analysis metadata that the fresh group lacks."""
-    for key, value in source.match_details.items():
-        if key == "adjusted_crops" and isinstance(value, dict):
-            value = {path: box for path, box in value.items() if path not in arrivals}
+    for key, value in retained_match_details(source, unchanged_paths).items():
         existing = target.match_details.get(key)
         if isinstance(existing, dict) and isinstance(value, dict):
             merged = copy.deepcopy(value)
@@ -398,16 +398,24 @@ def _merge_match_metadata(target, source, arrivals: set[str]) -> None:
             target_mapping.setdefault(key, value)
 
 
-def _restored_original_paths(group, records: dict) -> set[str]:
-    """Paths whose current file is exactly the object an undo restored."""
+def _confirmed_edit_paths(group, records: dict) -> set[str]:
+    """Files the review already knows were changed by a crop or an undo."""
     restored = group.match_details.get("restored_originals") or {}
     if not isinstance(restored, dict):
-        return set()
-    return {
+        restored = {}
+    known = {
         path
         for path, identity in restored.items()
         if path in records and file_identity(records[path]) == identity
     }
+    cropped = group.match_details.get("cropped") or {}
+    if cropped:
+        known.update(
+            member.path for member in group.members
+            if member.path in cropped and member.path in records
+            and file_identity(member) == file_identity(records[member.path])
+        )
+    return known
 
 
 def merge_new_arrival_review(result: ScanResult, previous: ScanResult | None, baseline: dict) -> None:
@@ -440,14 +448,12 @@ def merge_new_arrival_review(result: ScanResult, previous: ScanResult | None, ba
     for old in previous.groups:
         if old.kind in (GroupKind.ALL_FILES, GroupKind.EXACT, GroupKind.SIMILAR):
             continue
-        target = next((group for group in groups if group.kind == old.kind), None)
-        target_paths = {
-            member.path for group in groups if group.kind == old.kind
-            for member in group.members
-        }
-        restored_unchanged = _restored_original_paths(old, records)
-        effective_arrivals = arrivals - restored_unchanged
-        preserved = []
+        same_stream = [
+            group for group in groups if group.kind == old.kind and group.root == old.root
+        ]
+        target = same_stream[0] if same_stream else None
+        target_paths = {member.path for group in same_stream for member in group.members}
+        effective_arrivals = arrivals - _confirmed_edit_paths(old, records)
         unchanged_preserved = []
         carried = []
         seen = set()
@@ -461,7 +467,6 @@ def merge_new_arrival_review(result: ScanResult, previous: ScanResult | None, ba
                 continue
             seen.add(member.path)
             kept_member = records[member.path] if member.path in effective_arrivals else member
-            preserved.append(kept_member)
             if member.path not in effective_arrivals:
                 unchanged_preserved.append(kept_member)
             if member.path not in target_member_paths:
@@ -486,10 +491,11 @@ def merge_new_arrival_review(result: ScanResult, previous: ScanResult | None, ba
             target.reviewed_paths = sorted(
                 set(target.reviewed_paths) | (set(old.reviewed_paths) & unchanged_preserved_paths)
             )
-            _merge_match_metadata(target, old, effective_arrivals)
+            _merge_match_metadata(target, old, unchanged_preserved_paths)
         else:
             kept = copy.deepcopy(old)
             kept.members = carried
+            kept.match_details = retained_match_details(kept, unchanged_preserved_paths)
             kept.selected_for_removal = [
                 path for path in old.selected_for_removal if path in carried_paths
             ]
@@ -498,5 +504,6 @@ def merge_new_arrival_review(result: ScanResult, previous: ScanResult | None, ba
             ]
             groups.append(kept)
 
+    consolidate_crop_groups(groups)
     result.groups = groups
     result.recompute_stats()

@@ -134,9 +134,9 @@ function deletedSet(g) {
   return new Set(g?.deleted_paths || []);
 }
 
-function pendingMembers(g) {
+function pendingMembers(g, members = g?.members || []) {
   const deleted = deletedSet(g);
-  return (g?.members || []).filter(
+  return members.filter(
     (member) => (member.crop_state || "pending") === "pending" && !member.protected && !deleted.has(member.path),
   );
 }
@@ -1185,11 +1185,8 @@ function hasScreenshotProvenance(member) {
 function filterCropMembers(g, members) {
   const filters = activeMemberFilters();
   if (filters.anyActive) members = members.filter((m) => memberMatchesSidebarFilters(m, filters));
-  const deleted = deletedSet(g);
   if (activeCropFilter === "pending") {
-    return members.filter(
-      (m) => (m.crop_state || "pending") === "pending" && !deleted.has(m.path),
-    );
+    return pendingMembers(g, members);
   }
   if (activeCropFilter === "images") {
     return members.filter((m) => m.media_type === "image" || m.media_type === "gif");
@@ -1201,6 +1198,7 @@ function filterCropMembers(g, members) {
     return members.filter((m) => hasScreenshotProvenance(m));
   }
   if (activeCropFilter === "clear_bars") {
+    const deleted = deletedSet(g);
     return members.filter(
       (m) => (m.crop_state || "pending") === "pending"
         && !deleted.has(m.path)
@@ -1994,16 +1992,17 @@ async function recheckCropDuplicates() {
 
 $("btnRecheckCropDups")?.addEventListener("click", recheckCropDuplicates);
 
-$("cropFilters")?.addEventListener("click", (event) => {
-  const chip = event.target.closest(".crop-filter-chip");
-  if (!chip) return;
-  const nextFilter = chip.dataset.cropFilter;
-  if (!nextFilter || nextFilter === activeCropFilter) return;
+function setCropFilter(nextFilter) {
   activeCropFilter = nextFilter;
   cropPage = 0;
   state.memberFocus = 0;
   const g = currentGroup();
   if (g?.kind === "crop") renderCropReview(g);
+}
+
+$("cropFilters")?.addEventListener("click", (event) => {
+  const nextFilter = event.target.closest(".crop-filter-chip")?.dataset.cropFilter;
+  if (nextFilter && nextFilter !== activeCropFilter) setCropFilter(nextFilter);
 });
 
 for (const id of ["memberPagination", "memberPaginationBottom"]) {
@@ -2116,7 +2115,7 @@ function handleCropKey(event) {
 export {
   CROP_HANDLES, CROP_LEVELS, applyCrop, bindZone, chooseCropLevel, clearPendingAdjustments,
   commitZone, coversFrame, cropWarnings, deriveBox, effectiveBox, evidenceFor, formatAspectRatio,
-  handleCropKey, levelSwitchHtml, nudgedBox, placeInFrame, queueZone, renderCropReview,
-  resetCropZone, sameEdges, skipCrop, snapEdges, syncCardZone, trashCropMember, updateCropMeta,
-  zoneBox,
+  handleCropKey, levelSwitchHtml, nudgedBox, pendingMembers, placeInFrame, queueZone,
+  renderCropReview, resetCropZone, sameEdges, setCropFilter, skipCrop, snapEdges,
+  syncCardZone, trashCropMember, updateCropMeta, zoneBox,
 };

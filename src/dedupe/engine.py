@@ -30,6 +30,7 @@ from .grouping import (
     build_one_group,
     build_random_review_groups,
     build_set_group,
+    consolidate_crop_groups,
     pick_suggested_keep,
 )
 from .human_detection import (
@@ -2479,6 +2480,9 @@ def run_scans_parallel(
     seen_inodes: set[tuple[int, int]] = set()
     seen_groups: set[str] = set()
     group_roots: dict[str, str] = {}
+    root_set = set(resolved_roots)
+    overlapping_roots = any(not root_set.isdisjoint(root.parents) for root in resolved_roots)
+    delayed_crops: list[DuplicateGroup] = []
     stream_errors: list[str] = []
 
     def emit_aggregate(*, force: bool = False) -> None:
@@ -2538,6 +2542,9 @@ def run_scans_parallel(
             fresh: list[DuplicateGroup] = []
             with lock:
                 for group in batch:
+                    if overlapping_roots and group.kind == GroupKind.CROP:
+                        # Assign each file once when all overlapping streams have reported.
+                        continue
                     if group.id in group_roots:
                         group.root = group_roots[group.id]
                         continue
@@ -2643,6 +2650,10 @@ def run_scans_parallel(
                             seen_inodes.add(inode_key)
                         all_files.append(record)
                     for group in sub.groups:
+                        if overlapping_roots and group.kind == GroupKind.CROP:
+                            group.root = str(root)
+                            delayed_crops.append(group)
+                            continue
                         if group.id not in seen_groups:
                             seen_groups.add(group.id)
                             group.root = group_roots.get(group.id, str(root))
@@ -2663,7 +2674,8 @@ def run_scans_parallel(
     else:
         independent_pool = all_files
 
-    review_groups: list[DuplicateGroup] = []
+    consolidate_crop_groups(delayed_crops)
+    review_groups = delayed_crops
     if find_low_resolution and independent_pool:
         low_resolution_bounds = _low_resolution_bounds(
             default_max_pixels=low_resolution_max_pixels,

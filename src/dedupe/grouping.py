@@ -570,6 +570,64 @@ def build_crop_groups(
     return groups
 
 
+_CROP_PER_FILE_DETAILS = (
+    "adjusted_crops", "chosen_crop_levels", "cropped", "restored_originals", "skip_annotations",
+)
+
+
+def retained_match_details(group: DuplicateGroup, paths: set[str]) -> dict:
+    """Keep crop decisions and undo entries only for the retained versions of files."""
+    if group.kind != GroupKind.CROP:
+        return group.match_details
+    return {
+        key: {path: entry for path, entry in value.items() if path in paths}
+        if key in _CROP_PER_FILE_DETAILS and isinstance(value, dict) else value
+        for key, value in group.match_details.items()
+    }
+
+
+def consolidate_crop_groups(groups: list[DuplicateGroup]) -> bool:
+    """Give each crop to its most specific stream, carrying decisions from older reviews."""
+    crops = sorted(
+        (g for g in groups if g.kind == GroupKind.CROP),
+        key=lambda g: (-len(Path(g.root or "").parts), g.root or "", g.id),
+    )
+    if len(crops) < 2:
+        return False
+    owners: dict[str, DuplicateGroup] = {}
+    reviewed = {id(group): set(group.reviewed_paths) for group in crops}
+    changed = False
+    for group in crops:
+        retained = []
+        for member in group.members:
+            path = member.path
+            owner = owners.setdefault(path, group)
+            if owner is group:
+                retained.append(member)
+                continue
+            # A skip in either stream is a decision about the file. An applied
+            # crop carries its Undo entry and takes precedence over a skip.
+            if path in reviewed[id(group)]:
+                reviewed[id(owner)].add(path)
+            for key in _CROP_PER_FILE_DETAILS:
+                entries = group.match_details.get(key) or {}
+                if path in entries:
+                    owner.match_details.setdefault(key, {}).setdefault(path, entries[path])
+        if len(retained) != len(group.members):
+            changed = True
+            group.members = retained
+            group.media_type = dominant_media_type(retained)
+            paths = {member.path for member in retained}
+            reviewed[id(group)].intersection_update(paths)
+            group.selected_for_removal = [p for p in group.selected_for_removal if p in paths]
+            group.match_details = retained_match_details(group, paths)
+    if changed:
+        for group in crops:
+            group.reviewed_paths = sorted(reviewed[id(group)])
+        groups[:] = [g for g in groups if g.kind != GroupKind.CROP or g.members]
+    return changed
+
+
 def build_all_files_groups(
     members: list[FileRecord],
     roots: list[str | Path],
@@ -658,6 +716,7 @@ def refresh_crop_groups(result: ScanResult, *, workers: int = 4) -> list[FileRec
     """
     from .borders import CropBox, _needs_border_measure, analyze_borders, suggested_crop
 
+    consolidate_crop_groups(result.groups)
     measured: list[FileRecord] = []
     kept_groups = []
     for group in result.groups:

@@ -133,8 +133,12 @@ candidates. It requires an initial completed scan. **Monitor folders** uses the
 same incremental scan automatically while Dedupe is open: events in scan and
 protected folders are debounced with a bounded batch delay, overlapping folders
 share recursive watchers, and changes that arrive during a scan or file action
-wait for it to finish. Open **Monitoring** in the top bar to see each job’s
-status and last check. In the Mac app, you can close the window while a monitor
+wait for it to finish. Monitoring also checks new or changed images and videos
+for removable borders, even for jobs saved with **Find duplicates quickly**.
+The **Monitoring** button shows how many crops are waiting. Open it and choose
+the job’s crop count (for example, **Review 3 crops**) to inspect the suggestions
+before applying them.
+In the Mac app, you can close the window while a monitor
 is enabled and reopen it from the Dock. Quitting stops monitoring until you
 launch Dedupe again. Changed job settings require another full scan before
 checking arrivals or monitoring.

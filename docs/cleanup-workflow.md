@@ -91,10 +91,20 @@ it returns, even if more changes arrive during that check. Jobs that select
 individual files respond to those files without scanning for changes to their
 siblings.
 
-The **Monitoring** button in the top bar shows how many jobs are enabled and
-flags issues, including a missing folder. Open it to see each job’s status,
-last check, and **Stop** button. You can stop a job there while editing another
-job’s setup. When an automatic scan finds arrivals, its results open in the
+Automatic checks also look for removable borders on new or changed images and
+videos, using the job’s crop aggressiveness (balanced by default). This works
+for jobs saved with **Find duplicates quickly**. Protected library files stay
+out of the crop queue. To find borders on files already in the job’s baseline,
+use the **Find images & videos to crop** scan goal.
+
+The **Monitoring** button in the top bar shows enabled jobs, pending crops,
+and issues such as a missing folder. Open it to see each job’s status and last
+check. Choose the button showing the job’s pending crops, such as **Review 3 crops**,
+to open its suggestions.
+Applying or skipping a crop updates the count. If you delete a pending file
+outside Dedupe, it can stay in the saved review until the next arrival scan or
+until you resume the job from disk. You can stop a job there while editing
+another job’s setup. When an automatic scan finds arrivals, its results open in the
 shared review window. Select a different saved job and choose **Resume review**
 to go back to that job’s review.
 

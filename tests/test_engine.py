@@ -495,6 +495,29 @@ def test_parallel_overlapping_roots_do_not_repeat_files_or_groups(tmp_path, nest
     assert {g.id: g.root for g in streamed} == {g.id: g.root for g in result.groups}
 
 
+@pytest.mark.parametrize("parent_crop", [False, True])
+def test_parallel_crop_review_gives_each_path_to_its_deepest_stream(tmp_path, parent_crop):
+    child = tmp_path / "child"
+    child.mkdir()
+    paths = [child / "child.png"]
+    if parent_crop:
+        paths.append(tmp_path / "parent.png")
+    for path in paths:
+        framed = Image.new("RGB", (320, 240))
+        framed.paste(Image.effect_noise((320, 180), 25).convert("RGB"), (0, 30))
+        framed.save(path)
+    streamed = []
+    result = run_scans_parallel(
+        [tmp_path, child], exact=False, similar=False, find_black_borders=True, use_cache=False,
+        baseline={}, new_only=True, find_low_resolution=False, random_review_count=0,
+        on_groups=streamed.extend,
+    )
+    for groups in (streamed, result.groups):
+        ownership = [(g.root, m.path) for g in groups if g.kind == GroupKind.CROP for m in g.members]
+        assert sorted(ownership) == sorted((str(path.parent), str(path)) for path in paths)
+    assert result.crop_files == result.pending_crop_count() == len(paths)
+
+
 def test_parallel_streams_report_per_stream_and_aggregate_progress(
     tmp_path: Path,
 ) -> None:

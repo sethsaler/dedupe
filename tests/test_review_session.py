@@ -8,13 +8,14 @@ from dataclasses import replace
 from pathlib import Path
 
 from dedupe.grouping import build_groups
-from dedupe.models import DuplicateGroup, FileRecord, MediaType, ScanResult
+from dedupe.models import DuplicateGroup, FileRecord, GroupKind, MediaType, ScanResult
 from dedupe.review_session import (
     MAX_PRUNE_SAMPLES,
     PRUNE_REASON_LABELS,
     REVIEW_SESSION_VERSION,
     discard_review_session,
     load_review_session,
+    peek_review_session,
     save_review_session,
 )
 
@@ -58,6 +59,61 @@ def test_review_session_round_trip_is_private(tmp_path: Path) -> None:
     assert loaded.result.groups[0].selected_for_removal == result.groups[0].selected_for_removal
     assert stat.S_IMODE(session_path.stat().st_mode) == 0o600
     assert stat.S_IMODE(session_path.parent.stat().st_mode) == 0o700
+
+
+def test_peek_counts_pending_crops_in_current_and_older_reviews(tmp_path, monkeypatch):
+    result = _result(tmp_path)
+    sample = result.files[0]
+    pending, skipped, cropped, protected, deleted = (
+        replace(sample, path=str(tmp_path / name), protected=name == "protected.png")
+        for name in ("pending.png", "skipped.png", "cropped.png", "protected.png", "deleted.png")
+    )
+    crop = DuplicateGroup(
+        id="crop", kind=GroupKind.CROP, media_type=MediaType.IMAGE,
+        members=[pending, skipped, cropped, protected, deleted],
+        reviewed_paths=[skipped.path], match_details={"cropped": {cropped.path: {"box": "saved"}}},
+    )
+    result.groups = [crop, replace(crop, id="overlapping-root")]
+    session = tmp_path / "review.json"
+    save_review_session(result, session, {deleted.path: "Trash"})
+    monkeypatch.setattr("dedupe.review_session.FAST_FULL_PEEK_MAX_BYTES", 64)
+    assert peek_review_session(session).pending_crop_count == 1
+    envelope = json.loads(session.read_bytes())
+    del envelope["pending_crop_count"]
+    session.write_text(json.dumps(envelope))
+    assert peek_review_session(session, include_legacy_crop_count=True).pending_crop_count == 1
+
+
+def test_overlapping_saved_crop_cards_carry_decisions_to_one_stream(tmp_path):
+    child = tmp_path / "child"
+    child.mkdir()
+    result = _result(child)
+    cropped, skipped = (r.path for r in result.files)
+    crop_entry = {"box": "4,4,100,100,104,104", "original": "/trash/backup.png"}
+    parent_card = DuplicateGroup(
+        id="parent", kind=GroupKind.CROP, root=str(tmp_path), members=result.files,
+        media_type=MediaType.IMAGE, reviewed_paths=[cropped, skipped], match_details={
+            "cropped": {cropped: crop_entry}, "skip_annotations": {skipped: {"reason": "keep"}},
+            "adjusted_crops": {skipped: "4,4,100,100,104,104"},
+            "chosen_crop_levels": {skipped: "aggressive"},
+        },
+    )
+    child_card = replace(parent_card, id="child", root=str(child), reviewed_paths=[],
+                         match_details={})
+    result.groups = [parent_card, child_card]
+    result.roots = [str(tmp_path), str(child)]
+    session = tmp_path / "review.json"
+    save_review_session(result, session)
+    assert peek_review_session(session).pending_crop_count == 0
+
+    loaded = load_review_session(session)
+    assert loaded.pruning_changed
+    (owner,) = loaded.result.groups
+    assert owner.root == str(child)
+    assert owner.reviewed_paths == sorted([cropped, skipped])
+    assert owner.match_details == parent_card.match_details
+    assert loaded.pending_crop_count == 0
+    assert not load_review_session(session).pruning_changed
 
 
 def test_saved_records_omit_only_unset_optional_values(tmp_path: Path) -> None:

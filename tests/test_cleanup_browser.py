@@ -6,6 +6,8 @@ import threading
 import pytest
 from PIL import Image
 from playwright.sync_api import expect
+from test_borders import _framed
+from test_browser_workflow import _serve_app
 from werkzeug.serving import make_server
 
 from dedupe.web.app import create_app
@@ -79,3 +81,68 @@ def test_protected_job_and_history_survive_reload(page, tmp_path):
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
+
+
+@pytest.mark.e2e
+def test_monitor_surfaces_crop_from_a_new_arrival(page, tmp_path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    Image.new("RGB", (80, 60), "coral").save(inbox / "original.png")
+    other = tmp_path / "other"
+    other.mkdir()
+    Image.new("RGB", (80, 60), "blue").save(other / "other.png")
+    framed = tmp_path / "letterboxed.png"
+    Image.fromarray(_framed(640, 480, top=60, bottom=60)).save(framed)
+    original_bytes = framed.read_bytes()
+
+    app = create_app(review_session_path=tmp_path / "review.json",
+                     cache_path=tmp_path / "cache.sqlite3")
+    with _serve_app(app) as url:
+        try:
+            page.goto(url, wait_until="domcontentloaded")
+            expect(page.locator("#optBlackBorders")).not_to_be_checked()
+            page.locator("#paths").fill(str(inbox))
+            page.locator("#cleanupJobName").fill("Inbox watch")
+            page.locator("#btnSaveJob").click()
+            expect(page.locator("#cleanupJob option")).to_have_count(2)
+            page.locator("#btnScan").click()
+            expect(page.locator("#progressMsg")).to_contain_text("Done", timeout=20_000)
+            page.locator("#scanCollapse").click()
+            page.locator("#btnMonitorJob").click()
+            expect(page.locator("#monitorJobsList")).to_contain_text("Last checked", timeout=15_000)
+            page.locator("#scanCollapse").click()
+
+            arrival = framed.rename(inbox / framed.name)
+            shortcut = page.locator("#btnMonitorStatus")
+            expect(shortcut).to_contain_text("1 crop to review", timeout=30_000)
+            scan_id = page.request.get(f"{url}/api/status").json()["scan_id"]
+            search = page.locator("#resultSearch")
+            search.fill("no matching filename")
+            shortcut.click()
+            review = page.locator('#monitorJobsList [data-action="review-crops"]')
+            expect(review).to_have_accessible_name("Review 1 crop for Inbox watch")
+            review.click()
+            card = page.locator("#members .crop-card")
+            expect(card).to_have_attribute("data-path", str(arrival))
+            expect(search).to_have_value("")
+            expect(page.locator('[data-crop-filter="pending"]')).to_have_attribute("aria-pressed", "true")
+            assert page.request.get(f"{url}/api/status").json()["scan_id"] == scan_id
+
+            # Open another scan to exercise the shortcut's saved-job resume path.
+            shortcut.click()
+            page.locator("#cleanupJob").select_option("")
+            page.locator("#paths").fill(str(other))
+            page.locator("#btnScan").click()
+            expect(page.locator("#progressMsg")).to_contain_text("Done", timeout=20_000)
+            expect(shortcut).to_contain_text("1 crop to review")
+            shortcut.click()
+            review.click()
+            expect(card).to_have_count(1)
+            expect(card).to_have_attribute("data-path", str(arrival))
+            card.locator(".crop-skip").click()
+            expect(shortcut).to_have_text("Monitoring 1 job", timeout=15_000)
+            shortcut.click()
+            expect(review).to_be_hidden()
+            assert arrival.read_bytes() == original_bytes
+        finally:
+            app.extensions["dedupe_monitor"].stop_all()
