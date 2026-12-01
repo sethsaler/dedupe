@@ -597,6 +597,57 @@ def test_monitor_setting_is_restored_when_the_app_restarts(tmp_path: Path, make_
     )
 
 
+@pytest.mark.parametrize("disconnect_during_resume", [False, True])
+@pytest.mark.parametrize("named_resume", [False, True])
+def test_monitor_restores_crop_count_and_keeps_review_on_disconnect(
+    tmp_path, make_app, monkeypatch, disconnect_during_resume, named_resume,
+):
+    inbox = tmp_path / "drive" / "inbox"
+    inbox.mkdir(parents=True)
+    framed = Image.new("RGB", (320, 240))
+    framed.paste(Image.effect_noise((320, 180), 25).convert("RGB"), (0, 30))
+    framed.save(inbox / "arrival.png")
+    result = run_scan([inbox], find_black_borders=True, similar=False, use_cache=False)
+    store = JobStore(tmp_path / "review.json")
+    job_id = store.save("Inbox", _settings(inbox))["id"]
+    result.job_id = job_id
+    store.finish_scan(result)
+    store.save_review(result)
+    global_review = tmp_path / "review.json"
+    save_review_session(result, global_review)
+    store.set_monitor(job_id, True)
+    saved_bytes = store.session_path(job_id).read_bytes()
+    global_bytes = global_review.read_bytes()
+
+    def disconnect():
+        inbox.parent.rename(tmp_path / "ejected")
+
+    if not disconnect_during_resume:
+        disconnect()
+    app = make_app()
+    client = app.test_client()
+    (job,) = client.get("/api/jobs").get_json()["jobs"]
+    assert job["pending_crop_count"] == 1
+    assert client.get("/api/status").get_json()["monitors"][job_id]["pending_crop_count"] == 1
+    if disconnect_during_resume:
+        load = web.load_review_session
+
+        def disconnect_and_load(*args, **kwargs):
+            disconnect()
+            return load(*args, **kwargs)
+
+        monkeypatch.setattr(web, "load_review_session", disconnect_and_load)
+    response = client.post(
+        "/api/review-session/resume", json={"job_id": job_id} if named_resume else {},
+        headers=_headers(app),
+    )
+    assert response.status_code == 400
+    assert str(inbox) in response.get_json()["error"]
+    assert store.session_path(job_id).read_bytes() == saved_bytes
+    assert global_review.read_bytes() == global_bytes
+    assert client.get("/api/status").get_json()["result_job_id"] is None
+
+
 @pytest.fixture
 def controlled_monitor(tmp_path, make_app, monkeypatch):
     """Deliver watcher batches and timer callbacks in a known order."""
@@ -652,6 +703,63 @@ def test_file_event_keeps_startup_catchup(controlled_monitor):
     changed(original)
     fire_next()
     _wait_for_arrival_group(client, arrival)
+
+
+@pytest.mark.parametrize("parallel_streams", [False, True])
+def test_monitor_surfaces_crops_for_arrivals_with_manual_crops_off(
+    controlled_monitor, tmp_path, parallel_streams,
+):
+    app, client, original, enable, changed, fire_next = controlled_monitor
+    other = tmp_path / "second"
+    other.mkdir()
+    job_id = client.get("/api/jobs").get_json()["jobs"][0]["id"]
+    settings = {
+        "paths": [str(original.parent), str(other)],
+        "parallel_streams": parallel_streams,
+        "find_black_borders": False,
+        "crop_aggressiveness": "conservative",
+    }
+    protected = tmp_path / "library"
+    if not parallel_streams:
+        protected.mkdir()
+        settings["protected_folders"] = [str(protected)]
+    framed = Image.new("RGB", (320, 240))
+    framed.paste(Image.effect_noise((320, 180), 25).convert("RGB"), (0, 30))
+    framed.save(other / "before-monitor.png")
+    _run_job(client, app, job_id, **settings)
+    assert not _groups(client, "crop")
+    enable(True)
+    fire_next()
+
+    state = app.extensions["dedupe_state"]
+    arrival = other / "new.png"
+    if not parallel_streams:
+        framed.save(protected / "reference.png")
+    for path in (original, arrival):
+        framed.save(path)
+        original_bytes = path.read_bytes()
+        changed(path)
+        with state["events"]:
+            assert state["events"].wait_for(lambda: not state["scanning"], 10)
+        assert path.read_bytes() == original_bytes
+
+    groups = _groups(client, "crop")
+    assert {member["path"] for group in groups for member in group["members"]} == {
+        str(original), str(arrival),
+    }
+    assert all(
+        member["crop_level"] == "conservative" and member["crop_state"] == "pending"
+        for group in groups for member in group["members"]
+    )
+    if parallel_streams:
+        assert {g["root"]: [m["path"] for m in g["members"]] for g in groups} == {
+            str(original.parent): [str(original)], str(other): [str(arrival)],
+        }
+    saved = client.get("/api/jobs").get_json()["jobs"][0]
+    assert saved["monitor"] and saved["settings"]["find_black_borders"] is False
+    framed.save(other / "manual-arrival.png")
+    _run_job(client, app, job_id, new_only=True)
+    assert not _groups(client, "crop")
 
 
 def test_busy_retry_keeps_earlier_files_without_inventory(controlled_monitor, monkeypatch):

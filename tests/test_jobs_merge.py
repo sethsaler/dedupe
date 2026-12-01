@@ -144,6 +144,13 @@ def test_merge_preserves_unmarked_manual_deselection() -> None:
 def test_replacement_does_not_inherit_crop_decision_or_adjustment() -> None:
     old = _record("/photo.jpg", 1, mtime=1000, width=1200)
     replacement = _record("/photo.jpg", 9, mtime=2000)
+    crop_details = {
+        "adjusted_crops": {old.path: "10,10,100,100,1200,800"},
+        "chosen_crop_levels": {old.path: "aggressive"},
+        "cropped": {old.path: {"original": "/trash/old.jpg"}},
+        "skip_annotations": {old.path: {"reason": "keep"}},
+        "restored_originals": _baseline(old),
+    }
     previous = ScanResult(
         roots=["/"], files=[old], groups=[
             _group(
@@ -151,7 +158,7 @@ def test_replacement_does_not_inherit_crop_decision_or_adjustment() -> None:
                 [old],
                 selected_for_removal=[old.path],
                 reviewed_paths=[old.path],
-                match_details={"adjusted_crops": {old.path: "10,10,100,100,1200,800"}},
+                match_details=crop_details,
             )
         ],
     )
@@ -166,8 +173,53 @@ def test_replacement_does_not_inherit_crop_decision_or_adjustment() -> None:
     (crop,) = [group for group in result.groups if group.kind == GroupKind.CROP]
     assert crop.selected_for_removal == []
     assert crop.reviewed_paths == []
-    assert crop.match_details["adjusted_crops"] == {}
+    assert all(crop.match_details[key] == {} for key in crop_details)
     assert crop.members[0].width is None
+
+
+def test_monitor_merge_resolves_conflicting_crop_cards_across_streams() -> None:
+    prior = _record("/photos/inbox/prior.jpg", 1)
+    arrival = _record("/photos/inbox/arrival.jpg", 2)
+    roots = ["/photos", "/photos/inbox"]
+    previous = ScanResult(roots=roots, files=[prior], groups=[
+        _group(GroupKind.CROP, [prior], root=roots[0], reviewed_paths=[prior.path]),
+        _group(GroupKind.CROP, [prior], root=roots[1]),
+    ])
+    result = ScanResult(roots=roots, files=[prior, arrival], groups=[
+        _group(GroupKind.CROP, [arrival], root=roots[1]),
+    ])
+    merge_new_arrival_review(result, previous, _baseline(prior))
+    (crop,) = result.groups
+    assert crop.root == roots[1]
+    assert {m.path for m in crop.members} == {prior.path, arrival.path}
+    assert crop.reviewed_paths == [prior.path]
+    assert result.pending_crop_count() == 1
+
+
+def test_merge_keeps_undo_for_an_in_app_crop_and_forgets_removed_files() -> None:
+    original = _record("/photo.jpg", 1)
+    cropped = _record(original.path, 7)
+    removed = _record("/removed.jpg", 3)
+    entry = {"original": "/trash/original.jpg"}
+    old_group = _group(
+        GroupKind.CROP, [cropped, removed],
+        reviewed_paths=[cropped.path, removed.path],
+        match_details={"cropped": {
+            cropped.path: entry,
+            removed.path: {"original": "/trash/removed.jpg"},
+        }},
+    )
+    previous = ScanResult(
+        roots=["/"], files=[cropped, removed], groups=[old_group],
+    )
+    result = ScanResult(roots=["/"], files=[cropped, _record("/unbordered.jpg", 2)], groups=[])
+
+    merge_new_arrival_review(result, previous, _baseline(original, removed))
+
+    (group,) = result.groups
+    assert [m.path for m in group.members] == [cropped.path]
+    assert group.reviewed_paths == [cropped.path]
+    assert group.match_details["cropped"] == {cropped.path: entry}
 
 
 def test_undo_restored_crop_keeps_custom_adjustment() -> None:

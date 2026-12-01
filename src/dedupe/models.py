@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
@@ -607,6 +608,21 @@ class ScanResult:
     protected_folders: list[str] = field(default_factory=list)
     job_id: str | None = None
     scan_settings: dict[str, Any] = field(default_factory=dict)
+
+    def pending_crop_count(self, deleted_paths: Collection[str] = ()) -> int:
+        pending = set()
+        decided = set()
+        for group in self.groups:
+            if group.kind != GroupKind.CROP:
+                continue
+            reviewed = set(group.reviewed_paths)
+            cropped = group.match_details.get("cropped") or {}
+            for member in group.members:
+                if member.path in reviewed or member.path in cropped:
+                    decided.add(member.path)
+                elif not member.protected and member.path not in deleted_paths:
+                    pending.add(member.path)
+        return len(pending - decided)
 
     def recompute_stats(self) -> None:
         self.exact_groups = sum(1 for g in self.groups if g.kind == GroupKind.EXACT)

@@ -11,6 +11,7 @@ from itertools import chain
 from pathlib import Path
 
 from .actions import validate_saved_records
+from .grouping import consolidate_crop_groups
 from .human_policy import may_enter_no_person_review
 from .models import (
     DuplicateGroup,
@@ -65,6 +66,7 @@ class ReviewSessionLoad:
     path: Path | None = None
     saved_at: str | None = None
     pruned_files: int = 0
+    pruning_changed: bool = False
     pruned_reasons: dict[str, int] = field(default_factory=dict)
     pruned_samples: list[dict] = field(default_factory=list)
     error: str | None = None
@@ -84,6 +86,7 @@ class ReviewSessionLoad:
     job_name: str | None = None
     group_count: int = 0
     file_count: int = 0
+    pending_crop_count: int | None = None
 
     @property
     def available(self) -> bool:
@@ -346,6 +349,9 @@ def _apply_header_metadata(report: ReviewSessionLoad, source: dict) -> None:
             file_count = len(result_meta["files"])
     if isinstance(file_count, int) and not isinstance(file_count, bool):
         report.file_count = file_count
+    count = source.get("pending_crop_count")
+    if type(count) is int and count >= 0:
+        report.pending_crop_count = count
 
 
 def _parse_json_header(text: str) -> tuple[dict, bool]:
@@ -453,6 +459,7 @@ def save_review_session(
         "job_name": resolved_job_name,
         "group_count": len(result.groups),
         "file_count": len(result.files),
+        "pending_crop_count": result.pending_crop_count(deleted_files or ()),
         "protected_folders": list(result.protected_folders),
         "scan_settings": dict(result.scan_settings),
     }
@@ -544,12 +551,14 @@ def load_review_session(
         minimum = 1 if group.policy == ReviewPolicy.INDEPENDENT_CANDIDATES else 2
         if len(group.members) >= minimum:
             groups.append(group)
+    consolidated_crops = consolidate_crop_groups(groups)
     result.groups = groups
     result.recompute_stats()
     report.result = result
     _apply_header_metadata(report, envelope)
     report.group_count = len(result.groups)
     report.file_count = len(result.files)
+    report.pending_crop_count = result.pending_crop_count(verified_deleted)
     report.pruned_files = len(invalid)
     reasons: dict[str, int] = {}
     for error in invalid.values():
@@ -560,7 +569,8 @@ def load_review_session(
         {"path": path, "reason": prune_reason(error), "detail": error}
         for path, error in sorted(invalid.items())[:MAX_PRUNE_SAMPLES]
     ]
-    if persist_pruning and (report.pruned_files or deleted_changed):
+    report.pruning_changed = bool(report.pruned_files or deleted_changed or consolidated_crops)
+    if persist_pruning and report.pruning_changed:
         try:
             saved = save_review_session(
                 result,
@@ -574,7 +584,9 @@ def load_review_session(
     return report
 
 
-def peek_review_session(path: str | Path | None = None) -> ReviewSessionLoad:
+def peek_review_session(
+    path: str | Path | None = None, *, include_legacy_crop_count: bool = False
+) -> ReviewSessionLoad:
     """Read lightweight session identity and metadata without loading/parsing huge group bodies."""
     target = Path(path).expanduser() if path is not None else default_review_session_path()
     report = ReviewSessionLoad(path=target, peeked=True)
@@ -582,41 +594,37 @@ def peek_review_session(path: str | Path | None = None) -> ReviewSessionLoad:
         size = target.stat().st_size
         if size > MAX_REVIEW_SESSION_BYTES:
             raise ValueError(f"review session exceeds {MAX_REVIEW_SESSION_BYTES} bytes")
-        if size <= FAST_FULL_PEEK_MAX_BYTES:
-            envelope = json.loads(target.read_bytes())
-            if not isinstance(envelope, dict):
-                raise ValueError("review session must be a JSON object")
-            _validate_version(envelope.get("version"))
-            _apply_header_metadata(report, envelope)
-            return report
-
         header: dict = {}
-        complete = False
-        read_limit = PEEK_HEADER_BYTES
-        max_header_read = min(size, 512 * 1024)
-        with target.open("rb") as stream:
-            while True:
-                stream.seek(0)
-                prefix_bytes = stream.read(read_limit)
-                text = prefix_bytes.decode("utf-8", errors="replace")
-                try:
-                    header, complete = _parse_json_header(text)
-                except json.JSONDecodeError:
-                    complete = False
-                if complete or read_limit >= max_header_read:
-                    break
-                read_limit = min(max_header_read, read_limit * 2)
-        if not complete and "version" not in header:
-            raise ValueError("could not parse review session header")
+        if size > FAST_FULL_PEEK_MAX_BYTES:
+            complete = False
+            read_limit = PEEK_HEADER_BYTES
+            max_header_read = min(size, 512 * 1024)
+            with target.open("rb") as stream:
+                while True:
+                    stream.seek(0)
+                    prefix_bytes = stream.read(read_limit)
+                    text = prefix_bytes.decode("utf-8", errors="replace")
+                    try:
+                        header, complete = _parse_json_header(text)
+                    except json.JSONDecodeError:
+                        complete = False
+                    if complete or read_limit >= max_header_read:
+                        break
+                    read_limit = min(max_header_read, read_limit * 2)
+            if not complete and "version" not in header:
+                raise ValueError("could not parse review session header")
         if "version" not in header:
-            envelope = json.loads(target.read_bytes())
-            if not isinstance(envelope, dict):
+            header = json.loads(target.read_bytes())
+            if not isinstance(header, dict):
                 raise ValueError("review session must be a JSON object")
-            _validate_version(envelope.get("version"))
-            _apply_header_metadata(report, envelope)
-            return report
         _validate_version(header.get("version"))
         _apply_header_metadata(report, header)
+        if include_legacy_crop_count and report.pending_crop_count is None:
+            # Older crop jobs saved the cards and decisions without a count in
+            # the header. Read their saved review without touching watched media.
+            envelope = header if "result" in header else json.loads(target.read_bytes())
+            review = _decode_envelope_result(envelope)
+            report.pending_crop_count = review.pending_crop_count(envelope.get("deleted_files") or ())
     except FileNotFoundError:
         return ReviewSessionLoad(path=target)
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
