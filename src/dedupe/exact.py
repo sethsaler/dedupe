@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
@@ -357,11 +358,17 @@ def _is_jpeg_record(rec: FileRecord) -> bool:
     return ext in _JPEG_EXTS
 
 
+def _pixel_digest_sig(rec: FileRecord) -> str:
+    return f"{rec.size}:{rec.mtime_ns}:{rec.ctime_ns}:{rec.inode}"
+
+
 def classify_pixel_exact_group(
     members: list[FileRecord],
     *,
     keeper_path: str | None = None,
     cancelled: Callable[[], bool] | None = None,
+    workers: int = 1,
+    digest_cache: tuple[dict, list] | None = None,
 ) -> tuple[str | None, dict[str, str]]:
     """Detect metadata-only / pixel-exact equivalence among ``SIMILAR`` image members.
 
@@ -390,19 +397,56 @@ def classify_pixel_exact_group(
         return None, {}
 
     others = [m for m in candidates if m.path != keeper.path]
+    cached_digests = digest_cache[0] if digest_cache is not None else None
+    new_digests = digest_cache[1] if digest_cache is not None else None
+    digest_lock = threading.Lock() if new_digests is not None else None
+
+    def get_bitstream(rec: FileRecord) -> str | None:
+        sig = _pixel_digest_sig(rec) if cached_digests is not None else ""
+        if cached_digests is not None:
+            entry = cached_digests.get(rec.path)
+            if entry is not None and entry[0] == sig and entry[1] is not None:
+                return entry[1] or None
+        val = jpeg_bitstream_sha256(rec.path, cancelled=cancelled)
+        if new_digests is not None and digest_lock is not None:
+            with digest_lock:
+                new_digests.append((rec.path, sig, val or "", None))
+        return val
+
+    def get_pixel(rec: FileRecord) -> str | None:
+        sig = _pixel_digest_sig(rec) if cached_digests is not None else ""
+        if cached_digests is not None:
+            entry = cached_digests.get(rec.path)
+            if entry is not None and entry[0] == sig and entry[2] is not None:
+                return entry[2] or None
+        val = canonical_pixel_sha256(rec.path)
+        if new_digests is not None and digest_lock is not None:
+            with digest_lock:
+                new_digests.append((rec.path, sig, None, val or ""))
+        return val
 
     # Check fast JPEG bitstream identity first when all candidates are JPEGs.
     if all(_is_jpeg_record(m) for m in candidates):
         if cancelled and cancelled():
             raise InterruptedError("scan cancelled")
-        k_digest = jpeg_bitstream_sha256(keeper.path, cancelled=cancelled)
+        k_digest = get_bitstream(keeper)
         if k_digest:
-            matched = []
-            for m in others:
-                if cancelled and cancelled():
-                    raise InterruptedError("scan cancelled")
-                if jpeg_bitstream_sha256(m.path, cancelled=cancelled) == k_digest:
-                    matched.append(m)
+            if workers > 1 and len(others) >= 4:
+                digests = map_parallel(
+                    get_bitstream,
+                    others,
+                    workers=min(workers, len(others)),
+                    backend="thread",
+                    cancelled=cancelled,
+                )
+                matched = [m for m, d in zip(others, digests, strict=True) if d == k_digest]
+            else:
+                matched = []
+                for m in others:
+                    if cancelled and cancelled():
+                        raise InterruptedError("scan cancelled")
+                    if get_bitstream(m) == k_digest:
+                        matched.append(m)
             if matched:
                 explanations = {
                     m.path: "Identical JPEG image bitstream (metadata differs)"
@@ -415,15 +459,25 @@ def classify_pixel_exact_group(
     # Decode keeper first so an unreadable/animated keeper skips decoding siblings.
     if cancelled and cancelled():
         raise InterruptedError("scan cancelled")
-    k_pixel = canonical_pixel_sha256(keeper.path)
+    k_pixel = get_pixel(keeper)
     if not k_pixel:
         return None, {}
-    matched = []
-    for m in others:
-        if cancelled and cancelled():
-            raise InterruptedError("scan cancelled")
-        if canonical_pixel_sha256(m.path) == k_pixel:
-            matched.append(m)
+    if workers > 1 and len(others) >= 4:
+        px_digests = map_parallel(
+            get_pixel,
+            others,
+            workers=min(workers, len(others)),
+            backend="thread",
+            cancelled=cancelled,
+        )
+        matched = [m for m, d in zip(others, px_digests, strict=True) if d == k_pixel]
+    else:
+        matched = []
+        for m in others:
+            if cancelled and cancelled():
+                raise InterruptedError("scan cancelled")
+            if get_pixel(m) == k_pixel:
+                matched.append(m)
     if not matched:
         return None, {}
     explanations = {
@@ -432,7 +486,6 @@ def classify_pixel_exact_group(
     }
     basis = "pixel_exact" if len(matched) == len(members) - 1 else None
     return basis, explanations
-
 
 def find_metadata_exact_groups(
     records: list[FileRecord],

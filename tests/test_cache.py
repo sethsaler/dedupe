@@ -1069,3 +1069,29 @@ def test_hydrate_empty_cache_short_circuits_without_queries(tmp_path: Path) -> N
     assert traced == []
     cache._conn.set_trace_callback(None)
     cache.close()
+
+
+def test_image_pair_verdicts_and_pixel_digests_round_trip(tmp_path: Path) -> None:
+    cache = HashCache(tmp_path / "pairs.sqlite3")
+    try:
+        assert cache.load_image_pair_verdicts(["/a.jpg", "/b.jpg"]) == {}
+        assert cache.load_file_pixel_digests(["/a.jpg"]) == {}
+
+        cache.store_image_pair_verdicts(
+            [("/a.jpg", "/b.jpg", "sig-a", "sig-b", "params-v1", 1)]
+        )
+        cache.store_file_pixel_digests(
+            [("/a.jpg", "sig-a", "bs-hash", None), ("/a.jpg", "sig-a", None, "px-hash")]
+        )
+        cache.close()
+
+        reopened = HashCache(tmp_path / "pairs.sqlite3")
+        try:
+            verdicts = reopened.load_image_pair_verdicts(["/a.jpg", "/b.jpg"])
+            assert verdicts == {("/a.jpg", "/b.jpg"): ("sig-a", "sig-b", "params-v1", True)}
+            digests = reopened.load_file_pixel_digests(["/a.jpg"])
+            assert digests == {"/a.jpg": ("sig-a", "bs-hash", "px-hash")}
+        finally:
+            reopened.close()
+    finally:
+        cache.close()

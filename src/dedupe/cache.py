@@ -13,7 +13,7 @@ from .human_policy import CACHEABLE_HUMAN_STATUSES, MANUALLY_CONFIRMED_HUMAN_STA
 from .models import FileRecord, MediaType
 
 CACHE_ALGORITHM_VERSION = "dedupe-hashes-v2"
-CACHE_SCHEMA_VERSION = 5
+CACHE_SCHEMA_VERSION = 6
 # Rows per executemany batch when persisting a scan.
 STORE_BATCH_SIZE = 1000
 # Records per hydration query batch; each path is one bind variable and SQLite's
@@ -998,8 +998,130 @@ class HashCache:
             """,
             (CACHE_ALGORITHM_VERSION,),
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS image_pair_verdicts (
+                path_a TEXT NOT NULL,
+                path_b TEXT NOT NULL,
+                sig_a TEXT NOT NULL,
+                sig_b TEXT NOT NULL,
+                params TEXT NOT NULL,
+                matched INTEGER NOT NULL,
+                PRIMARY KEY (path_a, path_b)
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS image_pair_verdicts_path_b_idx
+            ON image_pair_verdicts (path_b)
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS file_pixel_digests (
+                path TEXT PRIMARY KEY,
+                sig TEXT NOT NULL,
+                bitstream_sha256 TEXT,
+                pixel_sha256 TEXT
+            )
+            """
+        )
         self._conn.execute(f"PRAGMA user_version = {CACHE_SCHEMA_VERSION}")
         self._conn.commit()
+
+    def load_image_pair_verdicts(
+        self, paths: list[str]
+    ) -> dict[tuple[str, str], tuple[str, str, str, bool]]:
+        """Load cached similar-image pair verdicts involving any path in ``paths``."""
+        if not paths or self._closed:
+            return {}
+        out: dict[tuple[str, str], tuple[str, str, str, bool]] = {}
+        try:
+            # Query by path_a in chunks; since candidate pairs have both endpoints in paths,
+            # matching path_a IN paths covers every pair whose endpoints are in this scan.
+            chunk = 450
+            for start in range(0, len(paths), chunk):
+                batch = paths[start : start + chunk]
+                placeholders = ",".join("?" * len(batch))
+                rows = self._conn.execute(
+                    f"SELECT path_a, path_b, sig_a, sig_b, params, matched "
+                    f"FROM image_pair_verdicts WHERE path_a IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                for pa, pb, sa, sb, params, matched in rows:
+                    out[(pa, pb)] = (sa, sb, params, bool(matched))
+        except sqlite3.OperationalError:
+            return {}
+        return out
+
+    def store_image_pair_verdicts(
+        self, entries: list[tuple[str, str, str, str, str, int]]
+    ) -> None:
+        """Batch-persist verified similar-image pair verdicts."""
+        if not entries or self._closed:
+            return
+        try:
+            self._conn.executemany(
+                """
+                INSERT INTO image_pair_verdicts (path_a, path_b, sig_a, sig_b, params, matched)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path_a, path_b) DO UPDATE SET
+                    sig_a = excluded.sig_a,
+                    sig_b = excluded.sig_b,
+                    params = excluded.params,
+                    matched = excluded.matched
+                """,
+                entries,
+            )
+            self._conn.commit()
+        except sqlite3.OperationalError:
+            pass
+
+    def load_file_pixel_digests(
+        self, paths: list[str]
+    ) -> dict[str, tuple[str, str | None, str | None]]:
+        """Load cached (sig, jpeg_bitstream_sha256, canonical_pixel_sha256) by path."""
+        if not paths or self._closed:
+            return {}
+        out: dict[str, tuple[str, str | None, str | None]] = {}
+        try:
+            chunk = 450
+            for start in range(0, len(paths), chunk):
+                batch = paths[start : start + chunk]
+                placeholders = ",".join("?" * len(batch))
+                rows = self._conn.execute(
+                    f"SELECT path, sig, bitstream_sha256, pixel_sha256 "
+                    f"FROM file_pixel_digests WHERE path IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                for path, sig, bs, px in rows:
+                    out[path] = (sig, bs, px)
+        except sqlite3.OperationalError:
+            return {}
+        return out
+
+    def store_file_pixel_digests(
+        self, entries: list[tuple[str, str, str | None, str | None]]
+    ) -> None:
+        """Batch-persist per-file JPEG bitstream and canonical pixel SHA-256 digests."""
+        if not entries or self._closed:
+            return
+        try:
+            self._conn.executemany(
+                """
+                INSERT INTO file_pixel_digests (path, sig, bitstream_sha256, pixel_sha256)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    sig = excluded.sig,
+                    bitstream_sha256 = COALESCE(excluded.bitstream_sha256, file_pixel_digests.bitstream_sha256),
+                    pixel_sha256 = COALESCE(excluded.pixel_sha256, file_pixel_digests.pixel_sha256)
+                """,
+                entries,
+            )
+            self._conn.commit()
+        except sqlite3.OperationalError:
+            pass
 
     def close(self) -> None:
         if not self._closed:

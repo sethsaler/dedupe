@@ -482,6 +482,8 @@ def run_scan(
                     progress(replace(prog))
 
     publish_lock = threading.Lock()
+    pixel_digest_cache_entries: dict = {}
+    new_pixel_digests: list = []
     callback_lock = threading.Lock()
     arrival_paths: set[str] | None = None
 
@@ -524,12 +526,17 @@ def run_scan(
                 and all(m.media_type == MediaType.IMAGE for m in g.members)
             ]
             if px_targets:
+                px_cache_arg = (
+                    (pixel_digest_cache_entries, new_pixel_digests) if use_cache else None
+                )
                 if len(px_targets) >= 2 and px_workers > 1:
                     px_results = map_parallel(
                         lambda grp: classify_pixel_exact_group(
                             grp.members,
                             keeper_path=grp.suggested_keep,
                             cancelled=is_cancelled,
+                            workers=1,
+                            digest_cache=px_cache_arg,
                         ),
                         px_targets,
                         workers=min(px_workers, len(px_targets)),
@@ -542,6 +549,8 @@ def run_scan(
                             grp.members,
                             keeper_path=grp.suggested_keep,
                             cancelled=is_cancelled,
+                            workers=px_workers,
+                            digest_cache=px_cache_arg,
                         )
                         for grp in px_targets
                     ]
@@ -1212,6 +1221,11 @@ def run_scan(
                     progress=_img_progress if arrival_paths is not None else img_progress,
                     workers=image_workers,
                     cancelled=is_cancelled,
+                    pair_cache=(
+                        (image_pair_cache_entries, new_image_pair_verdicts)
+                        if cache is not None
+                        else None
+                    ),
                 )
                 if media_non_rep_paths:
                     img_only = [
@@ -1856,6 +1870,15 @@ def run_scan(
             if ((run_similar or run_semantic) and cache is not None)
             else DistinctReviews.empty()
         )
+        image_pair_cache_entries: dict = {}
+        new_image_pair_verdicts: list = []
+        if run_similar and cache is not None:
+            img_paths = [
+                r.path for r in records if r.media_type in (MediaType.IMAGE, MediaType.GIF)
+            ]
+            if len(img_paths) >= 2:
+                image_pair_cache_entries = cache.load_image_pair_verdicts(img_paths)
+                pixel_digest_cache_entries.update(cache.load_file_pixel_digests(img_paths))
         # Release the SQLite connection while multi-minute scan stages run so
         # WAL checkpointing and concurrent streams are never pinned open.
         if cache is not None:
@@ -2044,6 +2067,10 @@ def run_scan(
             if sum(1 for r in records if r.sha256) > post_exact_sha256_count:
                 cache.reuse_content_analysis(records)
             cache.store_all(records)
+            if new_image_pair_verdicts:
+                cache.store_image_pair_verdicts(new_image_pair_verdicts)
+            if new_pixel_digests:
+                cache.store_file_pixel_digests(new_pixel_digests)
         except Exception as exc:
             cache_errors.append(f"cache store failed: {exc}")
         try:

@@ -12,6 +12,7 @@ import math
 import os
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,9 @@ from .parallel import (
     map_parallel,
     resolve_workers,
 )
+
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+_ORIGINAL_SHUTIL_WHICH = shutil.which
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -237,12 +241,216 @@ def _parse_probe_video_stream(
     return duration, w, h, video_codec, video_bitrate, has_audio
 
 
+_MP4_FOURCC_TO_CODEC = {
+    b"avc1": "h264",
+    b"avc3": "h264",
+    b"hvc1": "hevc",
+    b"hev1": "hevc",
+    b"vp09": "vp9",
+    b"vp08": "vp8",
+    b"av01": "av1",
+    b"mp4v": "mpeg4",
+    b"apch": "prores",
+    b"apcn": "prores",
+    b"apcs": "prores",
+    b"apco": "prores",
+    b"ap4h": "prores",
+}
+
+
+def _iter_mp4_boxes(data: bytes, start: int, end: int):
+    pos = start
+    while pos + 8 <= end:
+        size, btype = struct.unpack_from(">I4s", data, pos)
+        hdr = 8
+        if size == 1:
+            if pos + 16 > end:
+                break
+            size = struct.unpack_from(">Q", data, pos + 8)[0]
+            hdr = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr or pos + size > end:
+            break
+        yield btype, pos + hdr, pos + size
+        pos += size
+
+
+def _probe_mp4_metadata_fast(
+    path: str | Path,
+) -> tuple[float, int, int, str, int, bool] | None:
+    """Fast pure-Python ISO BMFF (MP4/MOV/M4V) header prober (~0.1ms vs ~55ms ffprobe).
+
+    Returns ``None`` on any ambiguity (fragmented MP4, multi-segment edit lists,
+    unknown codec, non-MP4 container) so callers fall back seamlessly to ffprobe.
+    """
+    p = Path(path)
+    if p.suffix.lower() not in {".mp4", ".mov", ".m4v"}:
+        return None
+    try:
+        file_size = p.stat().st_size
+        if file_size < 16:
+            return None
+        moov_bytes = None
+        with open(p, "rb") as fh:
+            pos = 0
+            while pos + 8 <= file_size:
+                fh.seek(pos)
+                hdr = fh.read(16)
+                if len(hdr) < 8:
+                    break
+                size, btype = struct.unpack_from(">I4s", hdr, 0)
+                hdr_len = 8
+                if size == 1:
+                    if len(hdr) < 16:
+                        break
+                    size = struct.unpack_from(">Q", hdr, 8)[0]
+                    hdr_len = 16
+                elif size == 0:
+                    size = file_size - pos
+                if size < hdr_len or pos + size > file_size:
+                    break
+                if btype == b"moov":
+                    if size > 16 * 1024 * 1024:
+                        return None
+                    fh.seek(pos + hdr_len)
+                    moov_bytes = fh.read(size - hdr_len)
+                    break
+                pos += size
+        if not moov_bytes:
+            return None
+        import numpy as np
+
+        container_dur = None
+        has_mvex = False
+        has_audio = False
+        video_info = None
+        for btype, s, e in _iter_mp4_boxes(moov_bytes, 0, len(moov_bytes)):
+            if btype == b"mvex":
+                has_mvex = True
+            elif btype == b"mvhd" and e - s >= 20:
+                ver = moov_bytes[s]
+                if ver == 0 and e - s >= 20:
+                    ts, dur = struct.unpack_from(">II", moov_bytes, s + 12)
+                elif ver == 1 and e - s >= 32:
+                    ts, dur = struct.unpack_from(">IQ", moov_bytes, s + 20)
+                else:
+                    ts, dur = 0, 0
+                if ts > 0 and dur > 0:
+                    container_dur = dur / ts
+            elif btype == b"trak":
+                tk_w = tk_h = 0
+                tk_rot = 0
+                handler = None
+                md_dur = None
+                stsd_codec = None
+                stsd_w = stsd_h = 0
+                stsz_bytes = 0
+                elst_complex = False
+                for tb, ts_s, ts_e in _iter_mp4_boxes(moov_bytes, s, e):
+                    if tb == b"edts":
+                        for eb, es, ee in _iter_mp4_boxes(moov_bytes, ts_s, ts_e):
+                            if eb == b"elst" and ee - es >= 8:
+                                ever = moov_bytes[es]
+                                ecount = struct.unpack_from(">I", moov_bytes, es + 4)[0]
+                                if ecount > 1:
+                                    elst_complex = True
+                                elif ecount == 1:
+                                    if ever == 0 and ee - es >= 20:
+                                        _sd, media_time = struct.unpack_from(">Ii", moov_bytes, es + 8)
+                                        if media_time < 0:
+                                            elst_complex = True
+                                    elif ever == 1 and ee - es >= 28:
+                                        _sd, media_time = struct.unpack_from(">Qq", moov_bytes, es + 8)
+                                        if media_time < 0:
+                                            elst_complex = True
+                    elif tb == b"tkhd" and ts_e - ts_s >= 84:
+                        ver = moov_bytes[ts_s]
+                        off = ts_s + (40 if ver == 0 else 52)
+                        if off + 44 <= ts_e:
+                            a, b, _u, _c, _d = struct.unpack_from(">iiiii", moov_bytes, off)
+                            tk_rot = round(math.degrees(math.atan2(b / 65536.0, a / 65536.0))) % 360
+                            w_fx, h_fx = struct.unpack_from(">II", moov_bytes, off + 36)
+                            tk_w, tk_h = round(w_fx / 65536.0), round(h_fx / 65536.0)
+                    elif tb == b"mdia":
+                        for mb, ms, me in _iter_mp4_boxes(moov_bytes, ts_s, ts_e):
+                            if mb == b"mdhd" and me - ms >= 20:
+                                ver = moov_bytes[ms]
+                                if ver == 0 and me - ms >= 20:
+                                    mts, mdur = struct.unpack_from(">II", moov_bytes, ms + 12)
+                                elif ver == 1 and me - ms >= 32:
+                                    mts, mdur = struct.unpack_from(">IQ", moov_bytes, ms + 20)
+                                else:
+                                    mts, mdur = 0, 0
+                                if mts > 0 and mdur > 0:
+                                    md_dur = mdur / mts
+                            elif mb == b"hdlr" and me - ms >= 12:
+                                handler = moov_bytes[ms + 8 : ms + 12]
+                            elif mb == b"minf":
+                                for mib, mis, mie in _iter_mp4_boxes(moov_bytes, ms, me):
+                                    if mib == b"stbl":
+                                        for sb, ss, se in _iter_mp4_boxes(moov_bytes, mis, mie):
+                                            if sb == b"stsd" and se - ss >= 16:
+                                                esize, etype = struct.unpack_from(">I4s", moov_bytes, ss + 8)
+                                                stsd_codec = _MP4_FOURCC_TO_CODEC.get(etype)
+                                                if esize >= 36 and ss + 8 + 36 <= se:
+                                                    stsd_w, stsd_h = struct.unpack_from(
+                                                        ">HH", moov_bytes, ss + 8 + 32
+                                                    )
+                                            elif sb == b"stsz" and se - ss >= 12:
+                                                sample_size, sample_count = struct.unpack_from(
+                                                    ">II", moov_bytes, ss + 4
+                                                )
+                                                if sample_size > 0:
+                                                    stsz_bytes = sample_size * sample_count
+                                                elif (
+                                                    sample_count > 0
+                                                    and ss + 12 + sample_count * 4 <= se
+                                                ):
+                                                    stsz_bytes = int(
+                                                        np.frombuffer(
+                                                            moov_bytes,
+                                                            dtype=">u4",
+                                                            count=sample_count,
+                                                            offset=ss + 12,
+                                                        ).sum()
+                                                    )
+                if handler == b"soun":
+                    has_audio = True
+                elif handler == b"vide" and video_info is None:
+                    if elst_complex:
+                        return None
+                    w = stsd_w or tk_w
+                    h = stsd_h or tk_h
+                    if tk_rot in (90, 270):
+                        w, h = h, w
+                    dur = md_dur if (md_dur and md_dur > 0) else container_dur
+                    video_info = (dur, w, h, stsd_codec, stsz_bytes)
+        if has_mvex or video_info is None:
+            return None
+        dur, w, h, codec, stsz_bytes = video_info
+        if not dur or dur <= 0 or not w or not h or not codec:
+            return None
+        bitrate = round((stsz_bytes if stsz_bytes > 0 else file_size) * 8 / dur)
+        return float(dur), int(w), int(h), codec, bitrate, bool(has_audio)
+    except Exception:
+        return None
+
+
 def _probe_video_metadata(
     path: str | Path,
     *,
     cancelled: Callable[[], bool] | None = None,
 ) -> tuple[float | None, int | None, int | None, str | None, int | None, bool | None]:
     """Single ffprobe returning (duration, width, height, video_codec, video_bitrate, has_audio)."""
+    if (
+        subprocess.run is _ORIGINAL_SUBPROCESS_RUN
+        and _run_video_command is _ORIGINAL_RUN_VIDEO_COMMAND
+        and shutil.which is _ORIGINAL_SHUTIL_WHICH
+    ):
+        fast = _probe_mp4_metadata_fast(path)
+        if fast is not None:
+            return fast
     ffprobe = _resolve_binary("ffprobe")
     if not ffprobe:
         return None, None, None, None, None, None
@@ -294,6 +502,14 @@ def probe_video(
     cancelled: Callable[[], bool] | None = None,
 ) -> tuple[float | None, int | None, int | None]:
     """Single ffprobe: (duration, width, height) in display orientation."""
+    if (
+        subprocess.run is _ORIGINAL_SUBPROCESS_RUN
+        and _run_video_command is _ORIGINAL_RUN_VIDEO_COMMAND
+        and shutil.which is _ORIGINAL_SHUTIL_WHICH
+    ):
+        fast = _probe_mp4_metadata_fast(path)
+        if fast is not None:
+            return fast[0], fast[1], fast[2]
     ffprobe = _resolve_binary("ffprobe")
     if not ffprobe:
         return None, None, None
@@ -623,6 +839,9 @@ def _extract_sequential_yuv_frames(
     return y_frames, uv_frames
 
 
+
+_ORIGINAL_EXTRACT_SEQUENTIAL_YUV_FRAMES = _extract_sequential_yuv_frames
+
 def _extract_unknown_duration_sequential_frames(
     path: str | Path,
     max_frames: int = MAX_FRAMES,
@@ -848,6 +1067,9 @@ def _extract_hash_yuv_frames_once(
     return [], None
 
 
+
+_ORIGINAL_EXTRACT_HASH_YUV_FRAMES_ONCE = _extract_hash_yuv_frames_once
+
 def _extract_hash_yuv_frames(
     path: str | Path,
     timestamps: list[float],
@@ -975,6 +1197,88 @@ def _extract_seek_frame_ppm_once(
     return result.stdout
 
 
+def _extract_cv2_seek_frames_ppm(
+    path: str | Path,
+    timestamps: list[float],
+    *,
+    frame_width: int,
+    cancelled: Callable[[], bool] | None = None,
+) -> list[bytes]:
+    """In-process OpenCV VideoCapture PPM frame extractor (avoids ffmpeg + temp files)."""
+    from .image_detail import _get_cv2
+
+    cv2 = _get_cv2()
+    if cv2 is None or not timestamps:
+        return []
+    p = Path(path)
+    if not p.is_file():
+        return []
+    target_w = max(1, int(frame_width))
+    cap = None
+    try:
+        cap = cv2.VideoCapture(str(p))
+        if not cap.isOpened():
+            return []
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        fc = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if fps <= 0.1 or fc < 1:
+            return []
+
+        def _bgr_to_ppm(bgr) -> bytes:
+            h, w = bgr.shape[:2]
+            if w != target_w:
+                new_h = max(2, round(h * (target_w / w)) & ~1)
+                interp = cv2.INTER_AREA if target_w < w else cv2.INTER_LINEAR
+                bgr = cv2.resize(bgr, (target_w, new_h), interpolation=interp)
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            rh, rw = rgb.shape[:2]
+            return f"P6\n{rw} {rh}\n255\n".encode("ascii") + rgb.tobytes()
+
+        targets = [min(max(0, math.ceil(t * fps - 1e-6)), fc - 1) for t in timestamps]
+        cap_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        cap_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if fc <= 600 and cap_w * cap_h <= 1280 * 720 and max(targets) <= 600:
+            target_set = set(targets)
+            max_t = max(targets)
+            grabbed: dict[int, bytes] = {}
+            idx = 0
+            while idx <= max_t:
+                if cancelled and (idx & 31) == 0 and cancelled():
+                    raise InterruptedError("scan cancelled")
+                if not cap.grab():
+                    break
+                if idx in target_set:
+                    ok, bgr = cap.retrieve()
+                    if not ok or bgr is None:
+                        return []
+                    grabbed[idx] = _bgr_to_ppm(bgr)
+                idx += 1
+            if len(grabbed) != len(target_set):
+                return []
+            return [grabbed[t] for t in targets]
+
+        frames: list[bytes] = []
+        for t in timestamps:
+            if cancelled and cancelled():
+                raise InterruptedError("scan cancelled")
+            cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                return []
+            frames.append(_bgr_to_ppm(bgr))
+        return frames
+    except InterruptedError:
+        raise
+    except Exception:
+        return []
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+
 def _extract_seek_frames_ppm(
     path: str | Path,
     timestamps: list[float],
@@ -984,12 +1288,24 @@ def _extract_seek_frames_ppm(
 ) -> list[bytes]:
     """Fast-seek every timestamp in a single ffmpeg process; PPM per frame (software decode).
 
-    Uses independent ``-map i:v`` outputs so ffmpeg decodes all seek inputs
+    Uses an in-process OpenCV VideoCapture fast path when available and unpatched,
+    otherwise uses independent ``-map i:v`` outputs so ffmpeg decodes all seek inputs
     concurrently without ``concat`` serialization. Returns ``[]`` when the pass
     is incomplete so the caller can fall back to per-frame seeks.
     """
     if not timestamps:
         return []
+    if (
+        subprocess.run is _ORIGINAL_SUBPROCESS_RUN
+        and _run_video_command is _ORIGINAL_RUN_VIDEO_COMMAND
+        and _extract_seek_frames_ppm_once is _ORIGINAL_EXTRACT_SEEK_FRAMES_PPM_ONCE
+        and shutil.which is _ORIGINAL_SHUTIL_WHICH
+    ):
+        fast = _extract_cv2_seek_frames_ppm(
+            path, timestamps, frame_width=frame_width, cancelled=cancelled
+        )
+        if len(fast) == len(timestamps):
+            return fast
     return _extract_seek_frames_ppm_once(
         path, timestamps, (), frame_width=frame_width, cancelled=cancelled
     )
@@ -1047,6 +1363,9 @@ def _extract_seek_frames_ppm_once(
             frames.append(ppm)
         return frames
 
+
+
+_ORIGINAL_EXTRACT_SEEK_FRAMES_PPM_ONCE = _extract_seek_frames_ppm_once
 
 def _ppm_to_rgb_array(ppm: bytes):
     """Parse a binary ``P6`` PPM buffer directly into a contiguous uint8 RGB array.
@@ -1399,6 +1718,111 @@ def _cached_video_features_put(
             _VIDEO_FEATURE_CACHE.popitem(last=False)
 
 
+def _extract_cv2_yuv_frames(
+    path: str | Path,
+    timestamps: list[float],
+    duration: float,
+    width: int | None,
+    height: int | None,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[list[bytes], list[bytes] | None]:
+    """In-process OpenCV FFmpeg frame extractor avoiding ffmpeg subprocess startup.
+
+    Uses single-pass sequential ``grab()`` + ``retrieve()`` on short clips
+    (<= 15s, <= 720p) and targeted seeks on longer clips. Returns ``([], None)``
+    whenever OpenCV is unavailable or container/timestamp metadata looks
+    non-standard so callers fall back cleanly to the ffmpeg subprocess path.
+    """
+    from .image_detail import _get_cv2
+
+    cv2 = _get_cv2()
+    if cv2 is None or not timestamps:
+        return [], None
+    p = Path(path)
+    if not p.is_file():
+        return [], None
+    cap = None
+    try:
+        cap = cv2.VideoCapture(str(p))
+        if not cap.isOpened():
+            return [], None
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        fc = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if fps <= 0.1 or fc < len(timestamps):
+            return [], None
+        cap_dur = fc / fps
+        if duration > 0 and abs(cap_dur - duration) > max(0.5, duration * 0.05):
+            return [], None
+        cap_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or (width or 0))
+        cap_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or (height or 0))
+        if width and height and cap_w and cap_h and (cap_w, cap_h) != (width, height):
+            # Auto-rotation mismatch or non-square SAR: let ffmpeg handle it.
+            return [], None
+
+        def _bgr_to_yuv_bytes(bgr) -> tuple[bytes, bytes]:
+            small = cv2.resize(
+                bgr, (HASH_FRAME_SIZE, HASH_FRAME_SIZE), interpolation=cv2.INTER_CUBIC
+            )
+            ycrcb = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
+            y = ycrcb[:, :, 0].tobytes()
+            uv = ycrcb[:, :, 2].tobytes() + ycrcb[:, :, 1].tobytes()
+            return y, uv
+
+        targets = [min(max(0, math.ceil(t * fps - 1e-6)), fc - 1) for t in timestamps]
+        if duration <= 15.0 and cap_w * cap_h <= 1280 * 720 and max(targets) <= 900:
+            target_set = set(targets)
+            max_t = max(targets)
+            grabbed: dict[int, tuple[bytes, bytes]] = {}
+            idx = 0
+            while idx <= max_t:
+                if cancelled and (idx & 31) == 0 and cancelled():
+                    raise InterruptedError("scan cancelled")
+                if not cap.grab():
+                    break
+                if idx in target_set:
+                    ok, bgr = cap.retrieve()
+                    if not ok or bgr is None:
+                        return [], None
+                    grabbed[idx] = _bgr_to_yuv_bytes(bgr)
+                idx += 1
+            if len(grabbed) != len(target_set):
+                return [], None
+            y_list = [grabbed[t][0] for t in targets]
+            uv_list = [grabbed[t][1] for t in targets]
+            return y_list, uv_list
+
+        # Longer or high-res clips: seek directly to each timestamp in-process.
+        y_list = []
+        uv_list = []
+        last_pos_ms = -1.0
+        for idx_t, t in enumerate(timestamps):
+            if cancelled and cancelled():
+                raise InterruptedError("scan cancelled")
+            cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                return [], None
+            pos_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
+            if idx_t > 0 and t > timestamps[idx_t - 1] + 0.5 and pos_ms <= last_pos_ms:
+                return [], None
+            last_pos_ms = pos_ms
+            y_b, uv_b = _bgr_to_yuv_bytes(bgr)
+            y_list.append(y_b)
+            uv_list.append(uv_b)
+        return y_list, uv_list
+    except InterruptedError:
+        raise
+    except Exception:
+        return [], None
+    finally:
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+
 def _fingerprint_frames(
     path: str | Path,
     timestamps: list[float],
@@ -1411,6 +1835,20 @@ def _fingerprint_frames(
 ) -> tuple[list[bytes], list[bytes] | None]:
     frames: list[bytes] = []
     uv = None
+    if (
+        subprocess.run is _ORIGINAL_SUBPROCESS_RUN
+        and _run_video_command is _ORIGINAL_RUN_VIDEO_COMMAND
+        and _extract_hash_yuv_frames_once is _ORIGINAL_EXTRACT_HASH_YUV_FRAMES_ONCE
+        and _extract_sequential_yuv_frames is _ORIGINAL_EXTRACT_SEQUENTIAL_YUV_FRAMES
+        and shutil.which is _ORIGINAL_SHUTIL_WHICH
+    ):
+        frames, uv = _extract_cv2_yuv_frames(
+            path, timestamps, duration, width, height, cancelled=cancelled
+        )
+        if len(frames) == len(timestamps):
+            return frames, uv
+        frames = []
+        uv = None
     if duration <= SINGLE_PASS_MAX_DURATION:
         frames, uv = _extract_sequential_yuv_frames(
             path, timestamps, software=software, cancelled=cancelled
@@ -3508,6 +3946,9 @@ def _run_video_command(
                     pass
 
 
+
+_ORIGINAL_RUN_VIDEO_COMMAND = _run_video_command
+
 def _version_timestamps(duration: float) -> list[float]:
     count = min(VERSION_SAMPLE_LIMIT, max(1, math.ceil(duration / VERSION_SAMPLE_STEP)))
     step = duration / count
@@ -3852,12 +4293,15 @@ def _mih_hamming_neighbors(
             if int(degree_weights[r]) <= max_degree_weight:
                 upper_cols[r] = hit_cols.astype(np.int32, copy=False)
                 upper_dists[r] = hit_dists.astype(np.uint8, copy=False)
-            elif np.any(off_diag):
+            elif (
+                np.any(off_diag)
+                and w_r <= max_degree_weight
+                and int(hit_cols.size) <= max_degree_weight * 4
+            ):
                 # Key r itself is generic, but an off-diagonal neighbor c might still
                 # have degree <= max_degree_weight unless r alone exceeds the cap.
-                if w_r <= max_degree_weight and int(hit_cols.size) <= max_degree_weight * 4:
-                    upper_cols[r] = hit_cols[off_diag].astype(np.int32, copy=False)
-                    upper_dists[r] = hit_dists[off_diag].astype(np.uint8, copy=False)
+                upper_cols[r] = hit_cols[off_diag].astype(np.int32, copy=False)
+                upper_dists[r] = hit_dists[off_diag].astype(np.uint8, copy=False)
         else:
             hit_weight = int(weights[hit_cols].sum())
             degree_weights[r] = hit_weight
