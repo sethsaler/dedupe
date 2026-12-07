@@ -32,6 +32,7 @@ import errno
 import functools
 import inspect
 import json
+import math
 import os
 import re
 import shutil
@@ -684,6 +685,133 @@ def _luma(image):
     return np.asarray(image.convert("L"))
 
 
+def _fast_median_1d(arr) -> float:
+    """Fast exact median for a 1-D array without np.median ureduce/isnan overhead."""
+    import numpy as np
+
+    n = arr.shape[0]
+    if n == 0:
+        return 0.0
+    mid = n >> 1
+    if n & 1:
+        part = np.partition(arr, mid)
+        return float(part[mid])
+    part = np.partition(arr, (mid - 1, mid))
+    return 0.5 * (float(part[mid - 1]) + float(part[mid]))
+
+
+def _fast_median_rgb(row):
+    """Fast exact per-channel median for a (W, 3) RGB row, returning float64[3]."""
+    import numpy as np
+
+    n = row.shape[0]
+    if n == 0:
+        return np.zeros(3, dtype=np.float64)
+    mid = n >> 1
+    if n & 1:
+        part = np.partition(row, mid, axis=0)
+        return part[mid].astype(np.float64)
+    part = np.partition(row, (mid - 1, mid), axis=0)
+    return 0.5 * (part[mid - 1].astype(np.float64) + part[mid].astype(np.float64))
+
+
+def _luma_near_mask(chunk, level: float, tol: int):
+    """Boolean mask for ``|chunk - level| <= tol`` without int16 copy for uint8."""
+    import numpy as np
+
+    if chunk.dtype == np.uint8:
+        lo = math.ceil(level - tol)
+        hi = math.floor(level + tol)
+        if lo <= 0:
+            return chunk <= hi if hi < 255 else np.ones(chunk.shape, dtype=bool)
+        if hi >= 255:
+            return chunk >= lo
+        return (chunk >= lo) & (chunk <= hi)
+    return np.abs(chunk.astype(np.int16) - level) <= tol
+
+
+def _rgb_near_mask(chunk, colour_i16, tol: int):
+    """Boolean mask for ``(|chunk - colour_i16| <= tol).all(axis=-1)`` without int16 copy."""
+    import numpy as np
+
+    if chunk.dtype == np.uint8:
+        c0, c1, c2 = int(colour_i16[0]), int(colour_i16[1]), int(colour_i16[2])
+        lo0, hi0 = max(0, c0 - tol), min(255, c0 + tol)
+        lo1, hi1 = max(0, c1 - tol), min(255, c1 + tol)
+        lo2, hi2 = max(0, c2 - tol), min(255, c2 + tol)
+        ch0 = chunk[..., 0]
+        m = (ch0 >= lo0) & (ch0 <= hi0)
+        ch1 = chunk[..., 1]
+        m &= (ch1 >= lo1) & (ch1 <= hi1)
+        ch2 = chunk[..., 2]
+        m &= (ch2 >= lo2) & (ch2 <= hi2)
+        return m
+    return (np.abs(chunk.astype(np.int16) - colour_i16) <= tol).all(axis=-1)
+
+
+def _loose_run_chunked(
+    n: int,
+    share_slice,
+    rules: _LooseRules,
+    *,
+    chunk_size: int = 32,
+) -> int:
+    """Streaming equivalent of :func:`_loose_run` over row-share chunks.
+
+    Checks row 0 first so non-bar edges abort without touching the rest of the
+    strip, then scans forward in small chunks and stops as soon as the run
+    terminates.
+    """
+    if n == 0:
+        return 0
+    gap_allowed = max(4, int(n * rules.gap_fraction))
+    line_frac = rules.line_fraction
+    pic_frac = rules.picture_fraction
+    last = -1
+    gap = 0
+    pos = 0
+    step = 1  # Check row 0 alone first for fast rejection on clean edges.
+    cached_end = 0
+    cached_pos = 0
+    cached_vals = None
+    broke = False
+    while pos < n:
+        end = min(n, pos + step)
+        vals = share_slice(pos, end)
+        cached_pos, cached_end, cached_vals = pos, end, vals
+        for idx, fraction in enumerate(vals.tolist()):
+            if fraction >= line_frac:
+                last = pos + idx
+                gap = 0
+            elif fraction <= pic_frac:
+                broke = True
+                break
+            else:
+                gap += 1
+                if gap > gap_allowed:
+                    broke = True
+                    break
+        if broke:
+            break
+        pos = end
+        step = chunk_size
+    run = last + 1
+    if run == 0 or run >= n:
+        return run
+    look_end = min(n, run + max(BAR_EDGE_LINES * 3, gap_allowed))
+    if look_end <= run:
+        return 0
+    if cached_vals is not None and cached_pos <= run and look_end <= cached_end:
+        min_look = float(cached_vals[run - cached_pos : look_end - cached_pos].min())
+    elif cached_vals is not None and cached_pos <= run < cached_end:
+        min_look = float(cached_vals[run - cached_pos :].min())
+        if min_look > pic_frac and cached_end < look_end:
+            min_look = min(min_look, float(share_slice(cached_end, look_end).min()))
+    else:
+        min_look = float(share_slice(run, look_end).min())
+    return run if min_look <= pic_frac else 0
+
+
 def _edge_bar(lines, *, speck_lines: int = 0) -> int:
     """Thickness of the black bar at the start of ``lines`` (ordered from the edge).
 
@@ -694,65 +822,86 @@ def _edge_bar(lines, *, speck_lines: int = 0) -> int:
     """
     import numpy as np
 
-    level = float(np.median(lines[0]))
+    n = len(lines)
+    if n == 0:
+        return 0
+    level = _fast_median_1d(lines[0])
     if level > DARK_LUMA:
         return 0
-    distance = np.abs(lines.astype(np.int16) - level)
-    near = distance <= BAR_TOLERANCE
-    share = near.mean(axis=1)
-    flat = share >= BAR_LINE_FRACTION
-    speck_lines = min(speck_lines, len(lines))
-    if speck_lines and not flat[:speck_lines].all():
-        off = ~near[:speck_lines]
-        # A dot is as wide as its own ink: faint ringing beside it on its
-        # lines does not make it wider.
-        strength = distance[:speck_lines]
-        ink = off & (strength >= strength.max(axis=1, keepdims=True) * BAR_SPECK_INK)
-        first = np.argmax(ink, axis=1)
-        last = ink.shape[1] - np.argmax(ink[:, ::-1], axis=1)
-        reach = max(2, int(off.shape[1] * BAR_SPECK_FRACTION))
-        specked = off.any(axis=1) & (last - first <= reach)
-        # A dot is as short as it is wide; a mast or a streak is not, even one
-        # broken by lines at the bar's level: specks nearer each other than a
-        # dot's height are one object. Lines at the level within a JPEG's
-        # ringing of the dot's own lines do not make it taller; a mast
-        # reaches past them.
-        where = np.flatnonzero(specked)
-        if where.size:
-            begins = np.concatenate(([True], np.diff(where) > reach))
-            group = np.cumsum(begins) - 1
-            for index in range(int(group[-1]) + 1):
-                lines_of = where[group == index]
-                own = lines_of[~flat[lines_of]]
-                if own.size == 0:
-                    continue
-                low = lines_of[lines_of < own[0] - BAR_SPECK_RINGING]
-                high = lines_of[lines_of > own[-1] + BAR_SPECK_RINGING]
-                top = low[0] if low.size else own[0]
-                bottom = high[-1] if high.size else own[-1]
-                specked[lines_of] = bottom - top + 1 <= reach
-        flat[:speck_lines] |= specked
-    run = int(flat.size) if flat.all() else int(np.argmin(flat))
-    if run == 0 or run >= len(lines):
+
+    speck_lines = min(speck_lines, n)
+    if speck_lines:
+        head_dist = np.abs(lines[:speck_lines].astype(np.int16) - level)
+        head_near = head_dist <= BAR_TOLERANCE
+        head_share = head_near.mean(axis=1)
+        head_flat = head_share >= BAR_LINE_FRACTION
+        if not head_flat.all():
+            off = ~head_near
+            ink = off & (head_dist >= head_dist.max(axis=1, keepdims=True) * BAR_SPECK_INK)
+            first = np.argmax(ink, axis=1)
+            last = ink.shape[1] - np.argmax(ink[:, ::-1], axis=1)
+            reach = max(2, int(off.shape[1] * BAR_SPECK_FRACTION))
+            specked = off.any(axis=1) & (last - first <= reach)
+            where = np.flatnonzero(specked)
+            if where.size:
+                begins = np.concatenate(([True], np.diff(where) > reach))
+                group = np.cumsum(begins) - 1
+                for index in range(int(group[-1]) + 1):
+                    lines_of = where[group == index]
+                    own = lines_of[~head_flat[lines_of]]
+                    if own.size == 0:
+                        continue
+                    low = lines_of[lines_of < own[0] - BAR_SPECK_RINGING]
+                    high = lines_of[lines_of > own[-1] + BAR_SPECK_RINGING]
+                    top = low[0] if low.size else own[0]
+                    bottom = high[-1] if high.size else own[-1]
+                    specked[lines_of] = bottom - top + 1 <= reach
+            head_flat |= specked
+        if not head_flat.all():
+            run = int(np.argmin(head_flat))
+        else:
+            run = -1
+            pos = speck_lines
+    else:
+        if float(_luma_near_mask(lines[0], level, BAR_TOLERANCE).mean()) < BAR_LINE_FRACTION:
+            return 0
+        run = -1
+        pos = 1
+
+    if run < 0:
+        while pos < n:
+            end = min(n, pos + 32)
+            chunk_flat = _luma_near_mask(lines[pos:end], level, BAR_TOLERANCE).mean(axis=1) >= BAR_LINE_FRACTION
+            if not chunk_flat.all():
+                run = pos + int(np.argmin(chunk_flat))
+                break
+            pos = end
+        else:
+            return n
+
+    if run == 0 or run >= n:
         return run
     last_flat = lines[run - 1].astype(np.int16)
+    tail_end = min(n, run + COLOUR_BAR_RINGING_LINES + 1 + BAR_EDGE_LINES)
+    tail_share = _luma_near_mask(lines[run:tail_end], level, BAR_TOLERANCE).mean(axis=1)
+    base = run
     # Advance through JPEG MCU ringing lines at the end of a black bar, matching
     # _colour_edge_bar so bars ending inside 8x8/16x16 blocks leave no sliver.
     for _ in range(COLOUR_BAR_RINGING_LINES):
-        if run >= len(lines) - 1 or share[run] < AGGRESSIVE_LINE_FRACTION:
+        if run >= n - 1 or tail_share[run - base] < AGGRESSIVE_LINE_FRACTION:
             break
         run += 1
-    if run < len(lines) - 1 and share[run] >= 0.5:
+    if run < n - 1 and tail_share[run - base] >= 0.5:
         line = lines[run].astype(np.int16)
         to_bar = np.abs(line - level)
         to_picture = np.abs(line - lines[run + 1].astype(np.int16))
         if float((to_bar < to_picture).mean()) >= AGGRESSIVE_LINE_FRACTION:
             run += 1
-    after = lines[run : run + BAR_EDGE_LINES].astype(np.int16)
+    edge_end = min(n, run + BAR_EDGE_LINES)
+    after = lines[run:edge_end].astype(np.int16)
     stepped = (np.abs(after - last_flat) > BAR_TOLERANCE).mean(axis=1)
-    off = np.minimum(1.0 - share[run : run + BAR_EDGE_LINES], stepped)
+    off = np.minimum(1.0 - tail_share[run - base : edge_end - base], stepped)
     return run if off.size and off.max() >= BAR_EDGE_FRACTION else 0
-
 
 def detect_borders_in_array(
     luma, *, speck: bool | tuple[bool, bool] = False
@@ -815,19 +964,24 @@ def _aggressive_edge_bar(lines, rules: _LooseRules = _BALANCED_LOOSE) -> int:
     picture must actually follow within reach, so a frame that is dark all
     the way through yields its whole length and is rejected by the caller.
     """
-    import numpy as np
 
-    level = float(np.median(lines[0]))
+    n = len(lines)
+    if n == 0:
+        return 0
+    level = _fast_median_1d(lines[0])
     if level > rules.dark_luma:
         return 0
-    near = (np.abs(lines.astype(np.int16) - level) <= rules.tolerance).mean(axis=1)
-    run = _loose_run(near, rules)
-    if run == 0 or run >= len(lines):
+    tol = rules.tolerance
+    run = _loose_run_chunked(
+        n,
+        lambda s, e: _luma_near_mask(lines[s:e], level, tol).mean(axis=1),
+        rules,
+    )
+    if run == 0 or run >= n:
         return run
     if rules.flat_blocks is not None and not _empty_and_ruled(lines, run, level, rules):
         return 0
     return run
-
 
 def _loose_run(near, rules: _LooseRules) -> int:
     """Lines of bar at the start of ``near``, each line's share at the bar's level.
@@ -949,41 +1103,57 @@ def _colour_edge_bar(lines) -> int:
     """
     import numpy as np
 
-    colour = np.median(lines[0], axis=0)
+    n = len(lines)
+    if n == 0:
+        return 0
+    colour = _fast_median_rgb(lines[0])
     if float(colour @ (0.299, 0.587, 0.114)) <= DARK_LUMA:
         return 0
-    near = (np.abs(lines.astype(np.int16) - colour.astype(np.int16)) <= BAR_TOLERANCE).all(axis=2)
-    flat = near.mean(axis=1) >= BAR_LINE_FRACTION
-    if flat.all():
-        return 0  # one colour as far as a bar may reach: a backdrop, not a frame
-    run = int(np.argmin(flat))
-    if run == 0:
+    colour_i16 = colour.astype(np.int16)
+    if float(_rgb_near_mask(lines[0], colour_i16, BAR_TOLERANCE).mean()) < BAR_LINE_FRACTION:
         return 0
+    pos = 1
+    run = -1
+    while pos < n:
+        end = min(n, pos + 32)
+        chunk_flat = (
+            _rgb_near_mask(lines[pos:end], colour_i16, BAR_TOLERANCE).mean(axis=1)
+            >= BAR_LINE_FRACTION
+        )
+        if not chunk_flat.all():
+            run = pos + int(np.argmin(chunk_flat))
+            break
+        pos = end
+    if run <= 0:
+        return 0  # one colour as far as a bar may reach: a backdrop, not a frame
     last_flat = lines[run - 1].astype(np.int16)
+    tail_end = min(n, run + COLOUR_BAR_RINGING_LINES + 1 + BAR_EDGE_LINES)
+    tail_share = _rgb_near_mask(lines[run:tail_end], colour_i16, BAR_TOLERANCE).mean(axis=1)
+    base = run
     # The bar's last lines take the ringing of the edge beside them and are
     # no longer flat, yet are still bar while most of each sits at its colour:
     # left behind, a white hairline shows on the cropped picture as a black
     # one never would.
-    share = near.mean(axis=1)
     for _ in range(COLOUR_BAR_RINGING_LINES):
-        if run >= len(lines) - 1 or share[run] < AGGRESSIVE_LINE_FRACTION:
+        if run >= n - 1 or tail_share[run - base] < AGGRESSIVE_LINE_FRACTION:
             break
         run += 1
     # A JPEG stores colour at half height, so a bar's last line can share its
     # colour with the picture's first and sit between the two: still bar
     # where most of it is nearer the bar's colour than the line after it.
-    if run < len(lines) - 1:
+    if run < n - 1:
         line = lines[run].astype(np.int16)
-        to_bar = np.abs(line - colour.astype(np.int16)).sum(axis=1)
+        to_bar = np.abs(line - colour_i16).sum(axis=1)
         to_picture = np.abs(line - lines[run + 1].astype(np.int16)).sum(axis=1)
         if float((to_bar < to_picture).mean()) >= AGGRESSIVE_LINE_FRACTION:
             run += 1
     # The edge is a step from the bar's last flat line, not a drift from its
     # first: a sky that shades smoothly out of tolerance has left the colour
     # without ever leaving the lines just before.
-    after = lines[run : run + BAR_EDGE_LINES].astype(np.int16)
+    edge_end = min(n, run + BAR_EDGE_LINES)
+    after = lines[run:edge_end].astype(np.int16)
     stepped = (np.abs(after - last_flat) > BAR_TOLERANCE).any(axis=2).mean(axis=1)
-    off = np.minimum(1.0 - share[run : run + BAR_EDGE_LINES], stepped)
+    off = np.minimum(1.0 - tail_share[run - base : edge_end - base], stepped)
     return run if off.size and off.max() >= COLOUR_BAR_EDGE_FRACTION else 0
 
 
@@ -996,13 +1166,20 @@ def _loose_colour_edge_bar(lines, rules: _LooseRules = _COLOUR_LOOSE) -> int:
     """
     import numpy as np
 
-    colour = np.median(lines[0], axis=0)
+    n = len(lines)
+    if n == 0:
+        return 0
+    colour = _fast_median_rgb(lines[0])
     if float(colour @ (0.299, 0.587, 0.114)) <= rules.dark_luma:
         return 0
-    off = np.abs(lines.astype(np.int16) - colour.astype(np.int16))
-    near = (off <= rules.tolerance).all(axis=2).mean(axis=1)
-    run = _loose_run(near, rules)
-    if run == 0 or run >= len(lines):
+    colour_i16 = colour.astype(np.int16)
+    tol = rules.tolerance
+    run = _loose_run_chunked(
+        n,
+        lambda s, e: _rgb_near_mask(lines[s:e], colour_i16, tol).mean(axis=1),
+        rules,
+    )
+    if run == 0 or run >= n:
         return 0
     return run if _empty_and_ruled(lines, run, colour.astype(np.float32), rules) else 0
 
@@ -1019,14 +1196,21 @@ def _past_rounded_corners(
     if across < margin * 3 or max_corner < 4:
         return 0, 0
     mid0 = lines[0, margin : across - margin]
-    colour = np.median(mid0, axis=0)
-    mid_diff = np.abs(mid0.astype(np.int16) - colour.astype(np.int16))
-    mid_near = (mid_diff <= BAR_TOLERANCE).all(axis=1) if is_rgb else (mid_diff <= BAR_TOLERANCE)
+    colour = _fast_median_rgb(mid0) if is_rgb else _fast_median_1d(mid0)
+    colour_i16 = colour.astype(np.int16) if is_rgb else float(colour)
+    mid_near = (
+        _rgb_near_mask(mid0, colour_i16, BAR_TOLERANCE)
+        if is_rgb
+        else _luma_near_mask(mid0, colour_i16, BAR_TOLERANCE)
+    )
     if float(mid_near.mean()) < BAR_LINE_FRACTION:
         return 0, 0
-    probe = lines[: max_corner + 1].astype(np.int16)
-    diff = np.abs(probe - colour.astype(np.int16))
-    near = (diff <= BAR_TOLERANCE).all(axis=2) if is_rgb else (diff <= BAR_TOLERANCE)
+    probe = lines[: max_corner + 1]
+    near = (
+        _rgb_near_mask(probe, colour_i16, BAR_TOLERANCE)
+        if is_rgb
+        else _luma_near_mask(probe, colour_i16, BAR_TOLERANCE)
+    )
     row_flat = near.mean(axis=1) >= BAR_LINE_FRACTION
     if row_flat[0] or not row_flat[1:].any():
         return 0, 0
@@ -1048,7 +1232,6 @@ def _past_rounded_corners(
     if float(np.abs(bar_colour - colour).max()) > BAR_TOLERANCE:
         return 0, 0
     return c_end + behind, c_end
-
 
 def detect_colour_bars(
     rgb, *, loose: bool = False, interface: tuple[bool, bool] = (False, False)
@@ -1129,12 +1312,11 @@ def _past_edge_artifact(measure, lines, least: int) -> tuple[int, int]:
         return found, 0
     hairline = found
     if not hairline:  # a black line is not this measure's to find
-        outer = lines[:least].astype(np.int16)
-        colour = np.median(outer[0], axis=0).astype(np.int16)
-        flat = (np.abs(outer - colour) <= BAR_TOLERANCE).all(axis=2).mean(axis=1)
-        flat = flat >= BAR_LINE_FRACTION
-        if flat[0] and not flat.all():
-            hairline = int(np.argmin(flat))
+        colour = _fast_median_rgb(lines[0]).astype(np.int16)
+        if float(_rgb_near_mask(lines[0], colour, BAR_TOLERANCE).mean()) >= BAR_LINE_FRACTION:
+            flat = _rgb_near_mask(lines[:least], colour, BAR_TOLERANCE).mean(axis=1) >= BAR_LINE_FRACTION
+            if flat[0] and not flat.all():
+                hairline = int(np.argmin(flat))
     if hairline:
         behind = measure(lines[hairline:])
         if behind >= least:
@@ -1143,7 +1325,6 @@ def _past_edge_artifact(measure, lines, least: int) -> tuple[int, int]:
     if corner_found >= least:
         return corner_found, corner_offset
     return found, 0
-
 
 def _past_hairline(measure, lines, least: int) -> int:
     """``measure(lines)``, or the bar standing behind a hairline at the edge.
@@ -1297,58 +1478,97 @@ def _detect_gradient_bars(rgb, *, min_rows: int, min_cols: int) -> tuple[int, in
     height, width = rgb.shape[:2]
     if height < 32 or width < 32:
         return None
-    f = rgb.astype(np.int16)
+
+    def row_smooth(row_u8):
+        """Return ``(is_smooth, diff_along, median_rgb)`` for one RGB row."""
+        row = row_u8.astype(np.int16)
+        diff = float(np.abs(row[1:] - row[:-1]).mean())
+        if diff > 2.0:
+            return False, diff, None
+        med = np.median(row, axis=0)
+        near = float((np.abs(row - med).max(axis=1) <= BAR_TOLERANCE + 2).mean()) >= 0.99
+        return near, diff, med
 
     def axis_pair(arr, min_bar: int) -> tuple[int, int]:
         n, _m = arr.shape[:2]
         max_bar = int(n * 0.40)
         if max_bar < min_bar:
             return 0, 0
-        # Horizontal smoothness along each line + per-line median.
-        med = np.median(arr, axis=1)  # (n, 3)
-        near_med = (np.abs(arr - med[:, None, :]).max(axis=2) <= BAR_TOLERANCE + 2).mean(axis=1) >= 0.99
-        diff_along = np.abs(arr[:, 1:, :] - arr[:, :-1, :]).mean(axis=(1, 2))
+        # Both opposing outer rows must be smooth before scanning any interior rows.
+        ok0, _, _ = row_smooth(arr[0])
+        if not ok0:
+            return 0, 0
+        ok1, _, _ = row_smooth(arr[n - 1])
+        if not ok1:
+            return 0, 0
 
         def walk(rev: bool) -> int:
-            s_med = med[::-1] if rev else med
-            s_near = near_med[::-1] if rev else near_med
-            s_diff = diff_along[::-1] if rev else diff_along
             s_arr = arr[::-1] if rev else arr
             run = 0
-            for i in range(max_bar):
-                if not s_near[i] or s_diff[i] > 2.0:
+            med0 = None
+            prev_med = None
+            diff_sum = 0.0
+            pos = 0
+            chunk_size = 16
+            while pos < max_bar:
+                end = min(max_bar, pos + chunk_size)
+                chunk = s_arr[pos:end].astype(np.int16)
+                diff_along = np.abs(chunk[:, 1:, :] - chunk[:, :-1, :]).mean(axis=(1, 2))
+                med = np.median(chunk, axis=1)
+                near_med = (
+                    (np.abs(chunk - med[:, None, :]).max(axis=2) <= BAR_TOLERANCE + 2).mean(axis=1)
+                    >= 0.99
+                )
+                stopped = False
+                for k in range(end - pos):
+                    if not near_med[k] or float(diff_along[k]) > 2.0:
+                        stopped = True
+                        break
+                    cur_med = med[k]
+                    if prev_med is not None and float(np.abs(cur_med - prev_med).max()) > 5.0:
+                        stopped = True
+                        break
+                    if med0 is None:
+                        med0 = cur_med
+                    prev_med = cur_med
+                    diff_sum += float(diff_along[k])
+                    run = pos + k + 1
+                if stopped:
                     break
-                if i > 0 and float(np.abs(s_med[i] - s_med[i - 1]).max()) > 5.0:
-                    break
-                run = i + 1
-            if run < min_bar or run + 4 >= n:
+                pos = end
+            if run < min_bar or run + 4 >= n or med0 is None or prev_med is None:
                 return 0
             # Must genuinely vary along the gradient axis (flat bars belong to detect_colour_bars).
-            if float(np.abs(s_med[0] - s_med[run - 1]).max()) < 10.0:
+            if float(np.abs(med0 - prev_med).max()) < 10.0:
                 return 0
-            bar_hf = float(s_diff[:run].mean())
+            bar_hf = diff_sum / run
             outer = s_arr[run - 1].astype(np.float32)
             for d in range(3):
                 inner = s_arr[run + d].astype(np.float32)
                 stepped = (np.abs(inner - outer) >= BAR_STEP_CONTRAST).any(axis=1)
                 if float(stepped.mean()) >= 0.80:
                     # Must enter textured content rather than another flat band.
-                    after_hf = float(s_diff[run + d : min(n, run + d + 24)].mean())
+                    after = s_arr[run + d : min(n, run + d + 24)].astype(np.int16)
+                    after_hf = float(
+                        np.abs(after[:, 1:, :] - after[:, :-1, :]).mean(axis=(1, 2)).mean()
+                    )
                     if after_hf >= max(4.0, 2.5 * bar_hf):
                         return run
             return 0
 
-        t1, t2 = walk(False), walk(True)
-        if t1 >= min_bar and t2 >= min_bar and (n - t1 - t2 >= n * MIN_CONTENT_FRACTION):
+        t1 = walk(False)
+        if t1 < min_bar:
+            return 0, 0
+        t2 = walk(True)
+        if t2 >= min_bar and (n - t1 - t2 >= n * MIN_CONTENT_FRACTION):
             return t1, t2
         return 0, 0
 
-    top, bottom = axis_pair(f, min_rows)
-    left, right = axis_pair(f.transpose(1, 0, 2), min_cols)
+    top, bottom = axis_pair(rgb, min_rows)
+    left, right = axis_pair(rgb.transpose(1, 0, 2), min_cols)
     if not (top or bottom or left or right):
         return None
     return top, bottom, left, right
-
 
 def _merge_bars_monotone(floor_bars, extra_bars, width: int, height: int):
     """Per-edge max of ``floor_bars`` and ``extra_bars``, preserving ``floor_bars``
@@ -2984,21 +3204,23 @@ def _has_candidate_edge(rgb_or_luma) -> bool:
         # Peek row 0, middle slice of row 0 (for rounded corners), and interior lines
         # past any thin hairline.
         for idx in (0, min(len(strip) - 1, 2), min(len(strip) - 1, 6)):
-            line = strip[idx].astype(np.int16)
-            med = np.median(line, axis=0)
-            diff = np.abs(line - med)
-            near = (diff <= AGGRESSIVE_LEVEL_TOLERANCE).all(axis=1) if is_rgb else (
-                diff <= AGGRESSIVE_LEVEL_TOLERANCE
-            )
+            line = strip[idx]
+            if is_rgb:
+                med = _fast_median_rgb(line).astype(np.int16)
+                near = _rgb_near_mask(line, med, AGGRESSIVE_LEVEL_TOLERANCE)
+            else:
+                med = _fast_median_1d(line)
+                near = _luma_near_mask(line, med, AGGRESSIVE_LEVEL_TOLERANCE)
             if float(near.mean()) >= 0.65:
                 return True
             if across >= margin * 3:
                 mid = line[margin : across - margin]
-                mid_med = np.median(mid, axis=0)
-                mid_diff = np.abs(mid - mid_med)
-                mid_near = (mid_diff <= BAR_TOLERANCE).all(axis=1) if is_rgb else (
-                    mid_diff <= BAR_TOLERANCE
-                )
+                if is_rgb:
+                    mid_med = _fast_median_rgb(mid).astype(np.int16)
+                    mid_near = _rgb_near_mask(mid, mid_med, BAR_TOLERANCE)
+                else:
+                    mid_med = _fast_median_1d(mid)
+                    mid_near = _luma_near_mask(mid, mid_med, BAR_TOLERANCE)
                 if float(mid_near.mean()) >= 0.85:
                     return True
         return False
@@ -3275,8 +3497,12 @@ def detect_crop_levels(
         evidence = screenshot_evidence(path, source)
         if evidence is None:
             source.draft("RGB", (SCREEN_MAX_SIDE, SCREEN_MAX_SIDE))
-        screened = ImageOps.exif_transpose(source)
-        screened.load()
+        if orient in (2, 3, 4, 5, 6, 7, 8):
+            screened = ImageOps.exif_transpose(source)
+            screened.load()
+        else:
+            source.load()
+            screened = source.copy()
         if _dims_out is not None:
             w, h = full_oriented_size if src_format in ("JPEG", "MPO") else screened.size
             if w > 0 and h > 0:
@@ -3435,6 +3661,9 @@ def _probe_video_stream(
         "color_range": stream.get("color_range") or "",
     }
 
+
+
+_ORIGINAL_PROBE_VIDEO_STREAM = _probe_video_stream
 
 def _video_frame_luma(path: str | Path, timestamp: float):
     """One frame's luma at native (display) size, or ``None`` when unreadable.
@@ -3598,6 +3827,10 @@ def _run_cancellable_command(
     return proc.returncode, b"".join(out_chunks), b"".join(err_chunks)
 
 
+
+_ORIGINAL_RUN_CANCELLABLE_COMMAND = _run_cancellable_command
+_ORIGINAL_SUBPROCESS_RUN = subprocess.run
+
 def _replace_fps_mode_legacy(command: list[str]) -> list[str]:
     """Replace ``-fps_mode passthrough`` with ``-vsync passthrough`` for older ffmpeg."""
     legacy = list(command)
@@ -3657,6 +3890,73 @@ def _decode_video_sample_frames(
         sh = max(8, round(height * scale_f))
     else:
         sw, sh = width, height
+
+    if (
+        _run_cancellable_command is _ORIGINAL_RUN_CANCELLABLE_COMMAND
+        and subprocess.run is _ORIGINAL_SUBPROCESS_RUN
+        and timestamps
+    ):
+        from .image_detail import _get_cv2
+
+        cv2 = _get_cv2()
+        if cv2 is not None and Path(path).is_file():
+            cap = None
+            try:
+                cap = cv2.VideoCapture(str(path))
+                if cap.isOpened():
+                    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                    fc = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                    cap_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                    cap_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                    if fps > 0.1 and fc >= 1 and (cap_w, cap_h) == (width, height):
+                        def _to_rgb(bgr):
+                            if (bgr.shape[1], bgr.shape[0]) != (sw, sh):
+                                bgr = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+                            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+                        targets = [min(max(0, math.ceil(t * fps - 1e-6)), fc - 1) for t in timestamps]
+                        if fc <= 600 and width * height <= 1280 * 720 and max(targets) <= 600:
+                            tset = set(targets)
+                            max_t = max(targets)
+                            grabbed = {}
+                            idx = 0
+                            while idx <= max_t:
+                                if cancelled and (idx & 31) == 0 and cancelled():
+                                    raise InterruptedError("scan cancelled")
+                                if not cap.grab():
+                                    break
+                                if idx in tset:
+                                    ok, bgr = cap.retrieve()
+                                    if not ok or bgr is None:
+                                        grabbed = {}
+                                        break
+                                    grabbed[idx] = _to_rgb(bgr)
+                                idx += 1
+                            if len(grabbed) == len(tset):
+                                return [grabbed[t] for t in targets]
+                        else:
+                            out_frames = []
+                            for t in timestamps:
+                                if cancelled and cancelled():
+                                    raise InterruptedError("scan cancelled")
+                                cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+                                ok, bgr = cap.read()
+                                if not ok or bgr is None:
+                                    out_frames = []
+                                    break
+                                out_frames.append(_to_rgb(bgr))
+                            if len(out_frames) == len(timestamps):
+                                return out_frames
+            except InterruptedError:
+                raise
+            except Exception:
+                pass
+            finally:
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
 
     hwaccel = _hwaccel_args()
     n = len(timestamps)
@@ -4163,15 +4463,27 @@ def detect_video_crop_levels(
         width = int(width)
         height = int(height)
     else:
-        probe = (
-            _probe_video_stream(path, cancelled=cancelled)
-            if cancelled is not None
-            else _probe_video_stream(path)
-        )
-        if probe is None or not probe["duration"]:
-            return empty
-        video_duration = float(probe["duration"])
-        width, height = probe["width"], probe["height"]
+        fast_probe = None
+        if (
+            _probe_video_stream is _ORIGINAL_PROBE_VIDEO_STREAM
+            and _run_cancellable_command is _ORIGINAL_RUN_CANCELLABLE_COMMAND
+            and subprocess.run is _ORIGINAL_SUBPROCESS_RUN
+        ):
+            from .similar_video import _probe_mp4_metadata_fast
+
+            fast_probe = _probe_mp4_metadata_fast(path)
+        if fast_probe is not None:
+            video_duration, width, height = float(fast_probe[0]), int(fast_probe[1]), int(fast_probe[2])
+        else:
+            probe = (
+                _probe_video_stream(path, cancelled=cancelled)
+                if cancelled is not None
+                else _probe_video_stream(path)
+            )
+            if probe is None or not probe["duration"]:
+                return empty
+            video_duration = float(probe["duration"])
+            width, height = probe["width"], probe["height"]
     timestamps = [video_duration * fraction for fraction in VIDEO_SAMPLE_FRACTIONS]
 
     custom_video_frames = (

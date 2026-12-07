@@ -215,6 +215,10 @@ def _features(
     keypoints, descriptors = cv2.ORB_create(
         nfeatures=1800, edgeThreshold=edge_threshold, patchSize=edge_threshold
     ).detectAndCompute(pixels, None)
+    if descriptors is not None and len(keypoints) > 800:
+        order = np.argsort([-kp.response for kp in keypoints], kind="mergesort")
+        keypoints = tuple(keypoints[i] for i in order)
+        descriptors = np.ascontiguousarray(descriptors[order])
     return pixels, keypoints, descriptors, monochrome, cbcr
 
 
@@ -234,9 +238,15 @@ def _flipped_orb_features(
     flipped = cv2.flip(pixels, 1)
     fh, fw = flipped.shape
     edge_threshold = min(31, max(7, min(fh, fw) // 4))
+    import numpy as np
+
     kp_f, desc_f = cv2.ORB_create(
         nfeatures=1800, edgeThreshold=edge_threshold, patchSize=edge_threshold
     ).detectAndCompute(flipped, None)
+    if desc_f is not None and len(kp_f) > 800:
+        order = np.argsort([-kp.response for kp in kp_f], kind="mergesort")
+        kp_f = tuple(kp_f[i] for i in order)
+        desc_f = np.ascontiguousarray(desc_f[order])
     flipped_cbcr = cbcr[:, ::-1] if cbcr is not None else None
     return flipped, kp_f, desc_f, flipped_cbcr
 
@@ -366,21 +376,33 @@ def _tone_curve(source, target, valid):
     """
     import numpy as np
 
-    # Both images contain 8-bit levels. A joint histogram gives the same
-    # per-level medians without sorting every valid pixel.
-    bins = source[valid].astype(np.intp) * 256 + target[valid]
-    counts = np.bincount(bins, minlength=256 * 256).reshape(256, 256)
+    cv2 = _cv2()
+    if (
+        source.dtype == np.uint8
+        and target.dtype == np.uint8
+        and source.size <= 2**24
+    ):
+        mask_u8 = valid.astype(np.uint8)
+        counts = cv2.calcHist(
+            [source, target], [0, 1], mask_u8, [256, 256], [0, 256, 0, 256]
+        ).astype(np.int32)
+    else:
+        bins = source[valid].astype(np.intp) * 256 + target[valid]
+        counts = np.bincount(bins, minlength=256 * 256).reshape(256, 256)
     totals = counts.sum(axis=1)
     known = totals >= TONE_CURVE_MIN_SAMPLES
-    if known.sum() < 2:
+    if int(known.sum()) < 2:
         return source
+    k_totals = totals[known]
     cumulative = counts[known].cumsum(axis=1)
-    middle = totals[known, None] // 2
-    lower = (cumulative > (totals[known, None] - 1) // 2).argmax(axis=1)
-    upper = (cumulative > middle).argmax(axis=1)
-    curve = np.interp(np.arange(256), np.flatnonzero(known), (lower + upper) / 2)
-    curve = np.maximum.accumulate(curve)
-    return np.clip(curve[source], 0, 255).astype(np.uint8)
+    lower = (cumulative > ((k_totals - 1) // 2)[:, None]).argmax(axis=1)
+    upper = (cumulative > (k_totals // 2)[:, None]).argmax(axis=1)
+    curve = np.interp(np.arange(256), np.flatnonzero(known), (lower + upper) * 0.5)
+    np.maximum.accumulate(curve, out=curve)
+    lut = np.clip(curve, 0, 255).astype(np.uint8)
+    if source.dtype == np.uint8:
+        return cv2.LUT(source, lut)
+    return lut[source]
 
 
 def _gray_shape(path: str, crop: tuple[int, int, int, int] | None = None):
@@ -440,7 +462,17 @@ def _estimate_affine_partial(cv2, points_a, points_b):
 def _match_descriptors(cv2, desc_a, desc_b, norm: int):
     if desc_a is None or desc_b is None or len(desc_a) < 2 or len(desc_b) < 2:
         return []
-    pairs = cv2.BFMatcher(norm).knnMatch(desc_a, desc_b, k=2)
+    matcher = cv2.BFMatcher(norm)
+    if norm == cv2.NORM_HAMMING and len(desc_a) > 650 and len(desc_b) > 650:
+        fast_pairs = matcher.knnMatch(desc_a[:600], desc_b[:600], k=2)
+        fast_good = [
+            pair[0]
+            for pair in fast_pairs
+            if len(pair) == 2 and pair[0].distance < 0.7 * pair[1].distance
+        ]
+        if len(fast_good) >= 60:
+            return fast_good
+    pairs = matcher.knnMatch(desc_a, desc_b, k=2)
     return [
         pair[0]
         for pair in pairs
@@ -451,13 +483,22 @@ def _match_descriptors(cv2, desc_a, desc_b, norm: int):
 def _overlap_tile_mean(warped, right, overlap) -> float | None:
     import numpy as np
 
-    a = warped[overlap].astype(float) / 255.0
-    b = right[overlap].astype(float) / 255.0
-    var_a = float(a.var())
-    if a.std() < 0.04 or b.std() < 0.04 or var_a <= 1e-12:
+    a = warped[overlap][::4].astype(np.float32) * (1.0 / 255.0)
+    b = right[overlap][::4].astype(np.float32) * (1.0 / 255.0)
+    n = a.size
+    if n < 2:
         return None
-    scale = float(np.clip(np.cov(a, b)[0, 1] / var_a, 0.4, 2.5))
-    bias = float(b.mean() - scale * a.mean())
+    ma = float(a.mean())
+    mb = float(b.mean())
+    da = a - ma
+    db = b - mb
+    var_a = float(np.dot(da, da) / n)
+    var_b = float(np.dot(db, db) / n)
+    if var_a < 0.0016 or var_b < 0.0016:
+        return None
+    cov = float(np.dot(da, db) / (n - 1))
+    scale = float(np.clip(cov / var_a, 0.4, 2.5))
+    bias = mb - scale * ma
     return float(np.abs(a * scale + bias - b).mean())
 
 
@@ -636,7 +677,7 @@ def _aligned_verdict_with_match_info(
             # Optional subpixel ECC refinement when it improves overlap alignment.
             if hasattr(cv2, "findTransformECC") and hasattr(cv2, "TERM_CRITERIA_EPS"):
                 base_err = _overlap_tile_mean(warped, right, overlap)
-                if base_err is not None and base_err < 0.08:
+                if base_err is not None and 0.012 <= base_err < 0.08:
                     motion = (
                         cv2.MOTION_EUCLIDEAN
                         if 0.98 <= scale <= 1.02
@@ -704,13 +745,27 @@ def _aligned_verdict_with_match_info(
             )
 
             # Fit linear brightness/contrast remainder, then inspect an exact 8x8 tile grid.
-            a = warped_toned[overlap].astype(float) / 255
-            b = right_toned[overlap].astype(float) / 255
-            if a.std() < 0.04 or b.std() < 0.04:
+            a = warped_toned[overlap].astype(np.float32) * (1.0 / 255.0)
+            b = right_toned[overlap].astype(np.float32) * (1.0 / 255.0)
+            n = a.size
+            if n < 2:
                 return None
-            gain = float(np.clip(np.cov(a, b)[0, 1] / a.var(), 0.4, 2.5))
-            bias = float(b.mean() - gain * a.mean())
-            residual = np.abs((warped_toned.astype(float) / 255) * gain + bias - right_toned / 255)
+            ma = float(a.mean())
+            mb = float(b.mean())
+            da = a - ma
+            db = b - mb
+            var_a = float(np.dot(da, da) / n)
+            var_b = float(np.dot(db, db) / n)
+            if var_a < 0.0016 or var_b < 0.0016:
+                return None
+            cov = float(np.dot(da, db) / (n - 1))
+            gain = float(np.clip(cov / var_a, 0.4, 2.5))
+            bias = mb - gain * ma
+            residual = np.abs(
+                warped_toned.astype(np.float32) * (gain / 255.0)
+                + bias
+                - right_toned.astype(np.float32) * (1.0 / 255.0)
+            )
             if height >= 8 and width >= 8 and height % 8 == 0 and width % 8 == 0:
                 bh, bw = height // 8, width // 8
                 ov_blocks = overlap.reshape(8, bh, 8, bw)

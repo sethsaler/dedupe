@@ -137,6 +137,10 @@ _HEIF_LOCK = threading.Lock()
 _HEIF_REGISTERED = False
 _LAST_DENSE_FAILURE = threading.local()
 _CAPTURE_METADATA_LOCK = threading.Lock()
+_PREDECODED_LOCK = threading.Lock()
+_PREDECODED_VERIFICATION_FRAMES: dict[tuple[str, int, int, int], tuple] = {}
+IMAGE_PAIR_VERIFY_VERSION = "img-pair-v1"
+
 _CAPTURE_METADATA_CACHE: dict[tuple[str, int, int, int], bool] = {}
 _EXIF_TRANSPOSE_ORIENTATIONS = frozenset({2, 3, 4, 5, 6, 7, 8})
 _ICC_PROBE_LEVELS = (0, 64, 128, 192, 255)
@@ -423,11 +427,22 @@ def _dct_block_to_hex(d8) -> str:
     return _bits_to_hex64((d8 > np.median(d8)).ravel())
 
 
+def _resize_gray_32(gray_pil, gray_arr=None):
+    """Downscale a grayscale frame to 32x32 for pHash (exact LANCZOS with reducing_gap=3.0)."""
+    from PIL import Image as PILImage
+
+    if gray_pil.size == (32, 32):
+        return gray_pil
+    return gray_pil.resize((32, 32), PILImage.Resampling.LANCZOS, reducing_gap=3.0)
+
+
 def _dhash_hex_from_gray(gray) -> str:
     import numpy as np
     from PIL import Image as PILImage
 
-    pixels = np.asarray(gray.resize((9, 8), PILImage.Resampling.LANCZOS))
+    pixels = np.asarray(
+        gray.resize((9, 8), PILImage.Resampling.LANCZOS, reducing_gap=3.0)
+    )
     return _bits_to_hex64((pixels[:, 1:] > pixels[:, :-1]).ravel())
 
 
@@ -522,17 +537,18 @@ def _compute_image_fingerprint_full(
             _store_capture_metadata(path, has_capture_meta)
         img, width, height, animated = _upright_hash_source(img, exif=exif, animated=animated)
 
+        has_alpha_src = _has_alpha_channel(img)
         frames = _hash_frames(img, animated=animated)
         # Candidate lookup uses the first frame. Verification below preserves
         # frame order; XOR used to erase order and cancel repeated frame hashes.
         gray0 = frames[0].convert("L")
-        d8_0 = _phash_dct_block(gray0.resize((32, 32), Image.Resampling.LANCZOS))
+        d8_0 = _phash_dct_block(_resize_gray_32(gray0))
         phash = _dct_block_to_hex(d8_0)
         dhash = _dhash_hex_from_gray(gray0)
         if animated and len(frames) > 1:
             mid_gray = frames[len(frames) // 2].convert("L")
             mid_phash: str | None = _dct_block_to_hex(
-                _phash_dct_block(mid_gray.resize((32, 32), Image.Resampling.LANCZOS))
+                _phash_dct_block(_resize_gray_32(mid_gray))
             )
         else:
             mid_phash = None
@@ -543,9 +559,11 @@ def _compute_image_fingerprint_full(
                 # Repeated playback samples may point to the same decoded GIF frame.
                 tile_values = []
                 previous = None
-                for frame in frames:
+                for idx_f, frame in enumerate(frames):
                     if frame is not previous:
-                        frame_tiles = _tile_phashes_from_image(frame)
+                        frame_tiles = _tile_phashes_from_image(
+                            frame, gray_pil=gray0 if idx_f == 0 else None
+                        )
                         previous = frame
                     tile_values.extend(frame_tiles)
                 tiles = tuple(tile_values)
@@ -555,6 +573,27 @@ def _compute_image_fingerprint_full(
         orientations: tuple[str, ...] | None = None
         if with_orientations and not animated:
             orientations = _orientation_phashes_from_dct(d8_0)
+
+        # If the image was not downscaled below DETAIL_MAX_SIDE and is opaque,
+        # the decoded frames are already full verification quality — retain
+        # them in the bounded pre-decode cache to avoid re-reading from disk.
+        if (
+            not has_alpha_src
+            and width is not None
+            and height is not None
+            and max(width, height) <= HASH_MAX_SIDE
+        ):
+            skey = _stat_key(str(path))
+            if skey is not None:
+                with _PREDECODED_LOCK:
+                    if len(_PREDECODED_VERIFICATION_FRAMES) < DETAIL_CACHE_SIZE:
+                        _PREDECODED_VERIFICATION_FRAMES[skey] = (
+                            tuple(frames),
+                            None,
+                            width,
+                            height,
+                            animated,
+                        )
 
         return phash, dhash, width, height, tiles, orientations, animated, mid_phash, has_capture_meta
 
@@ -700,28 +739,25 @@ def _image_hash_job(
         return path, None, None, None, None, None, None, None, f"{ERROR_IMAGE_HASH_FAILED}: {exc}"
 
 
-def _tile_phashes_from_image(img, comparison_side: int = TILE_NORMALIZE) -> list[str]:
+def _tile_phashes_from_image(
+    img, comparison_side: int = TILE_NORMALIZE, *, gray_pil=None, gray_arr=None
+) -> list[str]:
     """pHash of 4 quadrants + center crop after size normalization."""
     import numpy as np
     from PIL import Image as PILImage
 
-    # Letterbox into a fixed square so aspect ratio is preserved and scales match.
-    canvas = PILImage.new("RGB", (TILE_NORMALIZE, TILE_NORMALIZE), (0, 0, 0))
-    if img.mode == "RGB":
-        target = _thumbnail_size(img.width, img.height, comparison_side)
-        src = (
-            img.resize(target, PILImage.Resampling.BILINEAR, reducing_gap=2.0)
-            if target is not None
-            else img
-        )
-    else:
-        src = img.convert("RGB")
-        src.thumbnail((comparison_side, comparison_side), PILImage.Resampling.BILINEAR)
-    ox = (TILE_NORMALIZE - src.width) // 2
-    oy = (TILE_NORMALIZE - src.height) // 2
-    canvas.paste(src, (ox, oy))
-
     w = h = TILE_NORMALIZE
+    g = gray_pil if gray_pil is not None else (img if img.mode == "L" else img.convert("L"))
+    canvas = PILImage.new("L", (TILE_NORMALIZE, TILE_NORMALIZE), 0)
+    target = _thumbnail_size(g.width, g.height, comparison_side)
+    src_pil = (
+        g.resize(target, PILImage.Resampling.BILINEAR, reducing_gap=2.0)
+        if target is not None
+        else g
+    )
+    ox = (TILE_NORMALIZE - src_pil.width) // 2
+    oy = (TILE_NORMALIZE - src_pil.height) // 2
+    canvas.paste(src_pil, (ox, oy))
     regions = (
         (0, 0, w // 2, h // 2),
         (w // 2, 0, w, h // 2),
@@ -733,7 +769,9 @@ def _tile_phashes_from_image(img, comparison_side: int = TILE_NORMALIZE) -> list
     batch = np.stack(
         [
             np.asarray(
-                canvas.crop(box).convert("L").resize((32, 32), PILImage.Resampling.LANCZOS),
+                canvas.crop(box).resize(
+                    (32, 32), PILImage.Resampling.LANCZOS, reducing_gap=2.0
+                ),
                 dtype=np.float64,
             )
             for box in regions
@@ -742,7 +780,6 @@ def _tile_phashes_from_image(img, comparison_side: int = TILE_NORMALIZE) -> list
     d8_batch = (basis @ batch) @ basis_t
     d8_batch[np.abs(d8_batch) < 1e-9] = 0.0
     return [_dct_block_to_hex(d8_batch[i]) for i in range(5)]
-
 
 def _stat_key(path: str) -> tuple[str, int, int, int] | None:
     try:
@@ -806,6 +843,10 @@ def _verification_frames_cached(path: str, size: int, mtime_ns: int, ctime_ns: i
     via ``ctime_ns``). For opaque images, ``rgba_frames`` is ``None`` so we
     avoid allocating full 768×768 RGBA buffers just to downscale to 128×128.
     """
+    with _PREDECODED_LOCK:
+        pre = _PREDECODED_VERIFICATION_FRAMES.get((path, size, mtime_ns, ctime_ns))
+    if pre is not None:
+        return pre
     ensure_heif_registered()
     from PIL import Image
 
@@ -1066,6 +1107,43 @@ def _dense_chroma_difference(ta, tb) -> tuple[float, float]:
     return _block_means(diff)
 
 
+@lru_cache(maxsize=DENSE_CACHE_SIZE)
+def _dense_arrays_cached(
+    path: str,
+    size: int,
+    mtime_ns: int,
+    ctime_ns: int,
+    orientation: str | None = None,
+    crop: tuple[int, int, int, int] | None = None,
+):
+    """Precomputed ``(color_u8, gray_u8, cbcr_u8, has_alpha)`` per dense thumb frame."""
+    import numpy as np
+
+    thumbs = _dense_thumbs_cached(path, size, mtime_ns, ctime_ns, orientation, crop)
+    if thumbs is None:
+        return None
+    out = []
+    for t in thumbs:
+        has_alpha = t.mode != "RGB"
+        col = np.asarray(t if not has_alpha else (t if t.mode == "RGBA" else t.convert("RGBA")))
+        gray = np.asarray(t.convert("L"))
+        cbcr = np.asarray(t.convert("YCbCr"))[:, :, 1:]
+        out.append((col, gray, cbcr, has_alpha))
+    return tuple(out)
+
+
+def _dense_arrays_for_path(
+    path: str,
+    orientation: str | None = None,
+    *,
+    crop: tuple[int, int, int, int] | None = None,
+):
+    key = _stat_key(path)
+    if key is None:
+        return None
+    return _dense_arrays_cached(*key, orientation, crop)
+
+
 @lru_cache(maxsize=DETAIL_CACHE_SIZE)
 def _detail_frames_cached(
     path: str,
@@ -1082,11 +1160,41 @@ def _detail_frames_cached(
     return tuple(_crop_frame(frame, crop, orig_w, orig_h).convert("L") for frame in rgb)
 
 
+@lru_cache(maxsize=DETAIL_CACHE_SIZE)
+def _detail_blur_cached(
+    path: str,
+    size: int,
+    mtime_ns: int,
+    ctime_ns: int,
+    crop: tuple[int, int, int, int] | None = None,
+):
+    """Precomputed ``(pil_frame, gray_u8, lazy_blur_slot)`` per detail frame.
+
+    ``lazy_blur_slot`` holds ``[None]`` and is populated on demand only when the
+    frame is used as the unmodified target side in ``aligned_detail_matches``,
+    so a keeper compared against 71 siblings blurs once instead of 71 times
+    while siblings that get tone-mapped never waste an unused blur.
+    """
+    import numpy as np
+
+    frames = _detail_frames_cached(path, size, mtime_ns, ctime_ns, crop)
+    if frames is None:
+        return None
+    return tuple((frame, np.asarray(frame), [None]) for frame in frames)
+
+
 def _detail_frames_for_path(path: str, crop: tuple[int, int, int, int] | None = None):
     key = _stat_key(path)
     if key is None:
         return None
     return _detail_frames_cached(*key, crop)
+
+
+def _detail_blur_for_path(path: str, crop: tuple[int, int, int, int] | None = None):
+    key = _stat_key(path)
+    if key is None:
+        return None
+    return _detail_blur_cached(*key, crop)
 
 
 def _fine_detail_matches(
@@ -1101,19 +1209,40 @@ def _fine_detail_matches(
 
     from .image_detail import aligned_detail_matches
 
-    left = _detail_frames_for_path(path_a, crop=crop_a)
-    right = _detail_frames_for_path(path_b, crop=crop_b)
+    left = _detail_blur_for_path(path_a, crop=crop_a)
+    right = _detail_blur_for_path(path_b, crop=crop_b)
     if not left or not right or len(left) != len(right):
         return False
 
-    def pair_matches(a_frame, b_frame) -> bool:
-        a_turned = _orient(a_frame, orientation_a)
+    def pair_matches(a_entry, b_entry) -> bool:
+        a_frame, a_arr, a_blur = a_entry
+        b_frame, b_arr, b_blur = b_entry
+        if orientation_a is None:
+            if a_frame.size == b_frame.size:
+                return aligned_detail_matches(
+                    a_arr, b_arr, _left_blur=a_blur, _right_blur=b_blur
+                )
+            a_turned = a_frame
+            a_turned_blur = None
+        else:
+            a_turned = _orient(a_frame, orientation_a)
+            a_turned_blur = None
         # Never invent detail by enlarging a small download. Both images get
         # the same sampling grid at the lower available resolution.
         size = min(a_turned.width, b_frame.width), min(a_turned.height, b_frame.height)
-        a_cmp = a_turned if a_turned.size == size else a_turned.resize(size, Image.Resampling.LANCZOS)
-        b_cmp = b_frame if b_frame.size == size else b_frame.resize(size, Image.Resampling.LANCZOS)
-        return aligned_detail_matches(a_cmp, b_cmp)
+        if a_turned.size == size:
+            a_cmp = a_arr if orientation_a is None else a_turned
+            lb = a_blur if orientation_a is None else a_turned_blur
+        else:
+            a_cmp = a_turned.resize(size, Image.Resampling.LANCZOS)
+            lb = None
+        if b_frame.size == size:
+            b_cmp = b_arr
+            rb = b_blur
+        else:
+            b_cmp = b_frame.resize(size, Image.Resampling.LANCZOS)
+            rb = None
+        return aligned_detail_matches(a_cmp, b_cmp, _left_blur=lb, _right_blur=rb)
 
     if all(pair_matches(a, b) for a, b in zip(left, right, strict=True)):
         return True
@@ -1153,6 +1282,71 @@ def dense_difference(
         sum(mean for mean, _worst in differences) / len(differences),
         max(worst for _mean, worst in differences),
     )
+
+
+def _absdiff_u8(a, b):
+    from .image_detail import _get_cv2
+
+    cv2 = _get_cv2()
+    if cv2 is not None:
+        return cv2.absdiff(a, b)
+    import numpy as np
+
+    return np.abs(a.astype(np.int16) - b.astype(np.int16))
+
+
+def _dense_array_pair_ok(
+    da,
+    db,
+    local_max: float,
+    concentration: float,
+    *,
+    chroma_only_flag: list[bool] | None = None,
+) -> bool:
+    import numpy as np
+
+    col_a, gray_a, cbcr_a, alpha_a = da
+    col_b, gray_b, cbcr_b, alpha_b = db
+    if not alpha_a and not alpha_b:
+        color_diff = _absdiff_u8(col_a, col_b)
+        if float(color_diff.reshape(-1, 3).mean(axis=0).max()) > DEFAULT_DENSE_COLOR_MEAN_MAX:
+            return False
+        has_alpha_pair = False
+    else:
+        if not alpha_a:
+            a_rgba = np.empty((*col_a.shape[:2], 4), dtype=np.uint8)
+            a_rgba[:, :, :3] = col_a
+            a_rgba[:, :, 3] = 255
+        else:
+            a_rgba = col_a
+        if not alpha_b:
+            b_rgba = np.empty((*col_b.shape[:2], 4), dtype=np.uint8)
+            b_rgba[:, :, :3] = col_b
+            b_rgba[:, :, 3] = 255
+        else:
+            b_rgba = col_b
+        color_diff = _absdiff_u8(a_rgba, b_rgba)
+        if float(color_diff.reshape(-1, 4).mean(axis=0).max()) > DEFAULT_DENSE_COLOR_MEAN_MAX:
+            return False
+        has_alpha_pair = True
+    mean, worst = _block_means(_absdiff_u8(gray_a, gray_b))
+    if worst > local_max and mean > 0 and worst / mean > concentration:
+        return False
+    # Alpha-only edits can reveal/hide a local subject without changing RGB.
+    if has_alpha_pair and np.any(color_diff[:, :, 3]):
+        mean, worst = _block_means(color_diff[:, :, 3])
+        if worst > local_max and mean > 0 and worst / mean > concentration:
+            return False
+    # Isoluminant local patches keep grayscale identical while shifting Cb/Cr.
+    c_mean, c_worst = _block_means(_absdiff_u8(cbcr_a, cbcr_b).max(axis=2))
+    chroma_limit = max(local_max * 2.0, 6.0)
+    if c_worst > DEFAULT_DENSE_COLOR_MEAN_MAX * 2.0 or (
+        c_worst > chroma_limit and c_mean > 0 and c_worst / c_mean > concentration
+    ):
+        if chroma_only_flag is not None:
+            chroma_only_flag[0] = True
+        return False
+    return True
 
 
 def _dense_frame_pair_ok(
@@ -1200,7 +1394,6 @@ def _dense_frame_pair_ok(
         return False
     return True
 
-
 def is_dense_match(
     path_a: str,
     path_b: str,
@@ -1219,15 +1412,15 @@ def is_dense_match(
     thumbnails cannot verify a match, even when cached tile hashes agree.
     """
     _LAST_DENSE_FAILURE.aligned_local_reject = False
-    frames_a = _dense_thumbs_for_path(path_a, orientation_a, crop=crop_a)
-    frames_b = _dense_thumbs_for_path(path_b, crop=crop_b)
+    frames_a = _dense_arrays_for_path(path_a, orientation_a, crop=crop_a)
+    frames_b = _dense_arrays_for_path(path_b, crop=crop_b)
     if not frames_a or not frames_b or len(frames_a) != len(frames_b):
         return False
 
     def all_frames_ok() -> bool:
         chroma_flag = [False]
         if all(
-            _dense_frame_pair_ok(
+            _dense_array_pair_ok(
                 ta, tb, local_max, concentration, chroma_only_flag=chroma_flag
             )
             for ta, tb in zip(frames_a, frames_b, strict=True)
@@ -1238,12 +1431,12 @@ def is_dense_match(
             for k in range(n_frames):
                 lo, hi = max(0, k - 1), min(n_frames, k + 2)
                 if not any(
-                    _dense_frame_pair_ok(frames_a[k], frames_b[j], local_max, concentration)
+                    _dense_array_pair_ok(frames_a[k], frames_b[j], local_max, concentration)
                     for j in range(lo, hi)
                 ):
                     return False
                 if not any(
-                    _dense_frame_pair_ok(frames_a[j], frames_b[k], local_max, concentration)
+                    _dense_array_pair_ok(frames_a[j], frames_b[k], local_max, concentration)
                     for j in range(lo, hi)
                 ):
                     return False
@@ -1574,6 +1767,7 @@ def find_similar_image_groups(
     progress: ProgressCb | None = None,
     workers: int | None = None,
     cancelled: Callable[[], bool] | None = None,
+    pair_cache: tuple[dict, list] | None = None,
 ) -> list[list[FileRecord]]:
     """
     Cluster near-identical images/GIFs.
@@ -1905,13 +2099,51 @@ def find_similar_image_groups(
             return False, False
         return False, near_miss
 
+    cached_verdicts = pair_cache[0] if pair_cache is not None else None
+    new_verdicts = pair_cache[1] if pair_cache is not None else None
+    verdict_lock = threading.Lock()
+    params_sig = (
+        f"{IMAGE_PAIR_VERIFY_VERSION}|dh={dhash_threshold}|tm={tile_max}|"
+        f"tmn={tile_mean:g}|dl={dense_local_max:g}|dc={dense_concentration:g}"
+    )
+
+    def _record_pair_sig(rec: FileRecord) -> str:
+        cr = crop_rects.get(rec.path)
+        cr_s = f"{cr[0]},{cr[1]},{cr[2]},{cr[3]}" if cr is not None else ""
+        return f"{rec.size}:{rec.mtime_ns}:{rec.ctime_ns}:{rec.inode}:{cr_s}"
+
+    def _pair_cache_lookup(pair: tuple[int, int]):
+        if cached_verdicts is None:
+            return None
+        i, j = pair
+        ra, rb = hashed[i], hashed[j]
+        if ra.path <= rb.path:
+            pk = (ra.path, rb.path)
+            sa, sb = _record_pair_sig(ra), _record_pair_sig(rb)
+            m_tag = ";".join(f"{o or ''},{int(uc)},{int(sd)}" for o, uc, sd in jobs[pair])
+        else:
+            pk = (rb.path, ra.path)
+            sa, sb = _record_pair_sig(rb), _record_pair_sig(ra)
+            m_tag = "R;" + ";".join(f"{o or ''},{int(uc)},{int(sd)}" for o, uc, sd in jobs[pair])
+        full_params = f"{params_sig}|{m_tag}"
+        hit = cached_verdicts.get(pk)
+        if hit is not None and hit[0] == sa and hit[1] == sb and hit[2] == full_params:
+            return hit[3]
+        return (pk, sa, sb, full_params)
+
     def verify_run(run: list) -> list[tuple[int, int]]:
         from .edited_copy import verify_edited_copy
 
         matches = []
+        pending_writes = []
         for pair in run:
             if cancelled and cancelled():
                 raise InterruptedError("scan cancelled")
+            lookup = _pair_cache_lookup(pair)
+            if isinstance(lookup, bool):
+                if lookup:
+                    matches.append(pair)
+                continue
             matched, near_miss = verify_pair(pair)
             if near_miss:
                 a, b = (hashed[idx].path for idx in pair)
@@ -1919,8 +2151,14 @@ def find_similar_image_groups(
                 matched = verify_edited_copy(a, b, crop_a=ca, crop_b=cb) and _color_balance_agrees(
                     a, b, crop_a=ca, crop_b=cb
                 )
+            if lookup is not None:
+                pk, sa, sb, full_params = lookup
+                pending_writes.append((pk[0], pk[1], sa, sb, full_params, int(bool(matched))))
             if matched:
                 matches.append(pair)
+        if pending_writes and new_verdicts is not None:
+            with verdict_lock:
+                new_verdicts.extend(pending_writes)
         return matches
 
     examined = 0
@@ -1966,7 +2204,11 @@ def clear_image_comparison_cache() -> None:
     _verification_frames_cached.cache_clear()
     _tile_phashes_cached.cache_clear()
     _dense_thumbs_cached.cache_clear()
+    _dense_arrays_cached.cache_clear()
     _detail_frames_cached.cache_clear()
+    _detail_blur_cached.cache_clear()
+    with _PREDECODED_LOCK:
+        _PREDECODED_VERIFICATION_FRAMES.clear()
     with _CAPTURE_METADATA_LOCK:
         _CAPTURE_METADATA_CACHE.clear()
     from .edited_copy import clear_edited_copy_cache
@@ -2186,40 +2428,59 @@ def _jpeg_bitstream_sha256_stream(
             while True:
                 if pos >= len(buf) and not refill():
                     return None
-                idx = buf.find(b"\xff", pos)
-                if idx == -1:
-                    hasher.update(buf[pos:])
-                    pos = len(buf)
-                    continue
-                if idx > pos:
-                    hasher.update(buf[pos:idx])
-                pos = idx + 1
-                ff_count = 1
-                nxt = read_byte()
-                while nxt == 0xFF:
-                    ff_count += 1
+                # Fast scan across the entire current buffer without calling
+                # hasher.update() on every 0xFF 0x00 byte-stuffed sequence.
+                scan = pos
+                buf_len = len(buf)
+                hit_marker = False
+                while True:
+                    idx = buf.find(b"\xff", scan)
+                    if idx == -1:
+                        hasher.update(buf[pos:])
+                        pos = buf_len
+                        break
+                    j = idx + 1
+                    while j < buf_len and buf[j] == 0xFF:
+                        j += 1
+                    if j < buf_len:
+                        nxt = buf[j]
+                        if nxt == 0x00 or (0xD0 <= nxt <= 0xD7):
+                            scan = j + 1
+                            continue
+                        # Found a non-RST marker inside this buffer.
+                        if idx > pos:
+                            hasher.update(buf[pos:idx])
+                        buf = bytes((0xFF, nxt)) + buf[j + 1 :]
+                        pos = 0
+                        hit_marker = True
+                        break
+                    # Trailing 0xFF run at end of current buffer: flush up to idx and cross boundary.
+                    if idx > pos:
+                        hasher.update(buf[pos:idx])
+                    ff_count = buf_len - idx
+                    pos = buf_len
                     nxt = read_byte()
-                if nxt is None:
-                    return None
-                if nxt == 0x00 or (0xD0 <= nxt <= 0xD7):
-                    # Byte-stuffing or restart marker inside entropy stream.
-                    if ff_count == 1:
-                        hasher.update(bytes((0xFF, nxt)))
-                    else:
-                        hasher.update(b"\xff" * ff_count)
-                        hasher.update(bytes((nxt,)))
-                    continue
-                # Push back the marker (0xFF + nxt) for the outer marker loop.
-                buf = bytes((0xFF, nxt)) + buf[pos:]
-                pos = 0
-                break
+                    while nxt == 0xFF:
+                        ff_count += 1
+                        nxt = read_byte()
+                    if nxt is None:
+                        return None
+                    if nxt == 0x00 or (0xD0 <= nxt <= 0xD7):
+                        hasher.update(b"\xff" * ff_count + bytes((nxt,)))
+                        scan = pos
+                        continue
+                    buf = bytes((0xFF, nxt)) + buf[pos:]
+                    pos = 0
+                    hit_marker = True
+                    break
+                if hit_marker:
+                    break
 
 
 def canonical_pixel_sha256(path: str | Path) -> str | None:
     """SHA-256 of canonical EXIF-transposed sRGB pixel bytes for still images."""
     ensure_heif_registered()
     try:
-        import numpy as np
         from PIL import Image, ImageOps
 
         with Image.open(path) as img:
@@ -2246,8 +2507,7 @@ def canonical_pixel_sha256(path: str | Path) -> str | None:
             header = f"{converted.mode}:{converted.width}x{converted.height}:".encode("ascii")
             hasher = hashlib.sha256()
             hasher.update(header)
-            pixels = np.ascontiguousarray(np.asarray(converted))
-            hasher.update(memoryview(pixels))
+            hasher.update(converted.tobytes())
             return hasher.hexdigest()
     except Exception:
         return None

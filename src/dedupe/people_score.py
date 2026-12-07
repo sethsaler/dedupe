@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import os
 import subprocess
 import tempfile
 import threading
@@ -154,7 +155,7 @@ def people_scoring_available() -> tuple[bool, str | None]:
 class PeopleScorer:
     """One YOLOX network. OpenCV nets are not thread-safe: one per thread."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, cv_threads: int = 1) -> None:
         try:
             import cv2
             import numpy as np
@@ -163,7 +164,7 @@ class PeopleScorer:
                 "people scoring requires OpenCV; install with `pip install -e '.[human]'`"
             ) from exc
         if hasattr(cv2, "setNumThreads"):
-            cv2.setNumThreads(1)
+            cv2.setNumThreads(max(1, int(cv_threads)))
         verify_model_sha256(
             PEOPLE_MODEL_PATH,
             PEOPLE_MODEL_SHA256,
@@ -484,11 +485,13 @@ def score_people(
         if progress:
             progress(0, 0)
         return []
+    n_workers = resolve_workers(workers, cap=DEFAULT_HUMAN_WORKERS_CAP)
+    cv_threads = max(1, (os.cpu_count() or 1) // max(1, n_workers)) if n_workers == 1 else 1
     local = threading.local()
     scorers: list[PeopleScorer] = []
     scorers_lock = threading.Lock()
     # Fail fast (and with a clear message) before any worker starts.
-    first = PeopleScorer()
+    first = PeopleScorer(cv_threads=cv_threads)
     scorers.append(first)
     claimed = threading.Event()
 
@@ -501,7 +504,7 @@ def score_people(
                         claimed.set()
                         local.scorer = first
                         return first
-            scorer = PeopleScorer()
+            scorer = PeopleScorer(cv_threads=cv_threads)
             with scorers_lock:
                 scorers.append(scorer)
             local.scorer = scorer
@@ -510,7 +513,7 @@ def score_people(
     map_parallel(
         lambda record: score_record(record, scorer_for_thread(), cancelled=cancelled),
         pending,
-        workers=resolve_workers(workers, cap=DEFAULT_HUMAN_WORKERS_CAP),
+        workers=n_workers,
         backend="thread",
         progress=progress,
         progress_every=1,

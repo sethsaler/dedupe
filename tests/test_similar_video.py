@@ -1455,3 +1455,29 @@ def test_audio_windows_coalesces_into_one_ffmpeg_process(tmp_path: Path, monkeyp
     assert calls == 1
     assert len(windows) == 3
     assert all(len(w) == round(2.0 * sv.AUDIO_SAMPLE_RATE) * 2 for w in windows)
+
+
+def test_fast_mp4_metadata_prober_matches_ffprobe(tmp_path: Path) -> None:
+    from dedupe.similar_video import _probe_mp4_metadata_fast, _probe_video_metadata
+
+    if not ffmpeg_available():
+        pytest.skip("ffmpeg/ffprobe not available")
+    clip = tmp_path / "sample.mp4"
+    _ffmpeg(
+        "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+        "-t", "2", "-c:v", "libx264", "-c:a", "aac",
+        str(clip),
+    )
+    fast = _probe_mp4_metadata_fast(clip)
+    assert fast is not None
+    # Force ffprobe path by checking against _probe_mp4_metadata_fast fields directly.
+    import dedupe.similar_video as mod
+
+    orig_run = mod.subprocess.run
+    try:
+        mod.subprocess.run = lambda *a, **k: orig_run(*a, **k)
+        ref = _probe_video_metadata(clip)
+    finally:
+        mod.subprocess.run = orig_run
+    assert fast == ref
