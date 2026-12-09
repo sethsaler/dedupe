@@ -3941,7 +3941,12 @@ def create_app(
             except (OSError, sqlite3.Error):
                 cache = None
 
-            for idx, member_snap in enumerate(pending_members):
+            # Stills crop in parallel (bounded pool); videos re-encode and
+            # stay serial. Workers only snapshot under the lock, journal-begin
+            # and crop the file; every shared-state write (journal record,
+            # decision log, cache store, group mutation) happens here in the
+            # collecting thread, so receipts keep their per-file index.
+            def _snapshot_job(member_snap):
                 with lock:
                     live_member = next(
                         (m for m in group.members if m.path == member_snap.path), None
@@ -3951,34 +3956,20 @@ def create_app(
                         or live_member.path in group.reviewed_paths
                         or live_member.path in (group.match_details.get("cropped") or {})
                     ):
-                        box_to_apply = None
                         level = chosen_crop_level(group, member_snap)
                         suggestion = suggested_crop(member_snap, level)
-                    else:
-                        box_to_apply = effective_crop(group, live_member)
-                        level = chosen_crop_level(group, live_member)
-                        suggestion = suggested_crop(live_member, level) or box_to_apply
-                        member_snap = replace(live_member)
-                    if box_to_apply is not None:
-                        current_path = member_snap.path
-                        state["cropping_paths"].add(current_path)
+                        return member_snap, None, level, suggestion
+                    box_to_apply = effective_crop(group, live_member)
+                    level = chosen_crop_level(group, live_member)
+                    suggestion = suggested_crop(live_member, level) or box_to_apply
+                    return replace(live_member), box_to_apply, level, suggestion
 
+            def _crop_one(idx, member_snap):
+                member_snap, box_to_apply, level, suggestion = _snapshot_job(member_snap)
                 if box_to_apply is None:
-                    skipped_item = ActionItem(
-                        path=member_snap.path,
-                        ok=False,
-                        action="crop",
-                        error="decision changed before cropping",
-                        size=member_snap.size,
-                    )
-                    items.append(skipped_item)
-                    if journal is not None:
-                        try:
-                            journal.record(idx, asdict(skipped_item))
-                        except OSError:
-                            pass
-                    continue
-
+                    return (idx, member_snap, None, None, "skipped", level, suggestion)
+                with lock:
+                    state["cropping_paths"].add(member_snap.path)
                 try:
                     if journal is not None:
                         try:
@@ -3994,10 +3985,27 @@ def create_app(
                     )
                 finally:
                     with lock:
-                        if current_path is not None:
-                            state["cropping_paths"].discard(current_path)
-                            current_path = None
+                        state["cropping_paths"].discard(member_snap.path)
+                return (idx, member_snap, outcome, box, error, level, suggestion)
 
+            def _record_result(result):
+                nonlocal done_count
+                idx, member_snap, outcome, box, error, level, suggestion = result
+                if error == "skipped":
+                    skipped_item = ActionItem(
+                        path=member_snap.path,
+                        ok=False,
+                        action="crop",
+                        error="decision changed before cropping",
+                        size=member_snap.size,
+                    )
+                    items.append(skipped_item)
+                    if journal is not None:
+                        try:
+                            journal.record(idx, asdict(skipped_item))
+                        except OSError:
+                            pass
+                    return
                 if error:
                     failures.append({"path": member_snap.path, "error": error})
                     fail_item = ActionItem(
@@ -4013,8 +4021,7 @@ def create_app(
                             journal.record(idx, asdict(fail_item))
                         except OSError:
                             pass
-                    continue
-
+                    return
                 done_count += 1
                 ok_item = ActionItem(
                     path=member_snap.path,
@@ -4053,6 +4060,36 @@ def create_app(
                     record_crop_locked(
                         group, member_snap, box, outcome, level=level, suggestion=suggestion
                     )
+
+            indexed_members = list(enumerate(pending_members))
+            image_jobs = [
+                (idx, m) for idx, m in indexed_members if m.media_type != MediaType.VIDEO
+            ]
+            video_jobs = [
+                (idx, m) for idx, m in indexed_members if m.media_type == MediaType.VIDEO
+            ]
+            pool = None
+            futures = []
+            if len(image_jobs) > 1:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+
+                from ..parallel import resolve_workers
+
+                pool = ThreadPoolExecutor(max_workers=min(4, resolve_workers(None)))
+                futures = [pool.submit(_crop_one, idx, m) for idx, m in image_jobs]
+            # Submit stills first, then encode videos serially while they run.
+            try:
+                for idx, member_snap in video_jobs:
+                    _record_result(_crop_one(idx, member_snap))
+                if pool is not None:
+                    for future in as_completed(futures):
+                        _record_result(future.result())
+                elif image_jobs:
+                    idx, member_snap = image_jobs[0]
+                    _record_result(_crop_one(idx, member_snap))
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=True)
 
             if journal is not None:
                 from datetime import UTC, datetime

@@ -75,7 +75,7 @@ BORDER_DISMISSED = "dismissed"
 # stamped with their own signature, bumped when their rules change.
 CROP_LEVELS = ("conservative", "balanced", "aggressive")
 DEFAULT_CROP_LEVEL = "balanced"
-BORDER_LEVELS_SIGNATURE = "crop-levels-v6"
+BORDER_LEVELS_SIGNATURE = "crop-levels-v7"
 
 
 def validate_crop_level(level: str | None) -> str:
@@ -234,6 +234,13 @@ COLOUR_BAR_EDGE_FRACTION = 0.5
 # Lines of a colour bar that an edge's ringing may leave short of flat: an
 # edge inside a JPEG block rings through the rest of that block.
 COLOUR_BAR_RINGING_LINES = 7
+# A ringing line may be swallowed into the bar only while almost all of it
+# still sits at the bar's level. A thin subject (a mast, a head, a limb)
+# standing in the first picture lines covers more than this share's worth
+# of off-level pixels, so the advance stops before it instead of cropping
+# it away; at most a hairline of ringing is left behind. The human guard
+# (which now runs on every candidate) is the backstop for anything thinner.
+RINGING_ADVANCE_FRACTION = 0.95
 # 4:2:0 chroma subsampling groups two 8-row luma blocks into one 16-row MCU,
 # so chroma ringing before a hard picture edge can span up to 15 rows.
 JPEG_CHROMA_RINGING_LINES = 15
@@ -617,12 +624,25 @@ def adjust_crop_box(suggestion: CropBox, edges, *, video: bool = False) -> CropB
     if (left, top, right, bottom) == (0, 0, suggestion.width, suggestion.height):
         raise ValueError("the crop zone covers the whole picture; skip instead")
     if video:
+        # Grow outward to even dimensions where the frame allows, so the
+        # snap never shaves a picture pixel from the user's box; only a box
+        # already spanning the full odd dimension can be forced inward.
         left -= left % 2
         top -= top % 2
         if (right - left) % 2:
-            right = right + 1 if right < suggestion.width else right - 1
+            if right < suggestion.width:
+                right += 1
+            elif left > 0:
+                left -= 1
+            else:
+                right -= 1
         if (bottom - top) % 2:
-            bottom = bottom + 1 if bottom < suggestion.height else bottom - 1
+            if bottom < suggestion.height:
+                bottom += 1
+            elif top > 0:
+                top -= 1
+            else:
+                bottom -= 1
     chrome = tuple(
         edge
         for edge in suggestion.chrome
@@ -907,8 +927,13 @@ def _edge_bar(lines, *, speck_lines: int = 0) -> int:
     base = run
     # Advance through JPEG MCU ringing lines at the end of a black bar, matching
     # _colour_edge_bar so bars ending inside 8x8/16x16 blocks leave no sliver.
+    # A line stops the advance when too much of it is off-level, or when its
+    # off-level pixels form one solid subject-like run.
     for _ in range(COLOUR_BAR_RINGING_LINES):
-        if run >= n - 1 or tail_share[run - base] < AGGRESSIVE_LINE_FRACTION:
+        if run >= n - 1:
+            break
+        off = ~_luma_near_mask(lines[run], level, BAR_TOLERANCE)
+        if not _ringing_advanceable(off):
             break
         run += 1
     if run < n - 1 and tail_share[run - base] >= 0.5:
@@ -917,10 +942,22 @@ def _edge_bar(lines, *, speck_lines: int = 0) -> int:
         to_picture = np.abs(line - lines[run + 1].astype(np.int16))
         if float((to_bar < to_picture).mean()) >= AGGRESSIVE_LINE_FRACTION:
             run += 1
-    edge_end = min(n, run + BAR_EDGE_LINES)
+    # The hard edge may sit past the remaining ringing lines (a dark sky
+    # strip with a thin subject in it): prove it within the ringing span,
+    # but keep the cut where the ringing began. Only a stop line holding a
+    # subject-like solid run earns the wider window; a line the colour
+    # merely drifted off (diffuse, or clean off) is a gradient, not a bar.
+    span = 0
+    if run < n:
+        stop = ~_luma_near_mask(lines[run], level, BAR_TOLERANCE)
+        later = ~_luma_near_mask(lines[min(n - 1, run + 3)], level, BAR_TOLERANCE)
+        if float(stop.mean()) <= 0.5 and _vertical_subject_run(stop, later):
+            span = COLOUR_BAR_RINGING_LINES
+    edge_end = min(n, run + span + BAR_EDGE_LINES)
     after = lines[run:edge_end].astype(np.int16)
     stepped = (np.abs(after - last_flat) > BAR_TOLERANCE).mean(axis=1)
-    off = np.minimum(1.0 - tail_share[run - base : edge_end - base], stepped)
+    val_share = _luma_near_mask(lines[run:edge_end], level, BAR_TOLERANCE).mean(axis=1)
+    off = np.minimum(1.0 - val_share, stepped)
     return run if off.size and off.max() >= BAR_EDGE_FRACTION else 0
 
 def _past_luma_hairline(lines, least: int) -> int:
@@ -1011,6 +1048,117 @@ def detect_borders_in_array(
     return top, bottom, left, right
 
 
+# A jumped-over gap line holding one solid off-level run this wide is a
+# subject (a mast, a limb, a roofline), not caption ink: caption glyphs are
+# broken into short strokes, a subject's silhouette is contiguous.
+LOOSE_JUMP_RUN_FRACTION = 0.20
+# The same idea at a bar's ringing edge: a line may be swallowed while its
+# off-level pixels are specks (JPEG ringing dots), but one solid run this
+# wide is a thin subject standing in the first picture lines.
+RINGING_SUBJECT_RUN_FRACTION = 0.05
+
+
+def _longest_off_run(off) -> int:
+    """Longest run of consecutive ``True`` in a 1-D mask (0 when none)."""
+    import numpy as np
+
+    if not off.any():
+        return 0
+    padded = np.concatenate(([False], off, [False]))
+    diffs = np.diff(padded.astype(np.int64))
+    starts = np.flatnonzero(diffs == 1)
+    ends = np.flatnonzero(diffs == -1)
+    return int((ends - starts).max()) if starts.size else 0
+
+
+def _vertical_subject_run(stop_off, later_off) -> bool:
+    """Whether ``stop_off``'s longest run stands in ``later_off`` too.
+
+    A thin subject (a mast, a head) occupies the same columns a few lines
+    down; a diagonal edge or a sky gradient's front moves or dissolves, so
+    it does not count as a subject hiding in the ringing lines.
+    """
+    import numpy as np
+
+    if not stop_off.any():
+        return False
+    padded = np.concatenate(([False], stop_off, [False]))
+    diffs = np.diff(padded.astype(np.int64))
+    starts = np.flatnonzero(diffs == 1)
+    ends = np.flatnonzero(diffs == -1)
+    longest = int(np.argmax(ends - starts))
+    start, end = int(starts[longest]), int(ends[longest])
+    if end - start < max(8, int(stop_off.size * RINGING_SUBJECT_RUN_FRACTION)):
+        return False
+    covered = int(later_off[start:end].sum())
+    if covered < (end - start) // 2:
+        return False
+    # A diagonal front anchored at the frame edge also overlaps itself, but
+    # its run widens line by line; a standing subject's width holds steady.
+    padded_later = np.concatenate(([False], later_off, [False]))
+    diffs_later = np.diff(padded_later.astype(np.int64))
+    starts_later = np.flatnonzero(diffs_later == 1)
+    ends_later = np.flatnonzero(diffs_later == -1)
+    widths = [
+        int(e - s)
+        for s, e in zip(starts_later, ends_later)
+        if s < end and e > start
+    ]
+    return bool(widths) and max(widths) <= (end - start) * 3 // 2
+
+
+def _ringing_advanceable(off) -> bool:
+    """Whether one ringing line may still be swallowed into the bar."""
+    off_share = float(off.mean()) if off.size else 1.0
+    if off_share > 1.0 - AGGRESSIVE_LINE_FRACTION:
+        return False
+    if off_share <= 1.0 - RINGING_ADVANCE_FRACTION:
+        return True
+    least = max(8, int(off.size * RINGING_SUBJECT_RUN_FRACTION))
+    return _longest_off_run(off) < least
+
+
+def _clamp_loose_jump(lines, run: int, level, tol: int, line_fraction: float, *, is_rgb: bool) -> int:
+    """End a loose bar before a subject hiding in its jumped-over gap lines.
+
+    The loose run may jump lines that sit between the bar and picture shares
+    (caption ink, a watermark's rows). When one of those jumped lines holds a
+    single solid off-level run wider than ``LOOSE_JUMP_RUN_FRACTION`` of the
+    line, the run is a thing in the picture, so the bar stops where the
+    jumping began instead of swallowing the thing with the bar.
+    """
+    import numpy as np
+
+    if run <= 1:
+        return run
+    width = lines.shape[1]
+    least_run = max(8, int(width * LOOSE_JUMP_RUN_FRACTION))
+    first_gap = None
+    pos = 0
+    while pos < run:
+        end = min(run, pos + 32)
+        if is_rgb:
+            share = _rgb_near_mask(lines[pos:end], level, tol).mean(axis=1)
+        else:
+            share = _luma_near_mask(lines[pos:end], level, tol).mean(axis=1)
+        below = np.flatnonzero(share < line_fraction)
+        if below.size:
+            first_gap = pos + int(below[0])
+            break
+        pos = end
+    if first_gap is None or first_gap == 0:
+        return run
+    for index in range(first_gap, run):
+        row = lines[index]
+        if is_rgb:
+            off = ~_rgb_near_mask(row, level, tol)
+        else:
+            off = ~_luma_near_mask(row, level, tol)
+        if _longest_off_run(off) >= least_run:
+            return first_gap
+    return run
+
+
 def _aggressive_edge_bar(lines, rules: _LooseRules = _BALANCED_LOOSE) -> int:
     """Thickness of a dark bar at the start of ``lines``, loosely measured.
 
@@ -1036,6 +1184,7 @@ def _aggressive_edge_bar(lines, rules: _LooseRules = _BALANCED_LOOSE) -> int:
     )
     if run == 0 or run >= n:
         return run
+    run = _clamp_loose_jump(lines, run, level, tol, rules.line_fraction, is_rgb=False)
     if rules.flat_blocks is not None and not _empty_and_ruled(lines, run, level, rules):
         return 0
     return run
@@ -1075,6 +1224,8 @@ def _empty_and_ruled(lines, run: int, level, rules: _LooseRules) -> bool:
     """
     import numpy as np
 
+    if run <= 0:
+        return False
     if lines.ndim == 2:
         lines = lines[:, :, None]
     across, channels = lines.shape[1], lines.shape[2]
@@ -1193,7 +1344,10 @@ def _colour_edge_bar(lines) -> int:
     # left behind, a white hairline shows on the cropped picture as a black
     # one never would.
     for _ in range(COLOUR_BAR_RINGING_LINES):
-        if run >= n - 1 or tail_share[run - base] < AGGRESSIVE_LINE_FRACTION:
+        if run >= n - 1:
+            break
+        off = ~_rgb_near_mask(lines[run], colour_i16, BAR_TOLERANCE)
+        if not _ringing_advanceable(off):
             break
         run += 1
     # At typical web/social JPEG qualities (q=70-85), 8x8 DCT + 4:2:0 16x16
@@ -1206,10 +1360,8 @@ def _colour_edge_bar(lines) -> int:
         cand = run
         while cand < chroma_ring_max:
             row = lines[cand]
-            if (
-                float(_rgb_near_mask(row, colour_i16, 2 * BAR_TOLERANCE).mean())
-                < AGGRESSIVE_LINE_FRACTION
-            ):
+            off2 = ~_rgb_near_mask(row, colour_i16, 2 * BAR_TOLERANCE)
+            if not _ringing_advanceable(off2):
                 break
             if float(np.abs(_fast_median_rgb(row) - colour).max()) > BAR_TOLERANCE:
                 break
@@ -1235,11 +1387,22 @@ def _colour_edge_bar(lines) -> int:
             run += 1
     # The edge is a step from the bar's last flat line, not a drift from its
     # first: a sky that shades smoothly out of tolerance has left the colour
-    # without ever leaving the lines just before.
-    edge_end = min(n, run + BAR_EDGE_LINES)
+    # without ever leaving the lines just before. The step may sit past the
+    # remaining ringing lines; prove it within that span, keep the cut where
+    # the ringing began. Only a stop line holding a subject-like solid run
+    # earns the wider window; a line the colour merely drifted off (diffuse,
+    # or clean off) is a gradient, not a bar edge.
+    span = 0
+    if run < n:
+        stop = ~_rgb_near_mask(lines[run], colour_i16, BAR_TOLERANCE)
+        later = ~_rgb_near_mask(lines[min(n - 1, run + 3)], colour_i16, BAR_TOLERANCE)
+        if float(stop.mean()) <= 0.5 and _vertical_subject_run(stop, later):
+            span = JPEG_CHROMA_RINGING_LINES
+    edge_end = min(n, run + span + BAR_EDGE_LINES)
     after = lines[run:edge_end].astype(np.int16)
     stepped = (np.abs(after - last_flat) > BAR_TOLERANCE).any(axis=2).mean(axis=1)
-    off = np.minimum(1.0 - tail_share[run - base : edge_end - base], stepped)
+    val_share = _rgb_near_mask(lines[run:edge_end], colour_i16, BAR_TOLERANCE).mean(axis=1)
+    off = np.minimum(1.0 - val_share, stepped)
     return run if off.size and off.max() >= COLOUR_BAR_EDGE_FRACTION else 0
 
 
@@ -1267,6 +1430,7 @@ def _loose_colour_edge_bar(lines, rules: _LooseRules = _COLOUR_LOOSE) -> int:
     )
     if run == 0 or run >= n:
         return 0
+    run = _clamp_loose_jump(lines, run, colour_i16, tol, rules.line_fraction, is_rgb=True)
     return run if _empty_and_ruled(lines, run, colour.astype(np.float32), rules) else 0
 
 
@@ -2461,8 +2625,12 @@ def _guard_chrome_and_colour(bars, raw_entries, width: int, height: int):
     for raw, is_face, expanded in raw_entries:
         rx0, ry0, rx1, ry1 = raw
         ex0, ey0, ex1, ey1 = expanded
-        tol_x = 0 if is_face else min(6, int(0.015 * (rx1 - rx0) * width))
-        tol_y = 0 if is_face else min(6, int(0.015 * (ry1 - ry0) * height))
+        # No tolerance for bodies either: a body-only person (back view, or a
+        # face the detector missed) must not lose pixels to the cut zone the
+        # way a face would veto. Pullback still only triggers when the raw
+        # box actually enters the cut zone below.
+        tol_x = 0
+        tol_y = 0
         if top > 0 and int(ry0 * height) < top - tol_y:
             top = min(top, int(ey0 * height))
         if bottom > 0 and int(ry1 * height + 0.999) > height - bottom + tol_y:
@@ -2474,16 +2642,152 @@ def _guard_chrome_and_colour(bars, raw_entries, width: int, height: int):
     return (max(0, top), max(0, bottom), max(0, left), max(0, right))
 
 
+def _subject_crosses_edge(boxes, edge_index: int, cut: int, width: int, height: int) -> bool:
+    """Whether any subject box crosses the cut line of one bar edge.
+
+    Bar tuples are ``(top, bottom, left, right)``; ``cut`` is that edge's
+    thickness in pixels. A box crosses when it reaches past the line the
+    crop would cut at, into the strip the bar claims.
+    """
+    for x0, y0, x1, y1 in boxes:
+        if edge_index == 0 and int(y0 * height) < cut:
+            return True
+        if edge_index == 1 and int(y1 * height + 0.999) > height - cut:
+            return True
+        if edge_index == 2 and int(x0 * width) < cut:
+            return True
+        if edge_index == 3 and int(x1 * width + 0.999) > width - cut:
+            return True
+    return False
+
+
+def _conditional_floor(guarded, floor, boxes, width: int, height: int):
+    """``max(guarded, floor)`` per edge, except where a subject crosses.
+
+    The strict floor proves a bar is flat with a hard edge, but a person
+    can stand inside a proven bar (a head against a flat sky or wall). On
+    an edge a detected subject actually crosses, the guarded cut wins so
+    the person is never cropped into; on every other edge the floor keeps
+    a detector false positive from erasing a proven bar.
+    """
+    if not boxes:
+        return tuple(max(kept, proven) for kept, proven in zip(guarded, floor))
+    return tuple(
+        kept if _subject_crosses_edge(boxes, index, proven, width, height) else max(kept, proven)
+        for index, (kept, proven) in enumerate(zip(guarded, floor))
+    )
+
+
 def _guard_floor(combined, strict, boxes, width: int, height: int):
     """Guarded bars, never below what the strict detector already proved.
 
     A strict bar is flat with a hard edge against the picture, so a person
     cannot be hiding in it; the guard only arbitrates the aggressive
     extension past it. This also keeps a detector false positive (HOG fires
-    on some textures) from erasing a proven bar.
+    on some textures) from erasing a proven bar. An edge a detected subject
+    actually crosses is exempt: the guarded cut wins there.
     """
     guarded = _guarded_bars(combined, boxes, width, height)
-    return tuple(max(kept, proven) for kept, proven in zip(guarded, strict))
+    return _conditional_floor(guarded, strict, boxes, width, height)
+
+
+# Subject tightening: past the bar/chrome cut, a detected subject's expanded
+# union may be grown by a margin and the empty picture around it trimmed, so
+# the subject fills more of the frame. Conservative never tightens; balanced
+# and aggressive use these per-side margins as shares of the union's size
+# (aggressive tighter). The candidate must contain every expanded subject
+# box, stay inside the picture rect, and actually gain fill, or the bar-only
+# box stands.
+SUBJECT_TIGHTEN_MARGINS = {
+    "balanced": (0.10, 0.10, 0.10),
+    "aggressive": (0.05, 0.05, 0.05),
+}
+SUBJECT_TIGHTEN_MAX_SHARE = 0.85
+SUBJECT_TIGHTEN_MIN_FILL_GAIN = 0.10
+
+
+def _subject_union_px(boxes, width: int, height: int):
+    """Pixel rect ``(x0, y0, x1, y1)`` covering every subject box, or ``None``."""
+    if not boxes:
+        return None
+    x0 = min(int(box[0] * width) for box in boxes)
+    y0 = min(int(box[1] * height) for box in boxes)
+    x1 = max(int(box[2] * width + 0.999) for box in boxes)
+    y1 = max(int(box[3] * height + 0.999) for box in boxes)
+    return (max(0, x0), max(0, y0), min(width, x1), min(height, y1))
+
+
+def _tighten_cut(cut, boxes, width: int, height: int, level: str):
+    """Trim empty picture around the subjects inside a bar-cut picture rect.
+
+    ``cut`` is the bar tuple ``(top, bottom, left, right)`` the detectors
+    already proved; tightening only ever moves edges inward from there,
+    never back into a bar. Returns ``(cut, tightened)``; the input cut is
+    returned unchanged when there is no subject, the subjects already fill
+    the picture, or the tightened box would gain too little fill to matter.
+    """
+    margins = SUBJECT_TIGHTEN_MARGINS.get(level)
+    if margins is None or not boxes:
+        return cut, False
+    top, bottom, left, right = cut
+    px0, py0, px1, py1 = left, top, width - right, height - bottom
+    subj = _subject_union_px(boxes, width, height)
+    if subj is None:
+        return cut, False
+    sx0, sy0, sx1, sy1 = subj
+    if not (px0 <= sx0 and py0 <= sy0 and sx1 <= px1 and sy1 <= py1):
+        return cut, False
+    picture_area = (px1 - px0) * (py1 - py0)
+    subj_area = (sx1 - sx0) * (sy1 - sy0)
+    if picture_area <= 0 or subj_area <= 0:
+        return cut, False
+    if subj_area > SUBJECT_TIGHTEN_MAX_SHARE * picture_area:
+        return cut, False
+    margin_x_share, margin_y_share, top_extra_share = margins
+    subj_w, subj_h = sx1 - sx0, sy1 - sy0
+    margin_x = int(subj_w * margin_x_share)
+    margin_y = int(subj_h * margin_y_share)
+    top_extra = int(subj_h * top_extra_share)
+    cx0 = max(px0, sx0 - margin_x)
+    cy0 = max(py0, sy0 - margin_y - top_extra)
+    cx1 = min(px1, sx1 + margin_x)
+    cy1 = min(py1, sy1 + margin_y)
+    if cx1 - cx0 < width * MIN_CONTENT_FRACTION or cy1 - cy0 < height * MIN_CONTENT_FRACTION:
+        return cut, False
+    cand_area = (cx1 - cx0) * (cy1 - cy0)
+    if cand_area > SUBJECT_TIGHTEN_MAX_SHARE * picture_area:
+        return cut, False
+    fill_gain = subj_area / cand_area - subj_area / picture_area
+    if fill_gain < SUBJECT_TIGHTEN_MIN_FILL_GAIN:
+        return cut, False
+    return (cy0, height - cy1, cx0, width - cx1), True
+
+
+def _even_shrink(left: int, top: int, right: int, bottom: int, boxes, width: int, height: int):
+    """Make crop dimensions even by shrinking the side with more subject margin.
+
+    4:2:0 encoding needs even dimensions. When one must give, the pixel comes
+    off the side farther from the subjects (or the far edge when no subject
+    is known), never blindly off a zero-bar frame edge. Returns ``None``
+    when a subject spans the full odd dimension: no even crop can keep
+    every pixel of it, so the caller must refuse (or undo) the crop.
+    """
+    subj = _subject_union_px(boxes, width, height) if boxes else None
+    if (right - left) % 2:
+        if subj is not None and subj[0] <= left and subj[2] >= right:
+            return None
+        if subj is not None and (subj[0] - left) > (subj[2] - right):
+            left += 1
+        else:
+            right -= 1
+    if (bottom - top) % 2:
+        if subj is not None and subj[1] <= top and subj[3] >= bottom:
+            return None
+        if subj is not None and (subj[1] - top) > (subj[3] - bottom):
+            top += 1
+        else:
+            bottom -= 1
+    return left, top, right, bottom
 
 
 def _alpha_channel(image):
@@ -4193,6 +4497,7 @@ def _build_provenance(
     human_guarded: bool,
     has_black_bar: bool = False,
     blurred=None,
+    subject_tightened: bool = False,
 ) -> tuple[str, ...]:
     """Ordered unique provenance tags explaining a CropBox."""
     tags: list[str] = []
@@ -4215,6 +4520,8 @@ def _build_provenance(
         tags.append("black_bar")
     if human_guarded:
         tags.append("human_guarded")
+    if subject_tightened:
+        tags.append("subject_tightened")
     return tuple(dict.fromkeys(tags))
 
 
@@ -4246,7 +4553,11 @@ def _boxes_for(
         win = _transparent_window_bars(upright, evidence=evidence)
         if win is not None:
             w_top, w_bottom, w_left, w_right = win
-            guard_data = _human_guard_boxes_pair(np.asarray(_flattened(upright))) if _human_guard_available() else None
+            if not _human_guard_available():
+                # Fail closed like every other unchecked pass: a transparent
+                # window cut with no person check at all is not suggested.
+                return {name: None for name in CROP_LEVELS}
+            guard_data = _human_guard_boxes_pair(np.asarray(_flattened(upright)))
             guarded = False
             if guard_data and guard_data[0]:
                 g_win = _guard_chrome_and_colour(win, guard_data[0], width, height)
@@ -4294,37 +4605,37 @@ def _boxes_for(
     if not any(chrome_4) and levels["aggressive"] is None:
         return {name: None for name in CROP_LEVELS}
 
-    # Pure strict black bars (no chrome, no colour/gradient bar, and no loose
-    # extension beyond strict_black) sit at the proven floor, so the human guard
-    # cannot alter any level's box. Skip YuNet + YOLOX inference when unpatched.
-    strict_only = (
-        not any(chrome_4)
-        and details["flat_colour"] is None
-        and details.get("compound_proven") is None
-        and details.get("blurred") is None
-        and details["strict_black"] is not None
-        and levels["aggressive"] == details["strict_black"]
-        and _human_guard_boxes is _DEFAULT_HUMAN_GUARD_BOXES
-        and _human_guard_boxes_pair is _DEFAULT_HUMAN_GUARD_BOXES_PAIR
-    )
-    if strict_only:
-        guard_data = ([], [])
-    else:
-        guard_data = _human_guard_boxes_pair(rgb_full) if _human_guard_available() else None
-    if guard_data is None:
-        # Guard unavailable: fall back to strict passes only (no loose/gradient bars).
-        ct, cb, cl, cr = chrome_4
-        l_in = luma_full[ct : height - cb, cl : width - cr]
-        r_in = None if see_through else rgb_full[ct : height - cb, cl : width - cr]
-        sp = (speck and not ct, speck and not cb)
-        levels, details = _level_bars(
-            l_in, speck=sp, loose_allowed=False, rgb=r_in,
-            interface=(bool(ct), bool(cb)), return_details=True,
-        )
+    # Every candidate is guarded, including pure strict ones: a strict bar
+    # can still swallow a thin subject in its first picture lines (JPEG
+    # ringing past a hard edge), and only the guard can pull that edge back.
+    # Clean photos never reach here (the candidate-edge gate above), so the
+    # detector cost stays on the candidate pile.
+    guard_data = _human_guard_boxes_pair(rgb_full) if _human_guard_available() else None
+    guard_unavailable = guard_data is None
+    if guard_unavailable:
+        # Guard unavailable: only the strict black pass on the whole frame
+        # may contribute. Flat-colour/compound merges and the chrome cut
+        # would otherwise survive with no person check at all, so drop
+        # everything beyond strict_black (fail closed, as the loose passes
+        # already do).
+        strict_fallback = detect_borders_in_array(luma_full, speck=speck) or (0, 0, 0, 0)
+        levels = {name: strict_fallback for name in CROP_LEVELS}
+        details = {
+            **details,
+            "strict_black": strict_fallback if any(strict_fallback) else None,
+            "flat_colour": None,
+            "compound_proven": None,
+            "blurred": None,
+            "loose_colour": None,
+            "gradient": None,
+        }
+        chrome_4 = (0, 0, 0, 0)
         raw_entries: list = []
         expanded_boxes: list = []
+        raw_boxes: list = []
     else:
         raw_entries, expanded_boxes = guard_data
+        raw_boxes = [raw for raw, _is_face, _expanded in raw_entries]
 
     kept_chrome = chrome_4
     if any(chrome_4) and raw_entries:
@@ -4372,7 +4683,10 @@ def _boxes_for(
         if raw_entries
         else base_cut
     )
-    floor = tuple(max(a, b) for a, b in zip(guarded_base, strict_floor))
+    # The floor exemption tests RAW boxes: expansion padding reaching into a
+    # bar (hair headroom over a face framed inside the picture) must not by
+    # itself block a proven cut; only a subject actually in the cut zone does.
+    floor = _conditional_floor(guarded_base, strict_floor, raw_boxes, width, height)
     if any(blurred_extra):
         blur_cut = (
             k_top + max(proven_extra[0], blurred_extra[0]),
@@ -4385,7 +4699,7 @@ def _boxes_for(
             if raw_entries
             else blur_cut
         )
-        blur_floor = tuple(max(a, b) for a, b in zip(guarded_blur, floor))
+        blur_floor = _conditional_floor(guarded_blur, floor, raw_boxes, width, height)
     else:
         blur_floor = floor
 
@@ -4400,11 +4714,17 @@ def _boxes_for(
         if not any(total_cut):
             return None
         human_guarded = False
+        subject_tightened = False
         if expanded_boxes:
             guarded_full = _guarded_bars(total_cut, expanded_boxes, width, height)
             active_floor = floor if level_name == "conservative" else blur_floor
-            final_cut = tuple(max(kept, flr) for kept, flr in zip(guarded_full, active_floor))
+            final_cut = _conditional_floor(
+                guarded_full, active_floor, raw_boxes, width, height
+            )
             human_guarded = final_cut != total_cut
+            final_cut, subject_tightened = _tighten_cut(
+                final_cut, expanded_boxes, width, height, level_name
+            )
         else:
             final_cut = total_cut
         top, bottom, left, right = final_cut
@@ -4432,6 +4752,7 @@ def _boxes_for(
             gradient=details["gradient"] if level_name != "conservative" else None,
             bars=bars,
             human_guarded=human_guarded,
+            subject_tightened=subject_tightened,
             has_black_bar=bool(details.get("has_black_bar", False)),
             blurred=details.get("blurred") if level_name != "conservative" else None,
         )
@@ -5823,14 +6144,20 @@ def detect_video_crop_levels(
             level_bars["aggressive"] = None
         screened_rgbs = None
 
+    # The blurred/UI extras scan every sampled frame; on a clean video that
+    # is pure waste. The same outer-line peek that screens clean photos
+    # gates them: no peeked candidate edge on any frame, no extras scan.
+    extras_candidate = any(
+        frame is not None and _has_candidate_edge(frame) for frame in frames
+    )
     blurred = (
         _detect_blurred_video_bars(frames)
-        if (loose_allowed and details["gradient"] is None)
+        if (loose_allowed and details["gradient"] is None and extras_candidate)
         else None
     )
     static_ui = (
         _detect_static_video_ui_bars(screened_rgbs, frames)
-        if (loose_allowed and screened_rgbs is not None)
+        if (loose_allowed and screened_rgbs is not None and extras_candidate)
         else None
     )
 
@@ -6015,35 +6342,11 @@ def detect_video_crop_levels(
 
     unguarded_levels = dict(native_levels)
     boxes: list[tuple[float, float, float, float]] = []
-    # Skip redundant YuNet + YOLOX inference when EVERY sampled frame is decoded
-    # and every pictured frame already proves flat strict black bars covering the
-    # entire crop on even native coordinates (no minority full-frame shots, no
-    # colour/blurred/UI/loose extensions, and unpatched guard).
-    agg_nat = native_levels["aggressive"]
-    all_frames_strict_only = (
-        loose_allowed
-        and _human_guard_boxes is _DEFAULT_HUMAN_GUARD_BOXES
-        and _human_guard_boxes_pair is _DEFAULT_HUMAN_GUARD_BOXES_PAIR
-        and blurred is None
-        and static_ui is None
-        and native_flat_colour is None
-        and native_loose_colour is None
-        and native_gradient is None
-        and native_strict is not None
-        and agg_nat is not None
-        and agg_nat == native_strict
-        and native_levels["conservative"] == native_strict
-        and native_levels["balanced"] == native_strict
-        and all(e % 2 == 0 for e in agg_nat)
-        and all(f is not None for f in frames)
-        and len(per_frame_strict_native) == len(frames)
-        and all(
-            _black_frame(f)
-            or (pfs is not None and all(pfs[i] >= agg_nat[i] for i in range(4)))
-            for f, pfs in zip(frames, per_frame_strict_native)
-        )
-    )
-    if loose_allowed and not all_frames_strict_only:
+    # Every video with a candidate is guarded, including all-strict ones: a
+    # strict bar can still swallow a thin subject in its first picture
+    # lines, and the per-frame clamp below keeps proven strict bars from
+    # being vetoed by expansion margin alone.
+    if loose_allowed:
         guard_failed = False
         running_agg = native_levels["aggressive"]
         unpatched_guard = (
@@ -6136,10 +6439,33 @@ def detect_video_crop_levels(
             if (boxes and any(int(y1 * height + 0.999) > bottom - 1 for _, _, _, y1 in boxes))
             else 1
         )
-        left_e = left + left_dir * (left % 2)
-        top_e = top + top_dir * (top % 2)
-        right_e = right - right_dir * (right % 2)
-        bottom_e = bottom - bottom_dir * (bottom % 2)
+        # Snap only edges that carry a bar to even coordinates; a zero-bar
+        # frame edge keeps its pixel unless the crop dimensions are odd.
+        left_e = left + left_dir * (left % 2) if left > 0 else left
+        top_e = top + top_dir * (top % 2) if top > 0 else top
+        right_e = right - right_dir * (right % 2) if right < width else right
+        bottom_e = bottom - bottom_dir * (bottom % 2) if bottom < height else bottom
+        shrunk = _even_shrink(left_e, top_e, right_e, bottom_e, boxes, width, height)
+        if shrunk is None:
+            return None
+        left_e, top_e, right_e, bottom_e = shrunk
+        tightened_bars, subject_tightened = _tighten_cut(
+            (top_e, height - bottom_e, left_e, width - right_e),
+            boxes,
+            width,
+            height,
+            level_name,
+        )
+        if subject_tightened:
+            t_top = tightened_bars[0]
+            t_bottom = height - tightened_bars[1]
+            t_left = tightened_bars[2]
+            t_right = width - tightened_bars[3]
+            t_shrunk = _even_shrink(t_left, t_top, t_right, t_bottom, boxes, width, height)
+            if t_shrunk is not None:
+                left_e, top_e, right_e, bottom_e = t_shrunk
+            else:
+                subject_tightened = False
         if not (left_e or top_e or (width - right_e) or (height - bottom_e)):
             return None
         ui = native_static_ui if level_name != "conservative" else None
@@ -6170,11 +6496,18 @@ def detect_video_crop_levels(
         if not prov_tags:
             prov_tags.append("black_bar")
         unguarded = unguarded_levels.get(level_name)
-        if boxes and unguarded is not None and any(
-            u > 0 and s < u
-            for u, s in zip(unguarded, (top_e, height - bottom_e, left_e, width - right_e))
+        if (
+            not subject_tightened
+            and boxes
+            and unguarded is not None
+            and any(
+                u > 0 and s < u
+                for u, s in zip(unguarded, (top_e, height - bottom_e, left_e, width - right_e))
+            )
         ):
             prov_tags.append("human_guarded")
+        if subject_tightened:
+            prov_tags.append("subject_tightened")
         box = CropBox(
             left=left_e,
             top=top_e,
