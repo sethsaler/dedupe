@@ -286,3 +286,56 @@ def test_multipass_hairline_page_ground_uses_peeled_bar_colour() -> None:
     arr[80:300, 50:550] = _picture(500, 220)
     arr[420:720, 50:550] = _picture(500, 300)
     assert detect_colour_bars(arr) is None
+
+
+@pytest.mark.parametrize("quality", [75, 80, 85])
+def test_white_and_four_sided_frames_survive_web_jpeg_without_halos(
+    tmp_path: Path, quality: int
+) -> None:
+    # Boundaries inside 16-row JPEG 4:2:0 chroma MCUs (260, 298, 95) ring across
+    # up to 15 rows at q=75-85; bars must still be found and cut tightly without halos.
+    letterbox = _on(WHITE, (900, 1200), (0, 260, 900, 940), seed=7)
+    box = _levels(letterbox, tmp_path / f"white_q{quality}.jpg", quality=quality)["balanced"]
+    assert box is not None
+    assert (box.left, box.right) == (0, 900)
+    assert abs(box.top - 260) <= 1 and abs(box.bottom - 940) <= 1
+
+    framed = _on(WHITE, (1290, 2796), (95, 298, 1195, 2498), seed=9)
+    fbox = _levels(framed, tmp_path / f"frame_q{quality}.jpg", quality=quality)["balanced"]
+    assert fbox is not None
+    assert abs(fbox.left - 95) <= 1 and abs(fbox.right - 1195) <= 1
+    assert abs(fbox.top - 298) <= 1 and abs(fbox.bottom - 2498) <= 1
+
+
+@pytest.mark.parametrize("quality", [80, 85])
+def test_gradient_and_rounded_corner_bars_survive_jpeg_compression(
+    tmp_path: Path, quality: int
+) -> None:
+    # Bilateral smooth gradient bars at q=80/85 snap cleanly to the picture boundary.
+    grad = np.zeros((1200, 900, 3), dtype=np.uint8)
+    for y in range(250):
+        t = y / 250.0
+        grad[y] = (int(40 + 80 * t), int(60 + 60 * t), int(120 + 50 * t))
+        grad[1199 - y] = (int(30 + 70 * t), int(50 + 50 * t), int(110 + 40 * t))
+    grad[250:950] = _picture(900, 700, seed=13)
+    gbox = _levels(Image.fromarray(grad), tmp_path / f"grad_q{quality}.jpg", quality=quality)[
+        "balanced"
+    ]
+    assert gbox is not None
+    assert abs(gbox.top - 250) <= 1 and abs(gbox.bottom - 950) <= 1
+
+    # Rounded outer screen corners in a JPEG peel past corner ringing to the exact frame.
+    rc = np.full((1200, 900, 3), 240, dtype=np.uint8)
+    rc[200:1000, :] = _picture(900, 800, seed=17)
+    yy, xx = np.ogrid[:1200, :900]
+    for cy, cx in ((24, 24), (24, 875), (1175, 24), (1175, 875)):
+        corner = ((yy - cy) ** 2 + (xx - cx) ** 2 > 24**2) & (
+            ((yy < 24) if cy == 24 else (yy > 1175))
+            & ((xx < 24) if cx == 24 else (xx > 875))
+        )
+        rc[corner] = (0, 0, 0)
+    rbox = _levels(Image.fromarray(rc), tmp_path / f"rc_q{quality}.jpg", quality=quality)[
+        "balanced"
+    ]
+    assert rbox is not None
+    assert abs(rbox.top - 200) <= 1 and abs(rbox.bottom - 1000) <= 1

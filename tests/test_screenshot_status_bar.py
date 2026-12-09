@@ -132,3 +132,98 @@ def test_phone_shaped_photos_need_a_clock_and_aligned_system_icons(tmp_path, dec
     path = tmp_path / "Screenshot.png"
     photo.save(path)
     assert detect_crop_levels(path)["balanced"] is None
+
+
+@pytest.mark.parametrize(
+    ("label", "battery_colour"),
+    [
+        ("charging_green", (52, 199, 89)),
+        ("low_power_yellow", (255, 204, 0)),
+        ("low_battery_red", (255, 59, 48)),
+    ],
+)
+def test_colored_battery_status_bars_are_detected_and_decoy_badges_rejected(
+    tmp_path, label, battery_colour
+):
+    photo = _photo()
+    _clock(photo, (255, 255, 255))
+    draw = ImageDraw.Draw(photo)
+    for i in range(4):
+        draw.rectangle((333 + 5 * i, 32 - 2 * i, 335 + 5 * i, 34), fill="white")
+    draw.polygon([(352, 22), (370, 22), (361, 33)], fill="white")
+    draw.rounded_rectangle((377, 21, 404, 34), 3, fill=battery_colour)
+    draw.rectangle((406, 25, 408, 30), fill=(180, 180, 180))
+    path = tmp_path / f"Screenshot-{label}.png"
+    photo.save(path)
+
+    box = detect_crop_levels(path)["balanced"]
+    assert box is not None and box.chrome == ("top",)
+    assert 34 < box.top <= 40
+
+    # A coloured rectangle without terminal nub or ascending signal bars stays ignored.
+    decoy = _photo()
+    _clock(decoy, (255, 255, 255))
+    decoy_draw = ImageDraw.Draw(decoy)
+    decoy_draw.ellipse((349, 18, 361, 31), fill="white")
+    decoy_draw.rectangle((379, 21, 402, 32), fill=battery_colour)
+    decoy_path = tmp_path / f"Screenshot-decoy-{label}.png"
+    decoy.save(decoy_path)
+    assert detect_crop_levels(decoy_path)["balanced"] is None
+
+
+def test_ios16_percentage_battery_pill_on_wifi_only(tmp_path):
+    photo = _photo()
+    _clock(photo, (255, 255, 255))
+    draw = ImageDraw.Draw(photo)
+    draw.polygon([(352, 22), (370, 22), (361, 33)], fill="white")
+    draw.rounded_rectangle((377, 21, 404, 34), 3, fill="white")
+    draw.text((383, 22), "84", fill=(20, 20, 20))
+    draw.rectangle((406, 25, 408, 30), fill=(110, 110, 110))
+    path = tmp_path / "Screenshot-ios16.png"
+    photo.save(path)
+
+    box = detect_crop_levels(path)["balanced"]
+    assert box is not None and box.chrome == ("top",)
+    assert 34 < box.top <= 40
+
+
+@pytest.mark.parametrize("panel", [True, False])
+def test_high_dpi_dynamic_island_and_translucent_panel_snap_precisely(tmp_path, panel):
+    with Image.open(Path(__file__).parent / "fixtures" / "astronaut.png") as source:
+        photo = ImageOps.fit(source.convert("RGB").crop((0, 0, 110, 236)), (1290, 2796))
+    photo = photo.point(lambda v: 16 + v * 0.65)
+    panel_end = 177
+    strip = photo.crop((0, 0, 1290, panel_end))
+    if panel:
+        strip = Image.blend(strip, Image.new("RGB", strip.size, "black"), 0.45)
+    else:
+        red, green, blue = strip.split()
+        strip = Image.merge("RGB", (green, blue.point(lambda v: v * 0.4), red))
+    photo.paste(strip, (0, 0))
+    draw = ImageDraw.Draw(photo)
+    # Crisp vector-style 9:41 clock at 3x iPhone Pro scale
+    draw.rounded_rectangle((100, 56, 126, 80), 8, outline="white", width=7)
+    draw.rectangle((119, 64, 126, 98), fill="white")
+    draw.rectangle((102, 91, 126, 98), fill="white")
+    draw.rectangle((136, 65, 143, 72), fill="white")
+    draw.rectangle((136, 83, 143, 90), fill="white")
+    draw.rectangle((153, 56, 160, 82), fill="white")
+    draw.rectangle((153, 76, 180, 83), fill="white")
+    draw.rectangle((170, 56, 177, 98), fill="white")
+    draw.rectangle((192, 56, 199, 98), fill="white")
+    if panel:
+        draw.rounded_rectangle((456, 33, 834, 144), 55, fill="black")
+    for i in range(4):
+        draw.rectangle((1010 + 16 * i, 96 - 8 * i, 1020 + 16 * i, 104), fill="white")
+    draw.polygon([(1085, 64), (1140, 64), (1112, 100)], fill="white")
+    draw.rounded_rectangle((1158, 62, 1236, 102), 10, outline="white", width=6)
+    draw.rounded_rectangle((1166, 70, 1222, 94), 5, fill="white")
+    path = tmp_path / f"Screenshot-hi-{panel}.png"
+    photo.save(path)
+
+    box = detect_crop_levels(path)["balanced"]
+    assert box is not None and box.chrome == ("top",)
+    if panel:
+        assert abs(box.top - panel_end) <= 1
+    else:
+        assert 104 < box.top <= 120

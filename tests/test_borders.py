@@ -4305,3 +4305,108 @@ def test_border_fast_paths_avoid_redundant_work_and_populate_dims(
     idx_ps = captured_cmd.index("-probesize")
     assert idx_ad < idx_i and captured_cmd[idx_ad + 1] == "2000000"
     assert idx_ps < idx_i and captured_cmd[idx_ps + 1] == "5000000"
+
+
+def test_strict_only_black_bar_skips_redundant_human_guard(monkeypatch) -> None:
+    guard_calls = 0
+    orig_get_guard = borders._get_guard
+
+    def spy_get_guard():
+        nonlocal guard_calls
+        guard_calls += 1
+        return orig_get_guard()
+
+    monkeypatch.setattr(borders, "_get_guard", spy_get_guard)
+    canvas = _framed(800, 600, top=80, bottom=80)
+    boxes = borders._boxes_for(Image.fromarray(canvas, "RGB"))
+    assert boxes["balanced"] == CropBox(0, 80, 800, 520, 800, 600)
+    assert boxes["conservative"] == boxes["balanced"]
+    assert boxes["aggressive"] == boxes["balanced"]
+    assert guard_calls == 0
+
+
+def test_edge_chrome_measures_lazily_on_screenshots_and_frames(monkeypatch) -> None:
+    rng = np.random.default_rng(123)
+    img = rng.integers(40, 210, (2400, 720, 3), dtype=np.uint8)
+    img[:100, :] = (255, 255, 255)
+    img[-100:, :] = (0, 0, 0)
+    # Home indicator pill on bottom edge
+    img[-40:-32, 240:480] = (255, 255, 255)
+
+    measured_rows = 0
+    orig_measure = borders._measure_rows
+
+    def spy_measure(window):
+        nonlocal measured_rows
+        measured_rows += len(window)
+        return orig_measure(window)
+
+    monkeypatch.setattr(borders, "_measure_rows", spy_measure)
+    # Top white frame without status bar: must stop measuring shortly after row 100
+    # instead of measuring the full ~770-row window.
+    assert (
+        borders._edge_chrome(
+            img, 2400, borders.CHROME_TOP, center_empty=True, certain=True, width=720
+        )
+        == 0
+    )
+    assert measured_rows < 260
+
+    # Bottom home indicator (edge.strip=True): must also stop shortly past row 100
+    # instead of measuring the full ~960-row window.
+    measured_rows = 0
+    bottom = borders._edge_chrome(
+        img[::-1], 2400, borders.CHROME_BOTTOM, center_empty=False, certain=True, width=720
+    )
+    assert bottom == 100
+    assert measured_rows < 260
+
+
+@requires_ffmpeg
+def test_video_1080p_native_precision_short_clip_and_per_edge_rounding(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 1. 1080p white letterbox with 138px bars (not a multiple of 16): native-res
+    # refinement lands on exact (0, 138, 1920, 942) instead of 1024p quantization.
+    white_lb = tmp_path / "white_138_1080p.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=1920x804:duration=1.5:rate=10",
+            "-vf", "pad=1920:1080:0:138:white",
+            "-c:v", "libx264", "-crf", "18", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", str(white_lb),
+        ],
+        check=True,
+    )
+    box = borders.detect_video_borders(white_lb)
+    assert box is not None
+    assert (box.left, box.top, box.right, box.bottom) == (0, 138, 1920, 942)
+
+    # 2. Short low-fps 1080p white pillarbox (1s @ 6fps): last sample timestamp
+    # (0.92s) exceeds the final frame PTS (0.833s) and must still decode cleanly.
+    short_pil = tmp_path / "short_white_pillar_1080p.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=1440x1080:duration=1:rate=6",
+            "-vf", "pad=1920:1080:240:0:white",
+            "-c:v", "libx264", "-crf", "18", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", str(short_pil),
+        ],
+        check=True,
+    )
+    pbox = borders.detect_video_borders(short_pil)
+    assert pbox is not None
+    assert (pbox.left, pbox.top, pbox.right, pbox.bottom) == (240, 0, 1680, 1080)
+
+    # 3. Per-edge even rounding: an odd bar far from a detected person rounds
+    # inward (no 1px black sliver left behind), while an odd edge touching a
+    # person still rounds outward to protect every pixel of the person.
+    boxed = borders._luma(Image.fromarray(_framed(1000, 1000, top=139, bottom=139)))
+    person = (0.30, 0.30, 0.70, 0.949)  # far from top=139, touching bottom=949 (y1=949)
+    _mock_guarded_video(monkeypatch, [boxed] * 5, [[person]] * 5)
+    gbox = borders.detect_video_borders("per-edge-round.mp4")
+    assert gbox is not None
+    assert gbox.top == 140  # odd 139 far from person rounded inward -> no sliver
+    assert gbox.bottom == 950  # odd 949 touching person rounded outward -> person kept whole
