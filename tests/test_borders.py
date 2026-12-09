@@ -4307,7 +4307,10 @@ def test_border_fast_paths_avoid_redundant_work_and_populate_dims(
     assert idx_ps < idx_i and captured_cmd[idx_ps + 1] == "5000000"
 
 
-def test_strict_only_black_bar_skips_redundant_human_guard(monkeypatch) -> None:
+def test_strict_black_bar_still_runs_human_guard(monkeypatch) -> None:
+    # A strict bar can still swallow a thin subject in its first picture
+    # lines (ringing past a hard edge), so every candidate is guarded; the
+    # guard stays lazy only for clean photos with no candidate edge.
     guard_calls = 0
     orig_get_guard = borders._get_guard
 
@@ -4322,6 +4325,11 @@ def test_strict_only_black_bar_skips_redundant_human_guard(monkeypatch) -> None:
     assert boxes["balanced"] == CropBox(0, 80, 800, 520, 800, 600)
     assert boxes["conservative"] == boxes["balanced"]
     assert boxes["aggressive"] == boxes["balanced"]
+    assert guard_calls >= 1
+
+    guard_calls = 0
+    clean = borders._boxes_for(Image.fromarray(_picture(800, 600), "RGB"))
+    assert clean == {"conservative": None, "balanced": None, "aggressive": None}
     assert guard_calls == 0
 
 
@@ -4406,10 +4414,16 @@ def test_video_1080p_native_precision_short_clip_and_per_edge_rounding(
     boxed = borders._luma(Image.fromarray(_framed(1000, 1000, top=139, bottom=139)))
     person = (0.30, 0.30, 0.70, 0.949)  # far from top=139, touching bottom=949 (y1=949)
     _mock_guarded_video(monkeypatch, [boxed] * 5, [[person]] * 5)
-    gbox = borders.detect_video_borders("per-edge-round.mp4")
+    levels = borders.detect_video_crop_levels("per-edge-round.mp4")
+    gbox = levels["conservative"]  # bar-only level: parity rounding alone
     assert gbox is not None
     assert gbox.top == 140  # odd 139 far from person rounded inward -> no sliver
     assert gbox.bottom == 950  # odd 949 touching person rounded outward -> person kept whole
+    # Balanced tightens around the person but must still contain them whole.
+    tbox = levels["balanced"]
+    assert tbox is not None and "subject_tightened" in tbox.provenance
+    assert tbox.top <= 300 and tbox.bottom >= 949
+    assert tbox.left <= 300 and tbox.right >= 700
 
 
 def test_black_bar_behind_outer_hairline_is_cropped(tmp_path: Path) -> None:
@@ -4582,7 +4596,8 @@ def test_video_blurred_native_precision_gradient_provenance_compound_and_strict_
     assert abs(gbox.top - 200) <= 2 and abs(gbox.bottom - 880) <= 2
     assert gbox.provenance == ("colour_bar",)
 
-    # 4. All-frames strict-black textured 1080p video skips redundant Human Guard inference.
+    # 4. All-frames strict-black textured 1080p video is still Human Guard checked
+    # (a strict bar can swallow a thin subject in its first picture lines).
     lb_dir = tmp_path / "lb_frames"
     lb_dir.mkdir()
     for i in range(6):
@@ -4611,4 +4626,4 @@ def test_video_blurred_native_precision_gradient_provenance_compound_and_strict_
     sbox = borders.detect_video_borders(v_lb)
     assert sbox is not None
     assert (sbox.left, sbox.top, sbox.right, sbox.bottom) == (0, 140, 1920, 940)
-    assert guard_runs == 0
+    assert guard_runs >= 1
