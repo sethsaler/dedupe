@@ -28,7 +28,7 @@ import {
 } from "./model.js";
 import { scheduleRender } from "./render.js";
 import { expandScanPanel } from "./settings.js";
-import { state } from "./state.js";
+import { SIMILAR_VIEW_KEY, state } from "./state.js";
 import { $, basename, escapeHtml, formatBytes, toast, withMediaVersion } from "./util.js";
 
 // Rows rendered per batch; scrolling near the end appends the next batch.
@@ -36,7 +36,6 @@ const BOARD_CHUNK = 30;
 // A copy whose fingerprint agreement with the keeper is below this (or
 // unknown) puts its group under "Needs a look".
 const UNCERTAIN_PERCENT = 95;
-const SIMILAR_VIEW_KEY = "dedupe.similarView";
 const TILE_SIZE_KEY = "dedupe.boardTileSize";
 
 function boardActive() {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import copy
+import gzip
 import hmac
 import inspect
 import json
@@ -19,7 +20,6 @@ import stat as stat_module
 import sys
 import threading
 import time
-import urllib.request
 import webbrowser
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -100,6 +100,7 @@ from ..models import (
 from ..monitor import FolderMonitor, MonitorChange
 from ..people_score import (
     PEOPLE_MEDIA_TYPES,
+    PEOPLE_MODEL_PATH,
     has_current_non_person_coverage,
     has_current_people_score,
     people_scoring_available,
@@ -134,7 +135,7 @@ from .native_picker import pick_native_paths
 
 # Increment when adding/changing browser-facing API routes. The macOS launcher uses
 # this to avoid pairing static files from the working tree with a stale Flask process.
-WEB_API_VERSION = 34
+WEB_API_VERSION = 35
 PREVIEW_TOKEN_TTL_SECONDS = 600
 KEEP_WHOLE_MARKER = "keep_whole"
 
@@ -555,8 +556,23 @@ def drop_marked_distinct_groups(result: ScanResult, cache_path: str | Path | Non
             pass
 
 
-def detect_capabilities() -> dict:
-    """Probe optional dependencies once; the UI gates scan options on this."""
+_CAPABILITIES_LOCK = threading.Lock()
+_CAPABILITIES_CACHE: dict | None = None
+_CAPABILITIES_THREAD: threading.Thread | None = None
+
+
+def _spec_present(name: str) -> bool:
+    """Whether a module exists on sys.path, without importing it."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _probe_capabilities_full() -> dict:
+    """Import-confirming probe; run off the launch path in a daemon thread."""
     from ..human_detection import YUNET_MODEL_PATH
 
     try:
@@ -581,6 +597,50 @@ def detect_capabilities() -> dict:
         "decider": decider_available(),
         "people_score": people_scoring_available()[0],
     }
+
+
+def detect_capabilities() -> dict:
+    """Probe optional dependencies once; the UI gates scan options on this.
+
+    Importing cv2 costs tens of milliseconds on every launch, so the first
+    call answers from presence checks alone (``find_spec`` plus model-file
+    existence) and a daemon thread then confirms by importing, replacing the
+    cached answer. Status polls pick the confirmed values up automatically.
+    """
+    global _CAPABILITIES_CACHE, _CAPABILITIES_THREAD
+    with _CAPABILITIES_LOCK:
+        if _CAPABILITIES_CACHE is not None:
+            return dict(_CAPABILITIES_CACHE)
+        from ..human_detection import YUNET_MODEL_PATH
+
+        opencv = _spec_present("cv2")
+        _CAPABILITIES_CACHE = {
+            "opencv": opencv,
+            "yunet_model": YUNET_MODEL_PATH.is_file(),
+            "photon": _spec_present("moondream"),
+            "ffmpeg": shutil.which("ffmpeg") is not None,
+            "ffprobe": shutil.which("ffprobe") is not None,
+            "semantic": semantic_available(),
+            "decider": decider_available(),
+            "people_score": opencv and PEOPLE_MODEL_PATH.is_file(),
+        }
+        provisional = dict(_CAPABILITIES_CACHE)
+        if _CAPABILITIES_THREAD is None:
+
+            def _confirm() -> None:
+                global _CAPABILITIES_CACHE
+                try:
+                    confirmed = _probe_capabilities_full()
+                except Exception:
+                    return
+                with _CAPABILITIES_LOCK:
+                    _CAPABILITIES_CACHE = confirmed
+
+            _CAPABILITIES_THREAD = threading.Thread(
+                target=_confirm, name="capabilities-probe", daemon=True
+            )
+            _CAPABILITIES_THREAD.start()
+        return provisional
 
 
 def scan_done_summary(result: ScanResult, scan_kwargs: dict) -> str:
@@ -691,7 +751,9 @@ def create_app(
     app.config["DEDUPE_DECISION_LOG_PATH"] = decision_log_path
     app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost", "[::1]"]
     native_shell = os.environ.get("DEDUPE_NATIVE_SHELL") == "1"
-    capabilities = detect_capabilities()
+    # Prime the capability cache (and its background confirmation) now so
+    # the first status poll answers from cache; see detect_capabilities.
+    detect_capabilities()
     lock = threading.RLock()
     shutdown_lock = threading.Lock()
     persist_lock = threading.RLock()
@@ -700,11 +762,26 @@ def create_app(
     jobs = JobStore(review_session_path)
     from ..action_journal import recover_interrupted_actions
 
-    recovered_actions = recover_interrupted_actions()
-    try:
-        auto_prune_old_previews()
-    except OSError:
-        pass
+    # Reconciling interrupted actions scans the whole receipt history, which
+    # grows without bound; keep it off the launch path. Undo waits for it
+    # (an interrupted receipt must be reconciled before it can be restored).
+    recovery_state: dict = {"done": False, "count": 0}
+    recovery_done = threading.Event()
+
+    def _recover_background() -> None:
+        try:
+            recovery_state["count"] = len(recover_interrupted_actions())
+            try:
+                auto_prune_old_previews()
+            except OSError:
+                pass
+        except Exception:
+            pass
+        finally:
+            recovery_state["done"] = True
+            recovery_done.set()
+
+    threading.Thread(target=_recover_background, name="action-recovery", daemon=True).start()
     # The server starts clean: the saved review is offered through the banner
     # (resume button), never auto-installed. A peek reads only the session's
     # identity, deferring the expensive per-file revalidation to an explicit
@@ -1337,7 +1414,10 @@ def create_app(
         dup_map: dict[str, tuple[str, ...]] | None = None,
         deleted_files: dict | set | frozenset | None = None,
     ) -> dict:
-        payload = group.to_dict()
+        # Compact members drop null-valued nullable fields (device, inode,
+        # timestamps, unset hashes/dimensions): session readers and the
+        # frontend both treat missing as None, and payloads shrink notably.
+        payload = group.to_dict(compact=True)
         if dup_map is None:
             dup_map = dup_groups_by_path_locked()
         for member, member_payload in zip(group.members, payload["members"], strict=True):
@@ -1580,6 +1660,43 @@ def create_app(
         return None
 
     @app.after_request
+    def maybe_gzip(response):
+        """Gzip text responses when the client accepts it (local UI assets
+        and JSON payloads shrink several-fold on the wire). Streaming
+        (SSE), thumbnails and already-encoded bodies are left alone."""
+        if response.status_code != 200 or request.method == "HEAD":
+            return response
+        if response.is_streamed and not response.direct_passthrough:
+            return response
+        if "gzip" not in request.headers.get("Accept-Encoding", ""):
+            return response
+        if request.path.startswith(("/api/events", "/api/thumbnail")):
+            return response
+        mimetype = response.mimetype or ""
+        if not (
+            mimetype.startswith("text/")
+            or mimetype
+            in ("application/javascript", "application/json", "application/xml", "image/svg+xml")
+        ):
+            return response
+        if response.headers.get("Content-Encoding"):
+            return response
+        # Let Werkzeug retain a buffered copy of a static file, including when
+        # it is too small to compress. Reading its iterator directly exhausts it.
+        response.direct_passthrough = False
+        data = response.get_data()
+        if len(data) < 1024:
+            return response
+        compressed = gzip.compress(data, compresslevel=6)
+        response.set_data(compressed)
+        response.headers["Content-Encoding"] = "gzip"
+        vary = response.headers.get("Vary", "")
+        if "Accept-Encoding" not in vary:
+            response.headers["Vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"
+        response.headers["Content-Length"] = str(len(compressed))
+        return response
+
+    @app.after_request
     def local_security_headers(response):
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; img-src 'self' data:; style-src 'self'; "
@@ -1589,6 +1706,11 @@ def create_app(
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
+        if request.path.startswith("/static/") and "v" in request.args:
+            # Versioned assets (index template stamps ?v=WEB_API_VERSION)
+            # never change under the same URL, so they cache immutably.
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            return response
         cache_control = response.headers.get("Cache-Control", "")
         allows_private_cache = (
             "immutable" in cache_control or cache_control.startswith("private,")
@@ -1629,6 +1751,7 @@ def create_app(
             "index.html",
             csrf_token=csrf_token,
             native_shell=native_shell,
+            web_api_version=WEB_API_VERSION,
         )
 
     @app.get("/api/jobs")
@@ -1815,11 +1938,11 @@ def create_app(
             "error": state["last_error"],
             "streams": [dict(stream) for stream in state["streams"]],
             "review_session": state["review_session"].metadata(),
-            "capabilities": capabilities,
+            "capabilities": detect_capabilities(),
             "keep_decisions_error": state["keep_decisions_error"],
             "decision_log_error": state["decision_log_error"],
             "trash_undo_cleared": state["trash_undo_cleared"],
-            "recovered_actions": len(recovered_actions),
+            "recovered_actions": recovery_state["count"] if recovery_state["done"] else 0,
             "scan_settings": state.get("last_scan_settings") or (result.scan_settings if result else {}),
             "monitors": copy.deepcopy(state["monitors"]),
             "people_scoring": people_scoring_payload_locked(),
@@ -2340,7 +2463,7 @@ def create_app(
         require_coverage = metric == "non_person_coverage"
         is_current = has_current_non_person_coverage if require_coverage else has_current_people_score
         with lock:
-            if not capabilities.get("people_score"):
+            if not detect_capabilities().get("people_score"):
                 return jsonify({"error": people_scoring_available()[1]}), 400
             if state["scanning"]:
                 return jsonify({"error": "people scoring waits until the scan finishes"}), 409
@@ -5381,6 +5504,7 @@ def create_app(
         if not receipts:
             return jsonify({"error": "receipts required"}), 400
 
+        recovery_done.wait()
         with lock:
             if state["scanning"]:
                 return jsonify({"error": "wait for the scan to finish or cancel it"}), 409
@@ -5899,6 +6023,8 @@ def _is_dedupe_ui_running(host: str, port: int) -> bool:
     ``python -m http.server``) does not. Network errors count as "not a
     Dedupe UI" so a degraded blocker never blocks a reroute.
     """
+    import urllib.request
+
     try:
         with urllib.request.urlopen(f"http://{host}:{port}/api/status", timeout=2) as response:
             body = json.loads(response.read().decode("utf-8", errors="replace"))

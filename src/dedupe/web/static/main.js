@@ -12,8 +12,9 @@ import "./modal.js";
 import "./scan.js";
 import "./jobs.js";
 import { initHistory } from "./history.js";
+import { initMacShell } from "./mac-shell.js";
 import { applySettingsToForm, collapseScanPanel, renderRecent, scanGoalShortLabel } from "./settings.js";
-import { CSRF_TOKEN } from "./state.js";
+import { CSRF_TOKEN, NATIVE_SHELL } from "./state.js";
 import { openEventStream, refreshStatus } from "./status.js";
 import { initModernUI } from "./theme.js";
 import { $ } from "./util.js";
@@ -22,6 +23,7 @@ import { $ } from "./util.js";
 initModernUI();
 renderRecent();
 initHistory();
+if (NATIVE_SHELL) initMacShell();
 openEventStream();
 refreshStatus()
   .then((s) => {
@@ -42,8 +44,7 @@ refreshStatus()
 // it to pagehide there would kill the server on an in-app reload.
 // sendBeacon cannot carry the X-Dedupe-Token header, so use fetch with keepalive,
 // which survives page teardown and passes the CSRF check.
-const nativeShell = document.querySelector('meta[name="dedupe-native-shell"]')?.content === "true";
-if (!nativeShell) {
+if (!NATIVE_SHELL) {
   window.addEventListener("pagehide", (event) => {
     if (event.persisted) return;
     fetch("/api/shutdown", {

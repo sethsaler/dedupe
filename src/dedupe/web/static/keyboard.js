@@ -8,7 +8,7 @@ import { closeLightbox, lightboxOpen, openLightbox, setFlicker, stepLightbox } f
 import { focusedMemberCard, galleryCardAt, reviewCandidate, changeMemberPage, selectGroup, trashReviewCandidate } from "./members.js";
 import { currentGroup, groupNeedsAttention, isDecisionReview, isPagedIndependentReview } from "./model.js";
 import { collapseScanPanel } from "./settings.js";
-import { state } from "./state.js";
+import { NATIVE_SHELL, state } from "./state.js";
 import { decideSwipe, skipSwipe, swipeActive, undoSwipe } from "./swipe.js";
 import { $, isOverlayOpen, toast, trapTabKey } from "./util.js";
 
@@ -21,9 +21,17 @@ function triggerActionButton(id) {
 
 // —— Keyboard ——
 document.addEventListener("keydown", async (e) => {
+  if (e.defaultPrevented || isOverlayOpen($("macToolsPopover"))) return;
   const tag = (e.target && e.target.tagName) || "";
   const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable;
   const modalOpen = isOverlayOpen($("modalBackdrop")) || isOverlayOpen($("helpBackdrop")) || isOverlayOpen($("historyPanel"));
+  const undoShortcut = (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey
+    && e.key.toLowerCase() === "z" && !typing;
+
+  if ($("macActionResult")?.hidden === false && !modalOpen) {
+    if (undoShortcut && triggerActionButton("macActionUndo")) e.preventDefault();
+    return;
+  }
 
   if (e.key === "Escape") {
     if (lightboxOpen()) {
@@ -37,10 +45,11 @@ document.addEventListener("keydown", async (e) => {
       !$("results").hidden
       && !$("scanPanel").classList.contains("collapsed")
       && !state.scanning
-      && !document.querySelector('[popover="auto"]:popover-open')
+      && ![...document.querySelectorAll('[popover="auto"], #macToolsPopover')].some(isOverlayOpen)
     ) {
       collapseScanPanel();
-      $("scanCollapse").focus();
+      if (NATIVE_SHELL) requestAnimationFrame(() => $("macNewScan").focus());
+      else $("scanCollapse").focus();
       e.preventDefault();
       return;
     }
@@ -52,7 +61,7 @@ document.addEventListener("keydown", async (e) => {
   if (!lightboxOpen() && handleCropEditorKey(e)) return;
 
   // Global Undo (⌘Z / Ctrl+Z): acts on the latest active Undo toast or swipe stack.
-  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "z" && !typing) {
+  if (undoShortcut) {
     if (lightboxOpen() && swipeActive()) {
       undoSwipe();
       e.preventDefault();
@@ -76,6 +85,8 @@ document.addEventListener("keydown", async (e) => {
     e.preventDefault();
     return;
   }
+
+  if (NATIVE_SHELL && document.body.dataset.macView !== "review") return;
 
   if (lightboxOpen()) {
     if (e.key === "Tab") {
@@ -193,8 +204,10 @@ document.addEventListener("keydown", async (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
 
   if (e.key === "/" && !e.shiftKey) {
-    const search = boardActive() ? $("boardSearch") : $("resultSearch");
+    const board = boardActive();
+    const search = board ? $("boardSearch") : $("resultSearch");
     if (search) {
+      if (NATIVE_SHELL && !board) $("macResultFilters").open = true;
       search.focus();
       e.preventDefault();
       return;

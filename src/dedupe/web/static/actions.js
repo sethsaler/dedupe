@@ -140,6 +140,14 @@ function updateSelectionSummary() {
   autoButton.title = exactGroups
     ? `Trash every exact duplicate, keeping one copy per group (${exactGroups} group${exactGroups === 1 ? "" : "s"})`
     : "No exact duplicate groups";
+  if (document.body.classList.contains("mac-app")) {
+    window.dispatchEvent(new CustomEvent("dedupe:selection-summary", { detail: {
+      kind: state.kind,
+      exact: { count: exact.length, bytes: exactBytes },
+      similar: { count: similar.length, bytes: similarBytes },
+      review: { count: review.length, bytes: reviewBytes },
+    } }));
+  }
 }
 
 async function applyRuleToCurrentGroup(rule, successMessage) {
@@ -364,6 +372,42 @@ function previewNoticeHtml(notice) {
   return notice ? `<p class="preview-notice">${escapeHtml(notice)}</p>` : "";
 }
 
+function verifiedActionBytes(items) {
+  return (items || []).reduce((total, item) => total + (item.ok ? Number(item.size) || 0 : 0), 0);
+}
+
+let macActionReport = null;
+
+function dismissMacActionResult({ offerUndo = true } = {}) {
+  const result = $("macActionResult");
+  if (!result || result.hidden) return;
+  result.hidden = true;
+  const report = macActionReport;
+  macActionReport = null;
+  if (offerUndo && report?.receipts.length) {
+    toast(report.title, "ok", {
+      actionLabel: "Undo",
+      onAction: () => undoAction(report.receipts),
+    });
+  }
+}
+
+function showMacActionResult(res, receipts, summary) {
+  const count = res.success_count;
+  const title = `${count} ${plural(count, "copy", "copies")} moved to Trash`;
+  const remaining = [
+    [summary.exact_groups, "exact"],
+    [summary.similar_groups, "similar"],
+  ].filter(([n]) => n > 0).map(([n, kind]) => `${n} ${kind} ${plural(n, "group", "groups")}`);
+  macActionReport = { title, receipts };
+  $("macActionResultTitle").textContent = title;
+  $("macActionResultSize").textContent = `${formatBytes(verifiedActionBytes(res.items))} total`;
+  $("macActionResultRemaining").textContent = remaining.join(" · ") || "No duplicate groups";
+  $("macActionUndo").hidden = !receipts.length;
+  $("macActionResult").hidden = false;
+  requestAnimationFrame(() => $("macActionResultTitle").focus());
+}
+
 // Disable the action bar and announce progress while a file action is in
 // flight; preflight re-hashing and the synchronous execute can take minutes,
 // and after the scan there is no polling to notice the server's acting flag.
@@ -376,7 +420,7 @@ function setActionBusy(busy, label = "") {
   $("actionBar").setAttribute("aria-busy", busy ? "true" : "false");
   const note = $("actionBusyNote");
   if (note) {
-    note.hidden = !busy;
+    note.hidden = !busy || !label;
     note.textContent = label;
   }
 }
@@ -394,7 +438,7 @@ async function undoAction(receipts, { attempt = 0 } = {}) {
   } catch (e) {
     setActionBusy(false);
     toast(e.message || String(e), "error");
-    return;
+    return false;
   }
   setActionBusy(false);
 
@@ -413,16 +457,17 @@ async function undoAction(receipts, { attempt = 0 } = {}) {
     danger: false,
     validitySeconds: Number(preview.preview_expires_in) || null,
     confirmDisabled: blocked.length > 0,
+    macAppearance: "restore",
   });
   if (ok === "expired") {
     if (attempt >= MAX_PREVIEW_REFRESHES) {
       toast("Undo preview keeps expiring — press Undo again when ready", "error");
-      return;
+      return false;
     }
     toast("Undo preview expired — re-checking the files…");
     return undoAction(receipts, { attempt: attempt + 1 });
   }
-  if (!ok) return;
+  if (!ok) return false;
 
   setActionBusy(true, "Restoring files…");
   try {
@@ -446,6 +491,7 @@ async function undoAction(receipts, { attempt = 0 } = {}) {
       refreshStatus().catch(() => {}),
     ]);
     setActionBusy(false);
+    return !res.fail_count && res.success_count > 0;
   } catch (e) {
     const stale = e.data?.preview_stale
       || /preview expired|selection changed|fresh preview/i.test(e.message);
@@ -456,6 +502,7 @@ async function undoAction(receipts, { attempt = 0 } = {}) {
     }
     setActionBusy(false);
     toast(e.message || String(e), "error");
+    return false;
   }
 }
 
@@ -525,12 +572,32 @@ async function runDelete(scope, options = {}) {
   const destinationNote = reviewScope
     ? "<p>Every selected file moves to the quarantine folder named above — not the system Trash. The saved receipt can restore them.</p>"
     : "<p>At least one file is always kept in every duplicate group. Selected files go to system Trash and can be restored there.</p>";
+  const native = Boolean($("macModalSubtitle"));
+  const verifiedCount = preview.success_count;
+  const verifiedSize = formatBytes(verifiedActionBytes(preview.items));
+  const nativeTitle = reviewScope
+    ? `Move ${verifiedCount} ${plural(verifiedCount, "file", "files")} to Quarantine?`
+    : `Move ${verifiedCount} ${plural(verifiedCount, "copy", "copies")} to Trash?`;
+  const nativeSubtitle = reviewScope
+    ? `${verifiedSize} total`
+    : `${scope === "exact" ? "Exact duplicates" : "Similar matches"} · ${verifiedSize}`;
+  const nativeDestination = reviewScope ? "Quarantine folder" : "macOS Trash";
+  const nativeKeepNote = reviewScope
+    ? ""
+    : `<p class="mac-preview-keeper"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg>At least one copy stays in each duplicate group.</p>`;
+  if (native) setActionBusy(true);
   const ok = await confirmModal({
-    title: `Delete all selected ${titleScope}?`,
-    body: `<div class="review-sheet">${previewNoticeHtml(notice)}${reviewQuarantineNote}<p><strong>${preview.success_count} unique ${plural(preview.success_count, "file", "files")} · ${formatBytes(totalBytes)}</strong></p>${skippedWarning}${destinationNote}${heuristicWarning}</div>`,
-    confirmLabel: reviewScope ? "Move to Quarantine" : "Move to Trash",
+    title: native ? nativeTitle : `Delete all selected ${titleScope}?`,
+    body: native
+      ? `<div class="review-sheet">${previewNoticeHtml(notice)}<p class="mac-preview-destination"><span>Destination</span><strong>${nativeDestination}</strong></p>${reviewQuarantineNote}${nativeKeepNote}${skippedWarning}${heuristicWarning}</div>`
+      : `<div class="review-sheet">${previewNoticeHtml(notice)}${reviewQuarantineNote}<p><strong>${preview.success_count} unique ${plural(preview.success_count, "file", "files")} · ${formatBytes(totalBytes)}</strong></p>${skippedWarning}${destinationNote}${heuristicWarning}</div>`,
+    confirmLabel: reviewScope ? "Move to Quarantine" : native
+      ? `Move ${verifiedCount} ${plural(verifiedCount, "Copy", "Copies")} to Trash`
+      : "Move to Trash",
     danger: true,
     validitySeconds: Number(preview.preview_expires_in) || null,
+    macAppearance: native ? (reviewScope ? "quarantine" : "trash") : "",
+    macSubtitle: native ? nativeSubtitle : "",
   });
   if (ok === "expired") {
     if (attempt >= MAX_PREVIEW_REFRESHES) {
@@ -580,16 +647,29 @@ async function runDelete(scope, options = {}) {
     const undoReceipts = res.log_paths?.length
       ? res.log_paths
       : (res.log_path ? [res.log_path] : []);
-    toast(
+    const notifyResult = () => toast(
       msg,
       res.fail_count ? "" : "ok",
       undoReceipts.length
         ? { actionLabel: "Undo", onAction: () => undoAction(undoReceipts) }
         : {},
     );
-    await loadGroups();
-    await refreshStatus();
-    setActionBusy(false);
+    const useMacResult = $("macActionResult") && !reviewScope && !preview.fail_count
+      && !res.fail_count && res.success_count > 0 && !res.review_quarantine_count;
+    if (!useMacResult) notifyResult();
+    try {
+      await loadGroups();
+      const latest = await refreshStatus();
+      if (useMacResult) {
+        if (latest?.summary) showMacActionResult(res, undoReceipts, latest.summary);
+        else notifyResult();
+      }
+    } catch (error) {
+      if (useMacResult) notifyResult();
+      toast(`Could not refresh the review: ${error.message}`, "error");
+    } finally {
+      setActionBusy(false);
+    }
     return true;
   } catch (e) {
     const stale = e.data?.preview_stale
@@ -677,4 +757,33 @@ $("btnTrashExact").addEventListener("click", () => runDelete("exact"));
 $("btnTrashSimilar").addEventListener("click", () => runDelete("similar"));
 $("btnTrashReview").addEventListener("click", () => runDelete("review_suggestions"));
 
-export { effectiveSelection, updateSelectionSummary, applyRuleToCurrentGroup, runDelete, undoAction };
+function returnToMacReview({ offerUndo = true } = {}) {
+  dismissMacActionResult({ offerUndo });
+  requestAnimationFrame(() => $("main")?.focus());
+}
+
+$("macActionContinue")?.addEventListener("click", () => returnToMacReview());
+$("macActionUndo")?.addEventListener("click", async () => {
+  const report = macActionReport;
+  if (!report?.receipts.length || state.actionBusy || state.scanning || state.acting) return;
+  const undo = $("macActionUndo");
+  const next = $("macActionContinue");
+  undo.disabled = next.disabled = true;
+  try {
+    if (await undoAction(report.receipts) && macActionReport === report) {
+      returnToMacReview({ offerUndo: false });
+    }
+  } finally {
+    undo.disabled = next.disabled = false;
+    if (macActionReport === report) undo.focus();
+  }
+});
+
+export {
+  applyRuleToCurrentGroup,
+  dismissMacActionResult,
+  effectiveSelection,
+  runDelete,
+  undoAction,
+  updateSelectionSummary,
+};

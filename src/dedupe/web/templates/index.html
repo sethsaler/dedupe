@@ -8,20 +8,62 @@
   <meta name="dedupe-token" content="{{ csrf_token }}" />
   <meta name="dedupe-native-shell" content="{{ 'true' if native_shell else 'false' }}" />
   <title>Dedupe — Media Duplicate Finder</title>
-  <link rel="stylesheet" href="/static/app.css" />
-  <link rel="stylesheet" href="/static/design.css" />
-  <link rel="stylesheet" href="/static/theme.css" />
-  <link rel="stylesheet" href="/static/theme-setup.css" />
-  <link rel="stylesheet" href="/static/theme-review.css" />
-  <link rel="stylesheet" href="/static/theme-triage.css" />
-  <link rel="stylesheet" href="/static/theme-crop.css" />
-  <link rel="stylesheet" href="/static/theme-sheet.css" />
-  <link rel="stylesheet" href="/static/theme-lightbox.css" />
-  <link rel="stylesheet" href="/static/modern.css" />
+  <link rel="stylesheet" href="/static/app.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/design.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/theme.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/theme-setup.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/theme-review.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/theme-triage.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/theme-crop.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/theme-sheet.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/theme-lightbox.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/modern.css?v={{ web_api_version }}" />
+  {% if native_shell %}
+  <link rel="stylesheet" href="/static/mac-shell.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/mac-setup.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/mac-review.css?v={{ web_api_version }}" />
+  <link rel="stylesheet" href="/static/mac-actions.css?v={{ web_api_version }}" />
+  {% endif %}
 </head>
-<body>
-  <a class="skip-link" href="#main">Skip to main content</a>
+<body{% if native_shell %} class="mac-app" data-mac-view="setup"{% endif %}>
+  <a class="skip-link" href="{{ '#scanPanel' if native_shell else '#main' }}">Skip to main content</a>
   <div class="app">
+    {% if native_shell %}
+    <header class="mac-toolbar" aria-label="Review controls">
+      <button type="button" class="mac-button" id="macNewScan">
+        <span aria-hidden="true">←</span> New Scan
+      </button>
+      <div class="mac-source">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M4 6h5l2 2h8a1 1 0 0 1 1 1v9H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1Z"/><path d="M3 11h17"/></svg>
+        <strong id="macReviewSource">Review</strong>
+        <span id="macReviewGroups"></span>
+      </div>
+      <button type="button" class="mac-button" id="macMoreTools" popovertarget="macToolsPopover"
+              aria-controls="macToolsPopover" aria-expanded="false">
+        More Tools <span aria-hidden="true">⌄</span>
+      </button>
+    </header>
+    <div id="macToolsPopover" class="mac-tools-popover" popover aria-label="More Tools">
+      <div class="mac-tools-group" role="group" aria-labelledby="macReviewToolsLabel">
+        <span class="mac-tools-heading" id="macReviewToolsLabel">Review tools</span>
+        <button type="button" data-mac-kind="crop">Crop Suggestions</button>
+        <button type="button" data-mac-kind="low_resolution">Low Resolution</button>
+        <button type="button" data-mac-kind="random_review">Random Sample</button>
+        <button type="button" data-mac-kind="no_humans">Files without People</button>
+        <button type="button" data-mac-kind="faces">Faces</button>
+        <button type="button" data-mac-kind="all_files">All Files</button>
+        <button type="button" data-mac-kind="sets">Sets</button>
+      </div>
+      <div class="mac-tools-group" role="group" aria-label="Scan and cleanup tools">
+        <button type="button" id="macMonitor">Folder Monitoring… <small id="macMonitorStatus" hidden></small></button>
+        <button type="button" id="macScanDetails" hidden>Scan Details…</button>
+        <button type="button" id="macAllExact" hidden>Preview All Exact Copies…</button>
+        <button type="button" id="macHistory">Cleanup History…</button>
+        <button type="button" id="macShortcuts">Keyboard Shortcuts…</button>
+        <button type="button" id="macTheme">Color Theme <small id="macThemeChoice"></small></button>
+      </div>
+    </div>
+    {% endif %}
     <header class="topbar">
       <div class="brand">
         <span class="logo" aria-hidden="true">
@@ -58,8 +100,36 @@
         <span class="scan-collapse-close-hint" aria-hidden="true">Back to results · Esc</span>
       </button>
       <div class="scan-main" id="scanMain">
+        {% macro scan_path_hints() %}
+          <p class="thresh-hint cross-folder-hint" id="crossFolderHint" hidden>
+            Scan folders separately is on: duplicates <em>across</em> folders are not found.
+            Turn off “Scan folders separately” in Scan settings below to compare all selected folders together.
+          </p>
+          <p class="thresh-hint setup-conflict-hint" id="setupConflictHint" hidden role="status"></p>
+        {% endmacro %}
+        {% if native_shell %}
+        <div class="mac-scan-heading">
+          <h1>Find duplicate photos and videos</h1>
+          <p>Choose the folders you want Dedupe to check.</p>
+        </div>
+        <div class="mac-path-picker" id="macPathPicker">
+          <div class="path-chips" id="pathChips" hidden aria-label="Selected scan folders and files"></div>
+          <div class="mac-path-actions">
+            <button type="button" class="btn ghost path-pick mac-add-folder" id="btnPickFolder" title="Choose folders">Add Folder…</button>
+            <p>You can also drag folders here.</p>
+          </div>
+        </div>
+        {{ scan_path_hints() }}
+        <div class="mac-scan-command">
+          <details class="mac-scan-options" id="macScanOptions">
+            <summary class="btn ghost">
+              <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M4 7h6m4 0h6M4 17h10m4 0h2"/><circle cx="12" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg>
+              Scan Options
+            </summary>
+            <div class="mac-scan-option-fields">
+        {% endif %}
         <div class="field-row path-row">
-          <label for="paths">Folders or files to scan</label>
+          <label for="paths">{{ 'Paste paths or choose files' if native_shell else 'Folders or files to scan' }}</label>
           <div class="path-input-wrap">
             <input
               id="paths"
@@ -70,20 +140,20 @@
               autocorrect="off"
               autocapitalize="none"
             />
-            <button type="button" class="btn ghost path-pick" id="btnPickFolder" title="Choose folders">
-              Folders…
-            </button>
+            {% if not native_shell %}
+            <button type="button" class="btn ghost path-pick" id="btnPickFolder" title="Choose folders">Folders…</button>
+            {% endif %}
             <button type="button" class="btn ghost path-pick" id="btnPickFiles" title="Choose files">
-              Files…
+              {{ 'Add Files…' if native_shell else 'Files…' }}
             </button>
           </div>
+          {% if not native_shell %}
           <div class="path-chips" id="pathChips" hidden aria-label="Selected scan folders and files"></div>
+          {% endif %}
           <div class="recent-paths" id="recentPaths" hidden></div>
-          <p class="thresh-hint cross-folder-hint" id="crossFolderHint" hidden>
-            Scan folders separately is on: duplicates <em>across</em> folders are not found.
-            Turn off “Scan folders separately” in Scan settings below to compare all selected folders together.
-          </p>
-          <p class="thresh-hint setup-conflict-hint" id="setupConflictHint" hidden role="status"></p>
+          {% if not native_shell %}
+          {{ scan_path_hints() }}
+          {% endif %}
         </div>
 
         <section class="protected-setup" aria-label="Protected library">
@@ -266,29 +336,65 @@
           </label>
           <p class="thresh-hint settings-note">Each launch starts with Find duplicates quickly. Other scan preferences and recent folders are remembered in this browser only.</p>
         </div>
+        {% if native_shell %}
+            </div>
+          </details>
+        {% endif %}
 
         <div class="scan-meta-row scan-action-bar">
           <span id="scanStatus" class="status muted" aria-live="polite">Ready</span>
           <div class="actions-row">
             <button id="btnCollapseScan" class="btn ghost" type="button" hidden>Back to results</button>
             <button id="btnCancelScan" class="btn ghost" type="button" hidden>Cancel</button>
-            <button id="btnScan" class="btn primary" type="button">
-              <span class="btn-label">Scan</span>
+            <button id="btnScan" class="btn primary" type="button" data-idle-label="{{ 'Scan Folders' if native_shell else 'Scan' }}">
+              <span class="btn-label">{{ 'Scan Folders' if native_shell else 'Scan' }}</span>
+              {% if native_shell %}<span class="mac-scan-arrow" aria-hidden="true">→</span>{% endif %}
             </button>
           </div>
         </div>
+        {% if native_shell %}</div>{% endif %}
       </div>
 
       <div class="progress-wrap" id="progressWrap" hidden>
+        {% if native_shell %}
+        <div class="mac-progress-heading">
+          <span class="mac-progress-icon" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4H5a1 1 0 0 0-1 1v3m12-4h3a1 1 0 0 1 1 1v3m0 8v3a1 1 0 0 1-1 1h-3m-8 0H5a1 1 0 0 1-1-1v-3M4 12h16m-12 4h8m-8-8h8"/></svg>
+          </span>
+          <div>
+            <h2 id="macScanProgressTitle">Scanning…</h2>
+            <p id="macScanProgressPhase" role="status"></p>
+          </div>
+        </div>
+        <div class="mac-progress-card">
+          <div class="mac-progress-counts">
+            <div class="progress-msg" id="progressMsg"></div>
+            <span id="macScanProgressPercent" aria-hidden="true"></span>
+          </div>
+          <progress class="progress-bar" id="progressBar" max="100" aria-label="Scan progress"></progress>
+          <p id="macScanProgressDetail" class="mac-progress-detail" hidden></p>
+        </div>
+        {% else %}
         <progress class="progress-bar" id="progressBar" max="100" aria-label="Scan progress"></progress>
         <div class="progress-msg" id="progressMsg"></div>
+        {% endif %}
         <div class="stream-progress" id="streamProgress" hidden></div>
-        <button id="btnCancelScanProgress" class="btn ghost" type="button" hidden>Cancel scan</button>
+        <button id="btnCancelScanProgress" class="btn ghost" type="button" data-idle-label="{{ 'Stop Scan' if native_shell else 'Cancel scan' }}" hidden>{{ 'Stop Scan' if native_shell else 'Cancel scan' }}</button>
       </div>
       <div class="session-status" id="sessionStatus" hidden aria-live="polite">
         <div class="session-status-main">
           <span class="session-flag" id="sessionFlag" aria-hidden="true">✔</span>
+          {% if native_shell %}
+          <span id="macSavedReviewIcon" class="mac-saved-review-icon" hidden aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5l3 2"/></svg>
+          </span>
+          <div class="mac-saved-review-copy">
+            <strong id="macSavedReviewTitle" hidden>Saved review</strong>
+            <span id="sessionStatusText"></span>
+          </div>
+          {% else %}
           <span id="sessionStatusText"></span>
+          {% endif %}
         </div>
         <details class="session-pruned" id="sessionPruned" hidden>
           <summary id="sessionPrunedSummary">What was dropped?</summary>
@@ -297,7 +403,7 @@
           <p class="muted small">Dropped files only return through a fresh scan of the same folders.</p>
           <button class="btn ghost" id="btnRescanSession" type="button">Rescan these folders</button>
         </details>
-        <button class="linkish" id="btnResumeSession" type="button" hidden>Resume saved review</button>
+        <button class="linkish" id="btnResumeSession" type="button" hidden>{{ 'Resume Review' if native_shell else 'Resume saved review' }}</button>
         <button class="linkish" id="btnDiscardSession" type="button">Discard saved review</button>
         <button class="linkish session-dismiss" id="btnDismissSession" type="button" title="Dismiss this banner" aria-label="Dismiss this banner">✕</button>
       </div>
@@ -333,9 +439,10 @@
     </section>
 
     <section class="results" id="results" hidden>
+      {% macro result_categories() -%}
         <div class="filter-tabs" role="tablist" aria-label="Result categories">
-          <button class="tab active" data-kind="all" type="button" role="tab" aria-selected="true" aria-controls="main" tabindex="0">All <span class="tab-count" id="countAll">0</span></button>
-          <button class="tab" data-kind="exact" type="button" role="tab" aria-selected="false" aria-controls="main" tabindex="-1">Exact <span class="tab-count" id="countExact">0</span></button>
+          <button class="tab{{ '' if native_shell else ' active' }}" data-kind="all" type="button" role="tab" aria-selected="{{ 'false' if native_shell else 'true' }}" aria-controls="main" tabindex="{{ '-1' if native_shell else '0' }}">All <span class="tab-count" id="countAll">0</span></button>
+          <button class="tab{{ ' active' if native_shell else '' }}" data-kind="exact" type="button" role="tab" aria-selected="{{ 'true' if native_shell else 'false' }}" aria-controls="main" tabindex="{{ '0' if native_shell else '-1' }}">Exact <span class="tab-count" id="countExact">0</span></button>
           <button class="tab" data-kind="similar" type="button" role="tab" aria-selected="false" aria-controls="main" tabindex="-1">Similar <span class="tab-count" id="countSimilar">0</span></button>
           <button class="tab" data-kind="sets" type="button" role="tab" aria-selected="false" aria-controls="main" tabindex="-1" title="Look-alike images of one subject or shoot (EmbeddingGemma 2 through DigUp)">Sets <span class="tab-count" id="countSets">0</span></button>
           <button class="tab" data-kind="low_resolution" type="button" role="tab" aria-selected="false" aria-controls="main" tabindex="-1">Low-res <span class="tab-count" id="countLowResolution">0</span></button>
@@ -345,7 +452,27 @@
           <button class="tab" data-kind="crop" type="button" role="tab" aria-selected="false" aria-controls="main" tabindex="-1" title="Images and videos framed by black bars, a flat border, or screenshot interface, with a suggested crop">Crop <span class="tab-count" id="countCrop">0</span></button>
           <button class="tab" data-kind="all_files" type="button" role="tab" aria-selected="false" aria-controls="main" tabindex="-1">All files <span class="tab-count" id="countAllFiles">0</span></button>
         </div>
+      {%- endmacro %}
+      {% macro result_sort() -%}
+        <select id="resultSort" aria-label="Sort groups">
+          <option value="opportunity">Best cleanup opportunities</option>
+          <option value="reclaimable"{% if native_shell %} selected{% endif %}>{{ 'Size' if native_shell else 'Reclaimable bytes' }}</option>
+          <option value="size">{{ 'Copy count' if native_shell else 'Group size' }}</option>
+          <option value="date">Newest date</option>
+          <option value="media">Media type</option>
+        </select>
+      {%- endmacro %}
+      {% if not native_shell %}{{ result_categories() }}{% endif %}
       <aside class="sidebar">
+        {% if native_shell %}
+        {{ result_categories() }}
+        <div class="mac-group-toolbar">
+          <h2 id="macGroupsTitle">Duplicate groups</h2>
+          {{ result_sort() }}
+        </div>
+        <details class="mac-result-filters" id="macResultFilters">
+          <summary>Search &amp; filters</summary>
+        {% endif %}
         <search class="result-controls" aria-label="Find and organize results">
           <div class="result-controls-heading">
             <span class="muted small" id="filteredCount" aria-live="polite"></span>
@@ -361,16 +488,12 @@
               <button class="btn ghost" id="exportReviewLabels" type="button" title="Export local Same/Different decisions and review timing; restore trashed samples before benchmarking">Export review labels</button>
             </div>
           <div class="result-control-grid">
+            {% if not native_shell %}
             <label class="control-field" for="resultSort">
               <span>Sort</span>
-              <select id="resultSort">
-                <option value="opportunity">Best cleanup opportunities</option>
-                <option value="reclaimable">Reclaimable bytes</option>
-                <option value="size">Group size</option>
-                <option value="date">Newest date</option>
-                <option value="media">Media type</option>
-              </select>
+              {{ result_sort() }}
             </label>
+            {% endif %}
             <label class="control-field" for="selectionFilter">
               <span>Selection</span>
               <select id="selectionFilter">
@@ -439,6 +562,7 @@
           </div>
           <button class="btn primary-soft" id="btnNextReview" type="button" title="Next unreviewed group or group that needs attention (])">Next to review <kbd>]</kbd></button>
         </search>
+        {% if native_shell %}</details>{% endif %}
         {% macro position(list, name) -%}
         <label class="list-position" id="{{ list }}Position" hidden>
           <span>{{ name }}</span>
@@ -454,8 +578,12 @@
 
       <main class="detail" id="main" tabindex="-1">
         <div class="detail-empty" id="detailEmpty">
+          {% if native_shell %}
+          <p>Choose a group from the sidebar to compare its files.</p>
+          {% else %}
           <p>Select a group from the left to compare files.</p>
           <p class="muted small">Suggested keeps are outlined; files marked for removal are outlined in red. Files are revalidated against the scan before they move.</p>
+          {% endif %}
         </div>
         <div class="detail-body" id="detailBody" hidden aria-labelledby="detailTitle">
           <div class="detail-header">
@@ -463,6 +591,14 @@
               <h2 id="detailTitle">Group</h2>
               <p class="muted" id="detailMeta"></p>
             </div>
+            {% if native_shell %}
+            <nav class="mac-group-nav" id="macGroupNav" aria-label="Navigate duplicate groups" hidden>
+              <span id="macGroupPosition" aria-live="polite"></span>
+              <button class="btn ghost" id="macPreviousGroup" type="button" aria-label="Previous group">←</button>
+              <button class="btn ghost" id="macNextGroup" type="button" aria-label="Next group">Next <span aria-hidden="true">→</span></button>
+              <button class="btn ghost" id="macReviewOptions" type="button" aria-expanded="false" aria-label="Group options" title="Group options">···</button>
+            </nav>
+            {% endif %}
             <button class="btn ghost" id="btnMediaDetails" type="button" aria-pressed="false">File details</button>
             <button class="btn ghost" id="btnSimilarBoard" type="button" hidden title="Back to every Similar group on one screen">▦ Board</button>
             <button class="btn ghost" id="btnSimilarView" type="button" hidden aria-pressed="true">☰ List view</button>
@@ -680,6 +816,16 @@
     </section>
 
     <footer class="actionbar" id="actionBar" hidden aria-label="Delete selected matches">
+      {% if native_shell %}
+      <div class="mac-action-summary" id="macActionSummary">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16m-3 0-1 14H8L7 6m2 0V4h6v2m-5 4v6m4-6v6"/></svg>
+        <strong id="macMarkedCount"></strong>
+        <span id="macMarkedSize"></span>
+      </div>
+      <button type="button" class="mac-button mac-primary" id="macPreviewTrash" disabled>
+        <span id="macPreviewLabel">Preview Trash…</span> <span aria-hidden="true">→</span>
+      </button>
+      {% endif %}
       <span class="board-keys-hint muted small" id="boardKeysHint" hidden><kbd>j</kbd>/<kbd>k</kbd> rows · <kbd>←</kbd>/<kbd>→</kbd> files · <kbd>Space</kbd> keep/remove · <kbd>⇧K</kbd> keep only this · <kbd>n</kbd> not duplicates · <kbd>Enter</kbd> compare</span>
       <button class="btn danger" id="btnTrashAllExact" type="button">
         Delete All Exact Duplicates
@@ -695,6 +841,9 @@
       </button>
       <span class="action-busy-note" id="actionBusyNote" role="status" hidden></span>
     </footer>
+    {% if native_shell %}
+    {% include "mac-action-result.html" %}
+    {% endif %}
   </div>
 
   <!-- Cleanup history drawer -->
@@ -805,7 +954,20 @@
   <!-- Confirm modal -->
   <dialog class="modal-backdrop" id="modalBackdrop" closedby="any" aria-labelledby="modalTitle">
     <div class="modal">
+      {% if native_shell %}
+      <div class="mac-sheet-heading">
+        <span class="mac-sheet-icon" aria-hidden="true">
+          <svg class="mac-sheet-trash" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M9 6V4h6v2m3 0-1 14H7L6 6m4 4v6m4-6v6"/></svg>
+          <svg class="mac-sheet-quarantine" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18"/></svg>
+        </span>
+        <div>
+          <h2 id="modalTitle">Confirm</h2>
+          <p id="macModalSubtitle" hidden></p>
+        </div>
+      </div>
+      {% else %}
       <h2 id="modalTitle">Confirm</h2>
+      {% endif %}
       <div id="modalBody"></div>
       <div class="modal-actions">
         <button class="btn ghost" id="modalCancel" type="button" autofocus>Cancel</button>
@@ -948,6 +1110,6 @@
       <button class="toast-dismiss" id="toastDismiss" type="button" aria-label="Dismiss notification">✕</button>
     </div>
   </div>
-  <script type="module" src="/static/main.js"></script>
+  <script type="module" src="/static/main.js?v={{ web_api_version }}"></script>
 </body>
 </html>

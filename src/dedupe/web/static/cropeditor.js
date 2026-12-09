@@ -61,12 +61,16 @@ function reviewable(g) {
   return (g?.members || []).filter((member) => editable(member, g));
 }
 
-function previewUrl(path) {
-  return withMediaVersion(`/api/thumbnail?path=${encodeURIComponent(path)}&variant=preview`, path);
+function previewUrl(path, version) {
+  return withMediaVersion(
+    `/api/thumbnail?path=${encodeURIComponent(path)}&variant=preview`,
+    path,
+    version,
+  );
 }
 
-function mediaUrl(path) {
-  return withMediaVersion(`/api/media?path=${encodeURIComponent(path)}`, path);
+function mediaUrl(path, version) {
+  return withMediaVersion(`/api/media?path=${encodeURIComponent(path)}`, path, version);
 }
 
 // Pixels the zone removes from each side of the picture.
@@ -293,11 +297,11 @@ function draw() {
       strip.hidden = false;
       strip.style.display = "flex";
     }
-    const url = mediaUrl(member.path);
+    const url = mediaUrl(member.path, member.media_version);
     if (video.dataset.path !== member.path || video.getAttribute("src") !== url) {
       video.dataset.path = member.path;
       video.pause();
-      video.poster = previewUrl(member.path);
+      video.poster = previewUrl(member.path, member.media_version);
       activeSampleFrac = VIDEO_SAMPLE_FRACTIONS[0];
       pendingSampleFrac = activeSampleFrac;
       video.setAttribute("src", url);
@@ -307,7 +311,7 @@ function draw() {
   } else {
     stopEditorVideo();
     image.hidden = false;
-    const url = previewUrl(member.path);
+    const url = previewUrl(member.path, member.media_version);
     if (image.getAttribute("src") !== url) {
       image.setAttribute("src", url);
       image.alt = `Preview of ${name}`;

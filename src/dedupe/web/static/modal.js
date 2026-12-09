@@ -20,9 +20,18 @@ function confirmModal({
   danger = true,
   validitySeconds = null,
   confirmDisabled = false,
+  macAppearance = "",
+  macSubtitle = "",
 }) {
   return new Promise((resolve) => {
     const dialog = $("modalBackdrop");
+    const subtitle = $("macModalSubtitle");
+    if (subtitle) {
+      if (macAppearance) dialog.dataset.macAppearance = macAppearance;
+      else delete dialog.dataset.macAppearance;
+      subtitle.textContent = macSubtitle;
+      subtitle.hidden = !macSubtitle;
+    }
     $("modalTitle").textContent = title;
     $("modalBody").innerHTML = body;
     const btn = $("modalConfirm");
@@ -73,7 +82,9 @@ function confirmModal({
           return;
         }
         const formatted = formatCountdown(left);
-        validity.textContent = `Verified against the current selection · preview valid for ${formatted}`;
+        validity.textContent = macAppearance && subtitle
+          ? `Preview valid for ${formatted}`
+          : `Verified against the current selection · preview valid for ${formatted}`;
         validity.classList.toggle("expiring", left <= 60);
         if (liveRegion && !announcedOpen) {
           announcedOpen = true;

@@ -17,9 +17,75 @@ private final class ScriptMessageProxy: NSObject, WKScriptMessageHandler {
     }
 }
 
+private final class DedupeWebView: WKWebView {
+    var fileDropTarget: CGRect?
+    private var tracksFinderDrag = false
+    private var highlightsFileDrop = false
+
+    private func isOnFileDropTarget(_ sender: NSDraggingInfo) -> Bool {
+        let location = convert(sender.draggingLocation, from: nil)
+        let top = isFlipped ? location.y : bounds.height - location.y
+        let point = CGPoint(x: location.x / pageZoom, y: top / pageZoom)
+        return fileDropTarget?.contains(point) == true
+    }
+
+    private func updateFileDropHighlight(_ active: Bool) {
+        guard active != highlightsFileDrop else { return }
+        highlightsFileDrop = active
+        callAsyncJavaScript(
+            "window.__dedupeHighlightDropTarget?.(active)",
+            arguments: ["active": active], in: nil, in: .page, completionHandler: nil
+        )
+    }
+
+    private func updateFinderDrag(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let active = isOnFileDropTarget(sender)
+        updateFileDropHighlight(active)
+        return active ? .copy : []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        tracksFinderDrag = fileDropTarget != nil
+            && sender.draggingPasteboard.types?.contains(.fileURL) == true
+        return tracksFinderDrag ? updateFinderDrag(sender) : super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        tracksFinderDrag ? updateFinderDrag(sender) : super.draggingUpdated(sender)
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        if tracksFinderDrag {
+            tracksFinderDrag = false
+            updateFileDropHighlight(false)
+        } else {
+            super.draggingExited(sender)
+        }
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        tracksFinderDrag ? isOnFileDropTarget(sender) : super.prepareForDragOperation(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard tracksFinderDrag else { return super.performDragOperation(sender) }
+        tracksFinderDrag = false
+        updateFileDropHighlight(false)
+        guard isOnFileDropTarget(sender), let urls = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty else { return false }
+        callAsyncJavaScript(
+            "window.__dedupeAcceptDroppedPaths?.(paths)",
+            arguments: ["paths": urls.map { $0.standardizedFileURL.path }],
+            in: nil, in: .page, completionHandler: nil
+        )
+        return true
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, NSWindowDelegate, WKScriptMessageHandler {
     private var window: NSWindow!
-    private var webView: WKWebView!
+    private var webView: DedupeWebView!
     private var backendProcess: Process?
     private var backendOutputPipe: Pipe?
     private var backendErrorPipe: Pipe?
@@ -45,7 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         installMenus()
         NSApp.setActivationPolicy(.regular)
 
-        let frame = NSRect(x: 0, y: 0, width: 1280, height: 860)
+        let frame = NSRect(x: 0, y: 0, width: 1120, height: 720)
         window = NSWindow(
             contentRect: frame,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -64,7 +130,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let proxy = ScriptMessageProxy(target: self)
         configuration.userContentController.add(proxy, name: "busyState")
         configuration.userContentController.add(proxy, name: "pickPaths")
-        webView = WKWebView(frame: window.contentLayoutRect, configuration: configuration)
+        configuration.userContentController.add(proxy, name: "pathDropTarget")
+        webView = DedupeWebView(frame: window.contentLayoutRect, configuration: configuration)
+        webView.registerForDraggedTypes(Array(Set(webView.registeredDraggedTypes + [.fileURL])))
         webView.navigationDelegate = self
         webView.autoresizingMask = [.width, .height]
         window.contentView = webView
@@ -206,9 +274,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             }
         case "pickPaths":
             handlePickPathsMessage(message.body)
+        case "pathDropTarget":
+            updatePathDropTarget(message)
         default:
             break
         }
+    }
+
+    private func updatePathDropTarget(_ message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame,
+              let source = message.frameInfo.request.url,
+              let serverURL,
+              source.scheme == serverURL.scheme,
+              source.host == serverURL.host,
+              source.port == serverURL.port else { return }
+        guard let body = message.body as? [String: Double],
+              let x = body["x"], let y = body["y"],
+              let width = body["width"], let height = body["height"],
+              [x, y, width, height].allSatisfy(\.isFinite), width > 0, height > 0 else {
+            webView.fileDropTarget = nil
+            return
+        }
+        webView.fileDropTarget = CGRect(x: x, y: y, width: width, height: height)
     }
 
     private func handlePickPathsMessage(_ rawBody: Any) {
@@ -654,6 +741,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        self.webView.fileDropTarget = nil
     }
 
     func webView(

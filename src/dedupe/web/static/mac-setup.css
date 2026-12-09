@@ -1,0 +1,397 @@
+/* The native window uses the same scan controls and state as the browser UI. */
+.mac-app #scanPanel {
+  flex-shrink: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.mac-app[data-mac-view="setup"] #scanPanel {
+  width: min(600px, calc(100% - 48px));
+  max-width: none;
+  margin-inline: auto;
+  padding: 47px 0 32px;
+}
+
+.mac-app #scanCollapse {
+  display: none;
+}
+
+.mac-app #scanMain {
+  width: 100%;
+  max-width: none;
+  padding: 0;
+  gap: 24px;
+  overflow: visible;
+}
+
+.mac-app .mac-scan-heading {
+  display: grid;
+  gap: 8px;
+}
+
+.mac-app .mac-scan-heading h1,
+.mac-app .mac-progress-heading h2 {
+  margin: 0;
+  color: var(--mac-ink);
+  font-size: 34px;
+  font-weight: 600;
+  line-height: 39px;
+  letter-spacing: -0.035em;
+}
+
+.mac-app .mac-scan-heading p,
+.mac-app .mac-progress-heading p {
+  margin: 0;
+  color: var(--mac-muted);
+  font-size: 15px;
+  line-height: 21px;
+}
+
+.mac-app .mac-path-picker {
+  overflow: hidden;
+  border: 1px solid var(--mac-line);
+  border-radius: 12px;
+  background: var(--mac-panel);
+}
+
+.mac-app .mac-path-picker.drag-over {
+  border-color: var(--mac-accent);
+  background: var(--mac-wash);
+}
+
+.mac-app .mac-path-picker #pathChips:not([hidden]) {
+  display: grid;
+  gap: 0;
+  max-height: 260px;
+  margin: 0;
+  overflow: auto;
+}
+
+.mac-app .mac-path-picker .path-chip {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  max-width: none;
+  min-height: 72px;
+  padding: 11px 16px;
+  border: 0;
+  border-bottom: 1px solid var(--mac-line);
+  border-radius: 0;
+  background: none;
+}
+
+.mac-app .mac-path-icon,
+.mac-app .mac-progress-icon {
+  display: grid;
+  flex: 0 0 42px;
+  width: 42px;
+  height: 42px;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--mac-wash);
+  color: var(--mac-accent);
+}
+
+.mac-app .mac-path-picker .path-chip-label {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 1px;
+  padding: 0;
+  color: var(--mac-ink);
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+  text-align: left;
+}
+
+.mac-app .mac-path-name,
+.mac-app .mac-path-location {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mac-app .mac-path-location {
+  color: var(--mac-muted);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+}
+
+.mac-app .mac-path-picker .path-chip-remove {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--mac-muted);
+}
+
+.mac-app .mac-path-picker .path-chip-remove:hover {
+  background: var(--mac-wash);
+  color: var(--mac-ink);
+}
+
+.mac-app .mac-path-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 59px;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.mac-app .mac-path-actions p {
+  margin: 0;
+  color: var(--mac-muted);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.mac-app .mac-add-folder::before {
+  content: "+";
+  font-size: 16px;
+  line-height: 1;
+}
+
+.mac-app .mac-path-actions .path-pick,
+.mac-app #scanPanel .mac-scan-options > summary,
+.mac-app #scanPanel #btnScan.btn.primary,
+.mac-app #scanPanel #btnCollapseScan,
+.mac-app #scanPanel #btnCancelScanProgress {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 35px;
+  gap: 7px;
+  padding: 0 13px;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  background: var(--mac-panel);
+  box-shadow: none;
+  color: var(--mac-ink);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 17px;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.mac-app #scanPanel #btnScan.btn.primary {
+  border-color: var(--mac-primary);
+  background: var(--mac-primary);
+  color: #fff;
+}
+
+.mac-app #scanPanel #btnScan.btn.primary:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.mac-app #scanPanel :is(.mac-path-actions .path-pick, .mac-scan-options > summary, #btnCollapseScan, #btnCancelScanProgress):hover:not(:disabled) {
+  background: var(--mac-soft);
+}
+
+.mac-app #scanPanel :is(#btnCollapseScan, #btnCancelScanProgress)[hidden] {
+  display: none;
+}
+
+.mac-app .mac-scan-command {
+  position: relative;
+}
+
+.mac-app .mac-scan-command .scan-action-bar {
+  position: absolute;
+  z-index: auto;
+  inset: 0 0 auto auto;
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.mac-app .mac-scan-command .scan-action-bar .actions-row {
+  gap: 8px;
+}
+
+.mac-app .mac-scan-command #scanStatus:not(.error) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.mac-app .mac-scan-options > summary {
+  width: max-content;
+  cursor: pointer;
+  list-style: none;
+}
+
+.mac-app .mac-scan-options > summary::-webkit-details-marker {
+  display: none;
+}
+
+.mac-app .mac-scan-option-fields {
+  display: grid;
+  gap: 18px;
+  margin-top: 16px;
+  padding: 18px;
+  border: 1px solid var(--mac-line);
+  border-radius: 12px;
+  background: var(--mac-panel);
+}
+
+.mac-app .mac-scan-option-fields .options {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.mac-app .mac-scan-option-fields :is(.path-input-wrap input, .path-pick, .path-pick-sm) {
+  min-height: 36px;
+  border: 1px solid var(--mac-line);
+  background: var(--mac-panel);
+  color: var(--mac-ink);
+  font-family: inherit;
+}
+
+.mac-app #scanMain > :is(.cross-folder-hint, .setup-conflict-hint):not([hidden]) {
+  margin: -14px 0 0;
+}
+
+.mac-app[data-mac-view="progress"] #scanPanel {
+  display: block;
+  width: min(560px, calc(100% - 48px));
+  max-width: none;
+  margin-inline: auto;
+  padding: 95px 0 32px;
+}
+
+.mac-app[data-mac-view="progress"] #scanMain {
+  display: none;
+}
+
+.mac-app #progressWrap:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: none;
+  gap: 22px;
+  margin: 0;
+  padding: 0;
+}
+
+.mac-app .mac-progress-heading {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+}
+
+.mac-app .mac-progress-heading h2 {
+  font-size: 29px;
+  line-height: 34px;
+  letter-spacing: -0.03em;
+  overflow-wrap: anywhere;
+}
+
+.mac-app .mac-progress-heading p {
+  margin-top: 5px;
+}
+
+.mac-app .mac-progress-icon {
+  flex-basis: 51px;
+  width: 51px;
+  height: 51px;
+}
+
+.mac-app .mac-progress-card {
+  display: grid;
+  gap: 11px;
+  padding: 18px 19px;
+  border: 1px solid var(--mac-line);
+  border-radius: 12px;
+  background: var(--mac-panel);
+}
+
+.mac-app .mac-progress-counts {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mac-app .mac-progress-counts .progress-msg {
+  color: var(--mac-ink);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.mac-app :is(#macScanProgressPercent, .mac-progress-detail) {
+  margin: 0;
+  color: var(--mac-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mac-app #macScanProgressPercent {
+  color: var(--mac-accent);
+  font-weight: 500;
+}
+
+.mac-app[data-mac-view="progress"] #progressBar {
+  appearance: none;
+  -webkit-appearance: none;
+  display: block;
+  width: 100%;
+  height: 7px;
+  background: var(--mac-wash);
+}
+
+.mac-app #progressBar::-webkit-progress-bar {
+  background: var(--mac-wash);
+}
+
+.mac-app #progressBar::-webkit-progress-value {
+  background: var(--mac-accent);
+  border-radius: 99px;
+  transition: none;
+}
+
+.mac-app #progressBar:indeterminate::after {
+  background: var(--mac-accent);
+}
+
+.mac-app #btnCancelScanProgress {
+  align-self: flex-end;
+}
+
+@media (max-width: 520px) {
+  .mac-app[data-mac-view="setup"] #scanPanel,
+  .mac-app[data-mac-view="progress"] #scanPanel {
+    width: calc(100% - 32px);
+    padding-top: 28px;
+  }
+
+  .mac-app .mac-scan-heading h1 {
+    font-size: 29px;
+    line-height: 34px;
+  }
+
+  .mac-app .mac-scan-option-fields .options {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mac-app .mac-scan-command .scan-action-bar {
+    position: static;
+    justify-content: flex-end;
+    margin-top: 12px;
+  }
+}

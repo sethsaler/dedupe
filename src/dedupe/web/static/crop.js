@@ -127,7 +127,11 @@ const zoneToggleTitle = (hidden) => (hidden
 const openWhy = new Set();
 
 function thumbUrl(member) {
-  return withMediaVersion(`/api/thumbnail?path=${encodeURIComponent(member.path)}`, member.path);
+  return withMediaVersion(
+    `/api/thumbnail?path=${encodeURIComponent(member.path)}`,
+    member.path,
+    member.media_version,
+  );
 }
 
 function deletedSet(g) {

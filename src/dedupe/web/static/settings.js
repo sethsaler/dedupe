@@ -92,8 +92,6 @@ try {
 }
 updateWorkersUI();
 
-// Scan settings are always visible; there is no Options disclosure.
-
 // —— Scan panel collapse ——
 // The setup form folds into a slim bar once a scan starts (or when results
 // are already loaded) so the results below get the screen; the bar re-opens
@@ -121,7 +119,12 @@ function expandScanPanel({ focusId = null } = {}) {
   const main = $("scanMain");
   if (main) main.scrollTop = 0;
   syncCollapseButtonVisibility();
-  if (focusId) $(focusId)?.focus();
+  if (focusId) {
+    const target = $(focusId);
+    const options = target?.closest(".mac-scan-options");
+    if (options) options.open = true;
+    target?.focus();
+  }
 }
 
 $("scanCollapse").addEventListener("click", () => {
@@ -515,14 +518,22 @@ function syncPathChips() {
     return;
   }
   box.hidden = false;
+  const macPicker = $("macPathPicker");
   box.innerHTML = paths
-    .map(
-      (p) =>
-        `<span class="path-chip" title="${escapeHtml(p)}">`
-        + `<button type="button" class="path-chip-label" data-focus-path="${escapeHtml(p)}">${escapeHtml(basename(p) || p)}</button>`
-        + `<button type="button" class="path-chip-remove" data-remove-path="${escapeHtml(p)}" aria-label="Remove ${escapeHtml(p)}">✕</button>`
-        + `</span>`,
-    )
+    .map((p) => {
+      const path = escapeHtml(p);
+      const name = escapeHtml(basename(p.replace(/[\\/]+$/, "")) || p);
+      const label = macPicker
+        ? `<span class="mac-path-name">${name}</span><span class="mac-path-location">${path}</span>`
+        : name;
+      const icon = macPicker
+        ? `<span class="mac-path-icon" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18"/></svg></span>`
+        : "";
+      return `<span class="path-chip" title="${path}">${icon}`
+        + `<button type="button" class="path-chip-label" data-focus-path="${path}">${label}</button>`
+        + `<button type="button" class="path-chip-remove" data-remove-path="${path}" aria-label="Remove ${path}">✕</button>`
+        + `</span>`;
+    })
     .join("");
 }
 
@@ -536,10 +547,15 @@ $("pathChips")?.addEventListener("click", (event) => {
     syncCrossFolderHint();
     syncSetupConflictHint();
     $("paths").dispatchEvent(new Event("input", { bubbles: true }));
-    $("paths").focus();
+    if ($("macPathPicker")) {
+      (event.currentTarget.querySelector("[data-remove-path]") || $("btnPickFolder")).focus();
+    } else {
+      $("paths").focus();
+    }
     return;
   }
   if (event.target.closest("[data-focus-path]")) {
+    if ($("macScanOptions")) $("macScanOptions").open = true;
     $("paths").focus();
   }
 });
@@ -560,7 +576,7 @@ function appendPickedPaths(paths, targetEl = $("paths"), { multiline = false } =
   }
   syncSetupConflictHint();
   targetEl.dispatchEvent(new Event(multiline ? "change" : "input", { bubbles: true }));
-  targetEl.focus();
+  if (targetEl !== $("paths") || !$("macScanOptions") || $("macScanOptions").open) targetEl.focus();
 }
 
 const pendingNativePicks = new Map();
@@ -686,30 +702,56 @@ function parseDroppedPaths(dataTransfer) {
   return out;
 }
 
-// Drag path text onto input
-const pathWrap = document.querySelector(".path-input-wrap");
-["dragenter", "dragover"].forEach((ev) => {
-  pathWrap.addEventListener(ev, (e) => {
-    e.preventDefault();
-    pathWrap.classList.add("drag-over");
+// Drop file URLs or path text onto the picker or the explicit path input.
+const macPathPicker = $("macPathPicker");
+const dropTargets = [document.querySelector(".path-input-wrap"), macPathPicker].filter(Boolean);
+for (const dropTarget of dropTargets) {
+  ["dragenter", "dragover"].forEach((ev) => {
+    dropTarget.addEventListener(ev, (e) => {
+      e.preventDefault();
+      dropTarget.classList.add("drag-over");
+    });
   });
-});
-["dragleave", "drop"].forEach((ev) => {
-  pathWrap.addEventListener(ev, (e) => {
-    e.preventDefault();
-    pathWrap.classList.remove("drag-over");
+  ["dragleave", "drop"].forEach((ev) => {
+    dropTarget.addEventListener(ev, (e) => {
+      e.preventDefault();
+      if (ev === "dragleave" && e.relatedTarget instanceof Node && dropTarget.contains(e.relatedTarget)) return;
+      dropTarget.classList.remove("drag-over");
+    });
   });
-});
-pathWrap.addEventListener("drop", (e) => {
-  const dropped = parseDroppedPaths(e.dataTransfer);
-  if (dropped.length) {
-    appendPickedPaths(dropped);
-  } else if (e.dataTransfer.files?.length) {
-    // Browsers never expose a dropped item's absolute path; say so instead of
-    // silently ignoring the drop.
-    toast("The browser can't read a dropped folder's location — use Folders… to pick it", "error");
-  }
-});
+  dropTarget.addEventListener("drop", (e) => {
+    const dropped = parseDroppedPaths(e.dataTransfer);
+    if (dropped.length) {
+      appendPickedPaths(dropped);
+    } else if (e.dataTransfer.files?.length) {
+      // Browser file objects expose names, but no absolute filesystem paths.
+      toast("Could not read the dropped path. Choose it with the folder picker.", "error");
+    }
+  });
+}
+
+const nativeDropTarget = window.webkit?.messageHandlers?.pathDropTarget;
+if (macPathPicker && nativeDropTarget) {
+  const syncNativeDropTarget = () => {
+    const rect = macPathPicker.getBoundingClientRect();
+    const visible = document.body.dataset.macView === "setup" && rect.width && rect.height;
+    nativeDropTarget.postMessage(visible
+      ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+      : null);
+  };
+  window.__dedupeAcceptDroppedPaths = (paths) => {
+    if (document.body.dataset.macView === "setup") appendPickedPaths(paths);
+  };
+  window.__dedupeHighlightDropTarget = (active) => macPathPicker.classList.toggle("drag-over", active);
+  new ResizeObserver(syncNativeDropTarget).observe(macPathPicker);
+  new MutationObserver(syncNativeDropTarget).observe(document.body, {
+    attributes: true,
+    attributeFilter: ["data-mac-view"],
+  });
+  document.addEventListener("scroll", syncNativeDropTarget, true);
+  window.addEventListener("resize", syncNativeDropTarget);
+  syncNativeDropTarget();
+}
 
 function normalizeFolderCompare(p) {
   const trimmed = String(p || "").trim();

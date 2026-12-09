@@ -5,6 +5,7 @@
 // inline preview already answers "what is this?".
 
 import { currentGroup } from "./model.js";
+import { NATIVE_SHELL } from "./state.js";
 import { $, withMediaVersion } from "./util.js";
 
 // The hover must be uninterrupted for this long before the preview opens.
@@ -70,7 +71,9 @@ function showPreview(wrap) {
 // Member cards and the Similar board's tiles share the same thumbnail markup.
 for (const root of [$("members"), $("similarBoard")]) {
   if (!root) continue;
-  root.addEventListener("pointerover", (event) => {
+  // A native screen can replace setup with results under a stationary pointer.
+  // Wait for actual movement before a card starts its linger timer.
+  root.addEventListener(NATIVE_SHELL ? "pointermove" : "pointerover", (event) => {
     if (event.pointerType !== "mouse") return;
     const wrap = event.target.closest?.(".thumb-wrap");
     if (!wrap || wrap === pendingWrap || !previewableImage(wrap)) return;

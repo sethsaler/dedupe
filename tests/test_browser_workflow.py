@@ -16,6 +16,7 @@ from PIL import Image
 from playwright.sync_api import expect
 from werkzeug.serving import make_server
 
+from dedupe import actions as actions_module
 from dedupe.grouping import build_groups, build_no_human_groups
 from dedupe.human_detection import human_detection_signature
 from dedupe.models import FileRecord, GroupKind, MediaType, ReviewGroup, ScanResult
@@ -847,6 +848,71 @@ def _serve_app(app):
         thread.join(timeout=5)
         server.server_close()
         assert not thread.is_alive()
+
+
+@pytest.mark.e2e
+def test_mac_review_previews_trash_and_restores_files(
+    page, tmp_path: Path, duplicate_images: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DEDUPE_NATIVE_SHELL", "1")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    trash = tmp_path / "trash"
+    trash.mkdir()
+
+    def move_to_test_trash(source, batch=None):
+        destination = trash / source.name
+        return source.rename(destination)
+
+    monkeypatch.setattr(actions_module, "_send_to_trash", move_to_test_trash)
+    app = create_app(review_session_path=tmp_path / "review.json")
+    errors: list[str] = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.set_viewport_size({"width": 900, "height": 592})
+
+    with _serve_app(app) as url:
+        page.goto(url, wait_until="domcontentloaded")
+        shell = page.locator("body.mac-app")
+        expect(shell).to_have_attribute("data-mac-view", "setup")
+        expect(page.get_by_role("heading", name="Find duplicate photos and videos")).to_be_visible()
+        page.locator("#macScanOptions > summary").click()
+        page.locator("#paths").fill(str(duplicate_images))
+        page.locator("#btnScan").click()
+
+        expect(shell).to_have_attribute("data-mac-view", "review", timeout=20_000)
+        exact = page.locator('.tab[data-kind="exact"]')
+        expect(exact).to_have_attribute("aria-selected", "true")
+        expect(page.locator("#members .card")).to_have_count(2)
+        expect(page.locator("#macReviewSource")).to_have_text(duplicate_images.name)
+
+        page.locator("#macMoreTools").click()
+        page.get_by_role("button", name="All Files", exact=True).click()
+        expect(page.locator('.tab[data-kind="all_files"]')).to_have_attribute("aria-selected", "true")
+        exact.click()
+        page.locator("#macPreviewTrash").click()
+        expect(page.locator("#modalTitle")).to_contain_text("Trash")
+        expect(page.locator("#modalBody")).to_contain_text("macOS Trash")
+        page.locator("#modalCancel").click()
+        assert len(list(duplicate_images.iterdir())) == 2
+
+        page.locator("#macPreviewTrash").click()
+        page.locator("#modalConfirm").click()
+        expect(shell).to_have_attribute("data-mac-view", "result")
+        expect(page.locator("#macActionResultTitle")).to_have_text("1 copy moved to Trash")
+        assert len(list(duplicate_images.iterdir())) == 1
+        assert len(list(trash.iterdir())) == 1
+
+        page.locator("#macActionUndo").click()
+        expect(page.locator("#modalTitle")).to_have_text("Restore 1 file?")
+        page.locator("#modalConfirm").click()
+        expect(page.locator("#toast")).to_contain_text("Restored 1 file")
+        assert len(list(duplicate_images.iterdir())) == 2
+        assert list(trash.iterdir()) == []
+        expect(shell).to_have_attribute("data-mac-view", "review")
+        page.locator("#macNewScan").click()
+        expect(shell).to_have_attribute("data-mac-view", "setup")
+        page.locator("#btnCollapseScan").click()
+        expect(shell).to_have_attribute("data-mac-view", "review")
+        assert errors == []
 
 
 @pytest.mark.e2e
