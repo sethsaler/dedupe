@@ -79,7 +79,7 @@ class _YuNetFaceCounter:
 
     backend = "opencv_yunet"
 
-    def __init__(self, load_genderage: bool = True) -> None:
+    def __init__(self, load_genderage: bool = True, *, cv_threads: int = 1) -> None:
         try:
             import cv2
         except ImportError as exc:
@@ -88,7 +88,7 @@ class _YuNetFaceCounter:
             ) from exc
 
         if hasattr(cv2, "setNumThreads"):
-            cv2.setNumThreads(1)
+            cv2.setNumThreads(max(1, int(cv_threads)))
         self.cv2 = cv2
         verify_model_sha256(
             YUNET_MODEL_PATH,
@@ -135,15 +135,92 @@ class _YuNetFaceCounter:
                 "install OpenCV 4.5.4 or newer"
             ) from exc
 
-    def _detect_best(self, bgr_frame):
-        """Detect faces at both scales; keep the busiest pass.
+    @staticmethod
+    def _scale_faces(faces, src_w: int, src_h: int, dst_w: int, dst_h: int):
+        """Map YuNet face rows from ``(src_w, src_h)`` into ``(dst_w, dst_h)``."""
+        import numpy as np
 
-        Small faces resolve better at full size, close-up faces at the
-        smaller pass — the same two scales the person detector uses.
-        Returns the faces and the (possibly resized) image they came from.
+        arr = np.asarray(faces, dtype=np.float32).copy()
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] < 4:
+            return arr
+        sx = dst_w / float(src_w)
+        sy = dst_h / float(src_h)
+        arr[:, 0] *= sx
+        arr[:, 1] *= sy
+        arr[:, 2] *= sx
+        arr[:, 3] *= sy
+        # YuNet returns 15 columns: [x, y, w, h, lx0, ly0, ..., lx4, ly4, score].
+        if arr.shape[1] >= 14:
+            arr[:, 4:14:2] *= sx
+            arr[:, 5:14:2] *= sy
+        return arr
+
+    @staticmethod
+    def _merge_multiscale_faces(detections: list):
+        """Union faces from multiple scales, deduplicating overlapping hits."""
+        import numpy as np
+
+        if not detections:
+            return None
+        if len(detections) == 1:
+            return detections[0]
+        # Tag source pass order so ties prefer the higher-resolution first pass.
+        rows = []
+        for pass_idx, arr in enumerate(detections):
+            for row in arr:
+                w, h = float(row[2]), float(row[3])
+                if not (math.isfinite(w) and math.isfinite(h)) or w <= 0.0 or h <= 0.0:
+                    continue
+                score = float(row[-1]) if len(row) >= 5 and math.isfinite(float(row[-1])) else 1.0
+                rows.append((score, -pass_idx, row))
+        if not rows:
+            return None
+        rows.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        kept: list = []
+        kept_boxes: list[tuple[float, float, float, float, float]] = []
+        for _score, _neg_pass, row in rows:
+            x0, y0 = float(row[0]), float(row[1])
+            w, h = float(row[2]), float(row[3])
+            x1, y1 = x0 + w, y0 + h
+            area = w * h
+            duplicate = False
+            for kx0, ky0, kx1, ky1, karea in kept_boxes:
+                ix0 = max(x0, kx0)
+                iy0 = max(y0, ky0)
+                ix1 = min(x1, kx1)
+                iy1 = min(y1, ky1)
+                iw = max(0.0, ix1 - ix0)
+                ih = max(0.0, iy1 - iy0)
+                inter = iw * ih
+                if inter <= 0.0:
+                    continue
+                union = area + karea - inter
+                iou = inter / union if union > 0.0 else 0.0
+                min_area = min(area, karea)
+                max_area = max(area, karea)
+                contain = inter / min_area if min_area > 0.0 else 0.0
+                if iou >= 0.35 or (contain >= 0.75 and max_area / min_area <= 2.5):
+                    duplicate = True
+                    break
+            if not duplicate:
+                kept.append(row)
+                kept_boxes.append((x0, y0, x1, y1, area))
+        if not kept:
+            return None
+        return np.stack(kept, axis=0).astype(np.float32)
+
+    def _detect_best(self, bgr_frame):
+        """Detect faces at both scales and union unique detections.
+
+        Small faces resolve better at 960px, close-up faces at 480px — the
+        same two scales the person detector uses. Merging both passes keeps
+        both a close-up face and smaller background faces instead of discarding
+        whichever pass saw fewer faces. Returns ``(faces, ref_candidate)`` in
+        the highest-resolution pass's coordinate frame.
         """
-        best_faces = None
-        best_candidate = bgr_frame
+        ref_candidate = bgr_frame
+        ref_size: tuple[int, int] | None = None
+        pass_detections: list = []
         height, width = bgr_frame.shape[:2]
         longest = max(width, height)
         # The 480px pass exists for close-up faces. When the long side is
@@ -173,12 +250,22 @@ class _YuNetFaceCounter:
             if size in checked_sizes:
                 continue
             checked_sizes.add(size)
+            if ref_size is None:
+                ref_candidate = candidate
+                ref_size = size
             self.face.setInputSize(size)
             _result, faces = self.face.detect(candidate)
-            if faces is not None and (best_faces is None or len(faces) > len(best_faces)):
-                best_faces = faces
-                best_candidate = candidate
-        return best_faces, best_candidate
+            if faces is not None and len(faces) > 0:
+                if size == ref_size:
+                    pass_detections.append(faces)
+                else:
+                    pass_detections.append(
+                        self._scale_faces(
+                            faces, candidate_width, candidate_height, ref_size[0], ref_size[1]
+                        )
+                    )
+        merged = self._merge_multiscale_faces(pass_detections)
+        return merged, ref_candidate
 
     def _classify_faces(self, bgr_image, faces) -> tuple[int, int]:
         """Classify each detected face; return (male_count, female_count)."""

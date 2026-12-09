@@ -339,3 +339,103 @@ def test_gradient_and_rounded_corner_bars_survive_jpeg_compression(
     ]
     assert rbox is not None
     assert abs(rbox.top - 200) <= 1 and abs(rbox.bottom - 1000) <= 1
+
+
+def test_nested_compound_black_and_colour_frames_peel_iteratively(tmp_path: Path) -> None:
+    # White mat around a black letterbox peels both layers cleanly.
+    c1 = np.full((1200, 1200, 3), 255, dtype=np.uint8)
+    c1[60:1140, 60:1140] = 0
+    c1[220:980, 60:1140] = _picture(1080, 760, seed=31)
+    lv1 = _levels(Image.fromarray(c1), tmp_path / "white_around_black.png")
+    b1 = lv1["balanced"]
+    assert b1 == CropBox(60, 220, 1140, 980, 1200, 1200)
+    assert "colour_bar" in b1.provenance and "black_bar" in b1.provenance
+    assert lv1["conservative"] == b1
+
+    # Black letterbox around a white frame peels both layers cleanly.
+    c2 = np.zeros((1600, 1200, 3), dtype=np.uint8)
+    c2[150:1450, :] = 255
+    c2[230:1370, 80:1120] = _picture(1040, 1140, seed=32)
+    lv2 = _levels(Image.fromarray(c2), tmp_path / "black_around_white.png")
+    b2 = lv2["balanced"]
+    assert b2 == CropBox(80, 230, 1120, 1370, 1200, 1600)
+    assert "colour_bar" in b2.provenance and "black_bar" in b2.provenance
+    assert lv2["conservative"] == b2
+
+
+def test_frame_drop_shadow_and_inner_hairline_rule_trimmed(tmp_path: Path) -> None:
+    # White card frame with 6px subtle drop shadow on bottom and right edges.
+    sh = np.full((1200, 900, 3), 255, dtype=np.uint8)
+    sh[140:1040, 100:800] = _picture(700, 900, seed=33)
+    for k in range(6):
+        val = int(175 + (255 - 175) * (k + 1) / 7.0)
+        sh[1040 + k, 100 : 800 + k + 1] = val
+        sh[140 + k : 1040 + k + 1, 800 + k] = val
+    b_sh = _levels(Image.fromarray(sh), tmp_path / "drop_shadow.png")["balanced"]
+    assert b_sh == CropBox(100, 140, 800, 1040, 900, 1200)
+
+    # Cream frame with a 1px dark decorative inner rule on all four sides.
+    ir = np.full((1200, 900, 3), (245, 240, 228), dtype=np.uint8)
+    ir[139:1061, 99:801] = (40, 40, 40)
+    ir[140:1060, 100:800] = _picture(700, 920, seed=34)
+    b_ir = _levels(Image.fromarray(ir), tmp_path / "inner_rule.png")["balanced"]
+    assert b_ir == CropBox(100, 140, 800, 1060, 900, 1200)
+
+
+def test_vignetted_radial_story_gradient_bars_detected(tmp_path: Path) -> None:
+    h, w = 1200, 900
+    yy = np.linspace(0, 1, 220)[:, None, None]
+    xx = np.linspace(-1, 1, w)[None, :, None]
+    vig = 1.0 - 0.18 * (xx**2)
+    canvas = np.zeros((h, w, 3), dtype=np.uint8)
+    top_g = np.clip((np.array([45, 70, 140]) + yy * np.array([75, 55, 45])) * vig, 0, 255)
+    canvas[:220] = top_g.astype(np.uint8)
+    canvas[980:] = top_g[::-1].astype(np.uint8)
+    canvas[220:980] = _picture(w, 760, seed=35)
+    b = _levels(Image.fromarray(canvas), tmp_path / "vignetted_story.png")["balanced"]
+    assert b is not None
+    assert abs(b.top - 220) <= 1 and abs(b.bottom - 980) <= 1
+
+
+def test_blurred_still_image_bars_detected_and_bokeh_rejected(tmp_path: Path) -> None:
+    from PIL import ImageFilter, ImageOps
+
+    rng = np.random.default_rng(19)
+    yy, xx = np.mgrid[:900, :500]
+    scene = np.stack(
+        [
+            np.clip(80 + 90 * np.sin(yy / 140.0) + rng.integers(-35, 35, (900, 500)), 0, 255),
+            np.clip(110 + 70 * np.cos(xx / 110.0) + rng.integers(-35, 35, (900, 500)), 0, 255),
+            np.clip(130 + 60 * np.sin((yy + xx) / 160.0) + rng.integers(-35, 35, (900, 500)), 0, 255),
+        ],
+        axis=2,
+    ).astype(np.uint8)
+    fg = Image.fromarray(scene)
+    bg = fg.resize((1600, 900), Image.Resampling.BICUBIC).filter(ImageFilter.GaussianBlur(radius=18))
+    bg.paste(fg, (550, 0))
+    lv = _levels(bg, tmp_path / "blurred_pillar.jpg", quality=85)
+    assert lv["conservative"] is None
+    assert lv["balanced"] == CropBox(550, 0, 1050, 900, 1600, 900)
+    assert "blurred_bar" in lv["balanced"].provenance
+
+    fg_lb = Image.fromarray(scene.transpose(1, 0, 2))
+    bg_lb = fg_lb.resize((900, 1400), Image.Resampling.BICUBIC).filter(
+        ImageFilter.GaussianBlur(radius=18)
+    )
+    bg_lb.paste(fg_lb, (0, 450))
+    b_lb = _levels(bg_lb, tmp_path / "blurred_lb.jpg", quality=85)["balanced"]
+    assert b_lb == CropBox(0, 450, 900, 950, 900, 1400)
+    assert "blurred_bar" in b_lb.provenance
+
+    # Shallow-DOF bokeh portrait (organic curved subject contour) must stay uncropped.
+    with Image.open(Path(__file__).parent / "fixtures" / "astronaut.png") as src:
+        astro = src.convert("RGB")
+    bg_bk = astro.resize((1200, 900), Image.Resampling.BICUBIC).filter(
+        ImageFilter.GaussianBlur(radius=16)
+    )
+    fg_bk = ImageOps.fit(astro, (1200, 900))
+    mask = Image.new("L", (1200, 900), 0)
+    ImageDraw.Draw(mask).ellipse((350, 100, 850, 880), fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=3))
+    bg_bk.paste(fg_bk, (0, 0), mask)
+    assert _levels(bg_bk, tmp_path / "bokeh_portrait.jpg", quality=90)["balanced"] is None

@@ -4410,3 +4410,205 @@ def test_video_1080p_native_precision_short_clip_and_per_edge_rounding(
     assert gbox is not None
     assert gbox.top == 140  # odd 139 far from person rounded inward -> no sliver
     assert gbox.bottom == 950  # odd 949 touching person rounded outward -> person kept whole
+
+
+def test_black_bar_behind_outer_hairline_is_cropped(tmp_path: Path) -> None:
+    canvas = np.zeros((1200, 900, 3), dtype=np.uint8)
+    canvas[:2, :] = 255
+    canvas[-2:, :] = 255
+    canvas[150:1050, :] = _picture(900, 900)
+    path = _save(canvas, tmp_path / "hairline_black.png")
+    levels = borders.detect_crop_levels(path)
+    expected = CropBox(0, 150, 900, 1050, 900, 1200)
+    assert levels["conservative"] == expected
+    assert levels["balanced"] == expected
+    assert levels["aggressive"] == expected
+
+
+def test_downscaled_screening_does_not_clobber_valid_full_res_thin_bars(tmp_path: Path) -> None:
+    # 14px bars on 4000x3000 exceed full-res MIN_BORDER_FRACTION (12px) but shrink
+    # below 4px at 1024px screening; full-res conservative/balanced must survive.
+    canvas = np.zeros((3000, 4000, 3), dtype=np.uint8)
+    canvas[14:2986, :] = _picture(4000, 2972)
+    im = Image.fromarray(canvas)
+    ex = im.getexif()
+    ex[0x010F] = "Canon"
+    ex[0x0110] = "EOS R5"
+    path = tmp_path / "thin14_4k.jpg"
+    im.save(path, quality=92, exif=ex.tobytes())
+    levels = borders.detect_crop_levels(path)
+    expected = CropBox(0, 14, 4000, 2986, 4000, 3000)
+    assert levels["conservative"] == expected
+    assert levels["balanced"] == expected
+    assert levels["aggressive"] == expected
+
+
+def test_detect_crop_levels_single_decode_for_png_and_draft_for_4k_16x9(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 1. A 4K PNG with bars must open/decode the file only once (reusing decoded upright).
+    canvas = np.zeros((1600, 2000, 3), dtype=np.uint8)
+    canvas[160:1440, :] = _picture(2000, 1280)
+    png_path = _save(canvas, tmp_path / "bars_single_decode.png")
+    opens = 0
+    real_open = Image.open
+
+    def spy_open(fp, *args, **kwargs):
+        nonlocal opens
+        if Path(str(fp)) == png_path:
+            opens += 1
+        return real_open(fp, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", spy_open)
+    box = borders.detect_crop_levels(png_path)["balanced"]
+    assert box == CropBox(0, 160, 2000, 1440, 2000, 1600)
+    assert opens == 1
+    monkeypatch.undo()
+
+    # 2. A 4K 16:9 EXIF-less JPEG with white bars drafts first and reopens for exact cut.
+    lb = np.full((2160, 3840, 3), 255, dtype=np.uint8)
+    lb[200:1960, :] = _picture(3840, 1760)
+    jpg_path = tmp_path / "bars_4k_16x9.jpg"
+    Image.fromarray(lb).save(jpg_path, quality=88)
+    jbox = borders.detect_crop_levels(jpg_path)["balanced"]
+    assert jbox == CropBox(0, 200, 3840, 1960, 3840, 2160)
+
+
+def test_try_lossless_jpegtran_supports_exif_rotation(tmp_path: Path, monkeypatch) -> None:
+    # Build a tiny upright JPEG representing the expected rotated+cropped output.
+    out_img = Image.new("RGB", (64, 48), (120, 140, 160))
+    buf_path = tmp_path / "expected.jpg"
+    out_img.save(buf_path, format="JPEG", quality=90)
+    valid_jpeg_bytes = buf_path.read_bytes()
+
+    src_path = tmp_path / "rot6.jpg"
+    Image.new("RGB", (80, 96), (120, 140, 160)).save(src_path, format="JPEG", quality=90)
+    dst_path = tmp_path / "cropped.jpg"
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, *, input=None, **_kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=valid_jpeg_bytes, stderr=b"")
+
+    monkeypatch.setattr(borders.shutil, "which", lambda name: "/usr/bin/jpegtran" if name == "jpegtran" else None)
+    monkeypatch.setattr(borders.subprocess, "run", fake_run)
+
+    box = CropBox(left=16, top=16, right=80, bottom=64, width=96, height=80)
+    ok = borders._try_lossless_jpegtran(
+        src_path,
+        box,
+        dst_path,
+        upright_already=False,
+        sampling=2,
+        progressive=False,
+        exif_bytes=None,
+        orientation=6,
+    )
+    assert ok is True
+    assert len(calls) == 2
+    assert "-rotate" in calls[0] and "90" in calls[0]
+    assert "-crop" in calls[1] and "64x48+16+16" in calls[1]
+
+
+@requires_ffmpeg
+def test_video_blurred_native_precision_gradient_provenance_compound_and_strict_skip(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 1. 1080p blurred pillarbox at both sigma=12 and sigma=25 snaps to exact 656/1264.
+    for sigma, crf in ((12, "18"), (25, "23")):
+        v_blur = tmp_path / f"blur_{sigma}_1080p.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i",
+                (
+                    f"testsrc2=size=608x1080:duration=1.5:rate=10,split[fg][bg];"
+                    f"[bg]scale=1920:1080:flags=bicubic,gblur=sigma={sigma}[blur];"
+                    "[blur][fg]overlay=656:0"
+                ),
+                "-c:v", "libx264", "-crf", crf, "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", str(v_blur),
+            ],
+            check=True,
+        )
+        bbox = borders.detect_video_borders(v_blur)
+        assert bbox is not None
+        assert (bbox.left, bbox.top, bbox.right, bbox.bottom) == (656, 0, 1264, 1080)
+        assert "blurred_bar" in bbox.provenance
+
+    # 2. 1080p compound frame (white around black) peels both layers cleanly.
+    v_comp = tmp_path / "compound_1080p.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=1600x720:duration=1.5:rate=10",
+            "-vf", "pad=1600:920:0:100:black,pad=1920:1080:160:80:white",
+            "-c:v", "libx264", "-crf", "18", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", str(v_comp),
+        ],
+        check=True,
+    )
+    cbox = borders.detect_video_borders(v_comp)
+    assert cbox is not None
+    assert (cbox.left, cbox.top, cbox.right, cbox.bottom) == (160, 180, 1760, 900)
+    assert "colour_bar" in cbox.provenance and "black_bar" in cbox.provenance
+
+    # 3. 1080p gradient-bar video reports colour_bar provenance (not black_bar/blurred_bar).
+    rng = np.random.default_rng(41)
+    g_dir = tmp_path / "grad_frames"
+    g_dir.mkdir()
+    bg_g = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    for y in range(200):
+        t = y / 200.0
+        bg_g[y] = (int(40 + 100 * t), int(60 + 70 * t), int(120 + 60 * t))
+        bg_g[1079 - y] = bg_g[y]
+    for i in range(6):
+        fr = bg_g.copy()
+        fr[200:880] = rng.integers(35, 225, (680, 1920, 3), dtype=np.uint8)
+        Image.fromarray(fr).save(g_dir / f"f_{i:02d}.png")
+    v_grad = tmp_path / "grad_1080p.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-framerate", "5", "-i", str(g_dir / "f_%02d.png"),
+            "-c:v", "libx264", "-crf", "18", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", str(v_grad),
+        ],
+        check=True,
+    )
+    gbox = borders.detect_video_borders(v_grad)
+    assert gbox is not None
+    assert abs(gbox.top - 200) <= 2 and abs(gbox.bottom - 880) <= 2
+    assert gbox.provenance == ("colour_bar",)
+
+    # 4. All-frames strict-black textured 1080p video skips redundant Human Guard inference.
+    lb_dir = tmp_path / "lb_frames"
+    lb_dir.mkdir()
+    for i in range(6):
+        fr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        fr[140:940] = rng.integers(45, 215, (800, 1920, 3), dtype=np.uint8)
+        Image.fromarray(fr).save(lb_dir / f"f_{i:02d}.png")
+    v_lb = tmp_path / "strict_lb_1080p.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-framerate", "5", "-i", str(lb_dir / "f_%02d.png"),
+            "-c:v", "libx264", "-crf", "18", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", str(v_lb),
+        ],
+        check=True,
+    )
+    guard_runs = 0
+    orig_detailed = borders._human_guard_boxes_detailed
+
+    def spy_detailed(rgb):
+        nonlocal guard_runs
+        guard_runs += 1
+        return orig_detailed(rgb)
+
+    monkeypatch.setattr(borders, "_human_guard_boxes_detailed", spy_detailed)
+    sbox = borders.detect_video_borders(v_lb)
+    assert sbox is not None
+    assert (sbox.left, sbox.top, sbox.right, sbox.bottom) == (0, 140, 1920, 940)
+    assert guard_runs == 0

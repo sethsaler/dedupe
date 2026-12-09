@@ -145,3 +145,41 @@ def test_high_dpi_translucent_bottom_tab_bar_snaps_precisely(tmp_path: Path):
     crop = detect_crop_levels(path)["balanced"]
     assert crop is not None and crop.chrome == ("bottom",)
     assert abs(crop.bottom - panel_top) <= 1
+
+
+def test_translucent_android_three_button_nav_cropped_and_repeated_trio_rejected(
+    tmp_path: Path,
+) -> None:
+    y, x = np.indices((2400, 1080))
+    rng = np.random.default_rng(29)
+    light = 108 + 24 * np.sin(y / 41 + x / 19) + 22 * np.sin(y / 19 - x / 57)
+    base = Image.fromarray(
+        np.clip((light + rng.normal(0, 18, light.shape))[:, :, None] + [45, 8, -26], 0, 255).astype(
+            "uint8"
+        )
+    )
+    panel_top = 2256
+    sub = base.crop((0, panel_top, 1080, 2400))
+    nav = base.copy()
+    nav.paste(Image.blend(sub, Image.new("RGB", sub.size, "black"), 0.50), (0, panel_top))
+    dr = ImageDraw.Draw(nav)
+    cy = 2328
+    dr.polygon([(272, cy - 26), (272, cy + 26), (226, cy)], outline="white", width=7)
+    dr.ellipse((514, cy - 26, 566, cy + 26), outline="white", width=7)
+    dr.rounded_rectangle((806, cy - 24, 854, cy + 24), 6, outline="white", width=7)
+    path = tmp_path / "android_3btn.jpg"
+    nav.save(path, quality=88)
+
+    crop = detect_crop_levels(path)["balanced"]
+    assert crop is not None and crop.chrome == ("bottom",)
+    assert abs(crop.bottom - panel_top) <= 2
+
+    # Three identical circles on the same translucent band stay uncropped.
+    decoy = base.copy()
+    decoy.paste(Image.blend(sub, Image.new("RGB", sub.size, "black"), 0.50), (0, panel_top))
+    dd = ImageDraw.Draw(decoy)
+    for cx in (250, 540, 830):
+        dd.ellipse((cx - 26, cy - 26, cx + 26, cy + 26), outline="white", width=7)
+    dpath = tmp_path / "decoy_3circles.png"
+    decoy.save(dpath)
+    assert detect_crop_levels(dpath)["balanced"] is None
