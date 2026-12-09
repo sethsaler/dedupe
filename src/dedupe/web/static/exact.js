@@ -8,14 +8,17 @@ import { applyResultControls, loadGroups, selectionFiltersActive, updateGroupLis
 import { openLightbox } from "./lightbox.js";
 import {
   currentGroup,
+  comparisonMembers,
+  extLabel,
   lightboxItemFor,
   markGroupTouched,
   parentDirectory,
   parentFolderName,
   patchGroup,
+  reviewFolderLabel,
 } from "./model.js";
 import { scheduleRender } from "./render.js";
-import { state } from "./state.js";
+import { NATIVE_SHELL, state } from "./state.js";
 import {
   $,
   basename,
@@ -44,6 +47,18 @@ function thumbUrl(member) {
 }
 
 function copyChipsHtml(g, member, isSelected, isSurvivor, keeper) {
+  if (NATIVE_SHELL) {
+    const suggested = isSurvivor && member.path === g.suggested_keep;
+    const status = member.protected ? "Protected library"
+      : isSelected ? "Marked for Trash"
+        : suggested ? "Suggested keeper" : isSurvivor ? "Keeping" : "";
+    const why = suggested && g.cleanup?.keeper_reason
+      ? ` title="${escapeHtml(g.cleanup.keeper_reason)}"` : "";
+    return [
+      status ? `<span class="copy-chip ${isSelected ? "removing" : "keeping"}"${why}>${status}</span>` : "",
+      member.error ? `<span class="copy-chip error" title="${escapeHtml(member.error)}">Scan issue</span>` : "",
+    ].join("");
+  }
   const diffDir = keeper
     && member.path !== keeper.path
     && parentDirectory(member.path) !== parentDirectory(keeper.path);
@@ -73,7 +88,7 @@ function copyRowHtml(g, member, index, selected, deleted, survivors, keeper, lig
   const keepTitle = soleSurvivor
     ? "The surviving copy"
     : "Keep only this copy — every other copy is marked for removal";
-  const thumb = thumbUrl(member);
+  const thumb = NATIVE_SHELL ? previewUrl(member) : thumbUrl(member);
   const mediaPreview = member.media_type === "video"
     ? `<video class="hover-video" poster="${escapeHtml(thumb)}" data-src="/api/media?path=${encodeURIComponent(member.path)}" muted loop playsinline preload="none"></video>`
     : `<img class="thumb-image ${member.media_type === "gif" ? "hover-gif" : ""}" src="${escapeHtml(thumb)}" ${member.media_type === "gif" ? `data-thumbnail="${escapeHtml(thumb)}" data-src="/api/media?path=${encodeURIComponent(member.path)}"` : ""} alt="Preview of ${escapeHtml(basename(member.path))}" loading="lazy" decoding="async" />`;
@@ -86,6 +101,33 @@ function copyRowHtml(g, member, index, selected, deleted, survivors, keeper, lig
     ? ` data-preview-width="${member.width}" data-preview-height="${member.height}"`
     : "";
   const lockControls = Boolean(state.scanning || isDeleted);
+  if (NATIVE_SHELL) {
+    const filename = escapeHtml(basename(member.path));
+    const path = escapeHtml(member.path);
+    const metadata = [extLabel(member), hasDims ? `${member.width} × ${member.height}` : "", formatBytes(member.size)]
+      .filter(Boolean).join(" · ");
+    const removeLabel = isSelected ? "Unmark" : "Mark for Trash";
+    return `
+      <article class="card copy-row ${isSelected ? "selected" : "keep"} ${isDeleted ? "deleted" : ""} ${index === state.memberFocus ? "focused" : ""}" data-path="${path}" data-index="${index}">
+        <button class="copy-thumb thumb-wrap" data-path="${path}" data-index="${lightboxIndex}"${previewDims} type="button" aria-label="Open ${filename} in the comparison view">${mediaPreview}${mediaBadge}</button>
+        <div class="copy-info">
+          <div class="mac-card-heading">
+            <div class="name" title="${path}">${filename}</div>
+            <div class="copy-chips"${chips ? "" : " hidden"}>${chips}</div>
+          </div>
+          <div class="path" title="${path}">${escapeHtml(reviewFolderLabel(member.path))}</div>
+          <div class="card-meta"><span>${escapeHtml(metadata)}</span><span class="file-extra" title="Modified">${escapeHtml(formatMtime(member.mtime))}</span></div>
+        </div>
+        <div class="copy-side">
+          <button class="linkish reveal" data-path="${path}" type="button">Show in Finder</button>
+          <button class="copy-keep btn ghost" data-path="${path}" type="button" aria-pressed="${soleSurvivor}" title="${keepTitle}"${lockControls ? " disabled" : ""}>Keep only this</button>
+          ${member.protected || isDeleted ? "" : `<label class="copy-remove mac-mark-control">
+            <input type="checkbox" class="sel-cb sr-only" data-path="${path}" aria-label="${removeLabel}: ${filename}" ${isSelected ? "checked" : ""} ${lockControls ? "disabled" : ""} />
+            <span class="mac-mark-label">${removeLabel}</span>
+          </label>`}
+        </div>
+      </article>`;
+  }
   return `
     <article class="card copy-row ${isSelected ? "selected" : "keep"} ${isDeleted ? "deleted" : ""} ${index === state.memberFocus ? "focused" : ""}" data-path="${escapeHtml(member.path)}" data-index="${index}">
       <button class="copy-thumb thumb-wrap" data-path="${escapeHtml(member.path)}" data-index="${lightboxIndex}"${previewDims} type="button" aria-label="Open ${escapeHtml(basename(member.path))} in the comparison view">
@@ -125,7 +167,8 @@ function updateExactMetaAndSummary(g) {
     ? ` · keep: ${g.cleanup.keeper_reason}`
     : "";
   $("detailMeta").textContent =
-    `${formatBytes(selectedBytes)} marked for removal (${formatBytes(g.reclaimable_bytes)} reclaimable) · ${members.length} byte-identical copies · pick the one to keep, the rest are marked for removal${keeperReason}`;
+    NATIVE_SHELL ? `Exact duplicates · ${members.length} files with identical contents`
+      : `${formatBytes(selectedBytes)} marked for removal (${formatBytes(g.reclaimable_bytes)} reclaimable) · ${members.length} byte-identical copies · pick the one to keep, the rest are marked for removal${keeperReason}`;
 
   const selectionBase = `${selected.size} of ${members.length} selected for removal`;
   $("groupSelectionSummary").textContent =
@@ -136,7 +179,7 @@ function updateExactMetaAndSummary(g) {
 
 function syncExactLightboxItems(g) {
   const deleted = new Set(g.deleted_paths || []);
-  state.lightboxItems = (g.members || [])
+  state.lightboxItems = (NATIVE_SHELL ? comparisonMembers(g) : g.members || [])
     .filter((member) => !deleted.has(member.path))
     .map((member) => lightboxItemFor(member, g));
 }
@@ -184,6 +227,11 @@ function syncCopyRow(row, g, path, survivors = null, keeper = null) {
   if (cb) {
     cb.checked = isSelected;
     cb.disabled = Boolean(member.protected || state.scanning || isDeleted);
+    if (NATIVE_SHELL) {
+      const label = isSelected ? "Unmark" : "Mark for Trash";
+      cb.setAttribute("aria-label", `${label}: ${basename(member.path)}`);
+      row.querySelector(".mac-mark-label").textContent = label;
+    }
   }
 }
 
@@ -395,7 +443,7 @@ function renderExactReview(g) {
     if (el) el.hidden = true;
   }
 
-  const members = g.members || [];
+  const members = NATIVE_SHELL ? comparisonMembers(g) : g.members || [];
   const selected = new Set(g.selected_for_removal || []);
   const deleted = new Set(g.deleted_paths || []);
   const survivors = new Set(
@@ -420,14 +468,14 @@ function renderExactReview(g) {
     : "";
   box.innerHTML = `
     <div class="exact-review">
-      <div class="exact-banner">
+      ${NATIVE_SHELL ? "" : `<div class="exact-banner">
         ${preview}
         <div class="exact-banner-copy">
           <strong>${members.length} identical copies</strong>
           <span class="muted">Byte-identical SHA-256 match — only the locations differ. Choose the copy that stays; the rest move to Trash when you run the action below.</span>
           ${keeperReason}
         </div>
-      </div>
+      </div>`}
       <div class="copy-list">
         ${members.map((member, index) => copyRowHtml(g, member, index, selected, deleted, survivors, keeper, lightboxIndexByPath.get(member.path) ?? index)).join("")}
       </div>

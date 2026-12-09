@@ -18,7 +18,9 @@ import {
 } from "./groups.js";
 import { closeLightbox, lightboxOpen, openLightbox, updateLightbox } from "./lightbox.js";
 import {
+  comparisonMembers,
   currentGroup,
+  extLabel,
   isDecisionReview,
   isGridPagedGroup,
   isIndependentReview,
@@ -27,11 +29,12 @@ import {
   markGroupTouched,
   memberDiffPills,
   patchGroup,
+  reviewFolderLabel,
 } from "./model.js";
 import { boardActive, refreshBoardRow } from "./board.js";
 import { renderSwipeReview, swipeActive } from "./swipe.js";
 import { scheduleRender } from "./render.js";
-import { state } from "./state.js";
+import { NATIVE_SHELL, SIMILAR_VIEW_KEY, state } from "./state.js";
 import {
   $,
   basename,
@@ -516,6 +519,20 @@ function syncCardSelection(card, g, path) {
     checkbox.checked = isSel;
     checkbox.disabled = Boolean(state.scanning);
   }
+  const nativeStatus = card.querySelector(".mac-compare-status");
+  if (nativeStatus) nativeStatus.textContent = nativeComparisonStatus(g, path, isSel);
+  const nativeAction = card.querySelector(".mac-mark-label");
+  if (nativeAction) {
+    const label = isSel ? "Unmark" : "Mark for Trash";
+    nativeAction.textContent = label;
+    checkbox.setAttribute("aria-label", `${label}: ${basename(path)}`);
+  }
+}
+
+function nativeComparisonStatus(group, path, isSelected) {
+  if (group.members?.find((member) => member.path === path)?.protected) return "Protected library";
+  if (isSelected) return "Marked for Trash";
+  return path === group.suggested_keep ? "Suggested keeper" : "Keeping";
 }
 
 function updateDetailMeta(g) {
@@ -546,6 +563,13 @@ function updateDetailMeta(g) {
     const remaining = Math.max(0, g.member_count - reviewed.size);
     $("detailMeta").textContent =
       `${reviewed.size} reviewed · ${selected.size} marked Delete · ${remaining} remaining · confirm staged removals below`;
+    return;
+  }
+
+  if (NATIVE_SHELL && g.kind === "similar") {
+    $("detailMeta").textContent = g.match_basis === "video_version"
+      ? "Matching video sections · Review audio and edits"
+      : `Similar files · ${g.member_count} to compare`;
     return;
   }
 
@@ -664,6 +688,7 @@ async function selectGroup(id, { silent = false, preservePlayback = false } = {}
   scheduleRender({ selection: true });
   $("detailEmpty").hidden = true;
   $("detailBody").hidden = false;
+  if (NATIVE_SHELL) $("detailBody").dataset.kind = g.kind;
   const kindLabel = {
     no_humans: "Non-Human · no person detected",
     low_resolution: "Low resolution",
@@ -674,9 +699,11 @@ async function selectGroup(id, { silent = false, preservePlayback = false } = {}
     similar: "Similar",
     all_files: `All files${g.root ? ` · ${basename(g.root)}` : ""}`,
   }[g.kind] || g.kind;
-  $("detailTitle").textContent = isIndependentReview(g)
-    ? `${kindLabel} · ${g.member_count} files`
-    : `${kindLabel} · ${g.media_type} · ${g.member_count} files`;
+  $("detailTitle").textContent = NATIVE_SHELL && (g.kind === "exact" || g.kind === "similar")
+    ? basename(g.suggested_keep || g.members?.[0]?.path || "Duplicate group")
+    : isIndependentReview(g)
+      ? `${kindLabel} · ${g.member_count} files`
+      : `${kindLabel} · ${g.media_type} · ${g.member_count} files`;
   const deletedPaths = new Set(g.deleted_paths || []);
   const swipeMode = g.kind === "similar" && state.similarView !== "grid";
   $("btnMarkRemainingHuman").hidden =
@@ -711,7 +738,7 @@ async function selectGroup(id, { silent = false, preservePlayback = false } = {}
   // The custom review layouts (exact copy list, similar swipe deck) own
   // selection themselves, so the checkbox toolbar stays hidden for them.
   document.querySelector(".selection-toolbar").hidden =
-    isIndependentReview(g) || swipeMode || g.kind === "exact";
+    isIndependentReview(g) || swipeMode || (g.kind === "exact" && !NATIVE_SHELL);
   $("smartRule").querySelectorAll("option").forEach((option) => {
     const candidateOnly = option.value === "select_candidates";
     option.disabled = isIndependentReview(g)
@@ -791,6 +818,15 @@ function cardPreviewHtml(g, m, lightboxIndex, { singleReview, isKeep, isSel, del
 function cardActionsHtml(g, m, lightboxIndex, { singleReview, decisionReview, deleted, isSel, reviewed, clickTrash }) {
   const fileName = basename(m.path);
   const lock = Boolean(state.scanning);
+  if (NATIVE_SHELL && g.kind === "similar") {
+    const label = isSel ? "Unmark" : "Mark for Trash";
+    const path = escapeHtml(m.path);
+    return `<button class="linkish reveal" data-path="${path}" type="button">Show in Finder</button>
+      ${m.protected || deleted ? "" : `<label class="mac-mark-control">
+        <input type="checkbox" class="sel-cb sr-only" data-path="${path}" aria-label="${label}: ${escapeHtml(fileName)}" ${isSel ? "checked" : ""}${lock ? " disabled" : ""} />
+        <span class="mac-mark-label">${label}</span>
+      </label>`}`;
+  }
   if (m.protected) {
     return `<span class="protected-label">Protected library</span><button class="linkish reveal" data-path="${escapeHtml(m.path)}" type="button">Reveal</button>`;
   }
@@ -852,7 +888,8 @@ function currentLightboxSource(g) {
   const deletedPaths = new Set(g.deleted_paths || []);
   const focusReview = isPagedIndependentReview(g) && state.reviewView === "focus";
   const singleReview = isDecisionReview(g) || focusReview;
-  let allMembers = g.members || [];
+  let allMembers = NATIVE_SHELL && (g.kind === "exact" || g.kind === "similar")
+    ? comparisonMembers(g) : g.members || [];
   const memberSort = memberSortFor(g.kind);
   const peopleMax = peopleFilterFor(g.kind);
   if (peopleMax != null) {
@@ -998,6 +1035,7 @@ function renderMembers(g, { append = false } = {}) {
   $("previewSizeWrap").hidden = singleReview || swipeActive();
   $("reviewToolbar").hidden = isDecisionReview(g) || swipeActive();
   box.classList.toggle("focus-review", singleReview);
+  box.classList.toggle("mac-similar-cards", NATIVE_SHELL && g.kind === "similar" && state.similarView === "grid");
   if (g.kind !== "crop") {
     box.classList.remove("crop-grid");
     delete box.dataset.cropGroup;
@@ -1033,7 +1071,7 @@ function renderMembers(g, { append = false } = {}) {
   const selected = new Set(g.selected_for_removal || []);
   const reviewedPaths = new Set(g.reviewed_paths || []);
   const deletedPaths = new Set(g.deleted_paths || []);
-  let allMembers = g.members || [];
+  let allMembers = NATIVE_SHELL && g.kind === "similar" ? comparisonMembers(g) : g.members || [];
   const memberSort = memberSortFor(g.kind);
   const peopleMax = peopleFilterFor(g.kind);
   if (peopleMetricsFor(g.kind).length) ensurePeopleScores(g);
@@ -1283,13 +1321,17 @@ function memberCards(members, offset, { g, keeperMember, selected, reviewedPaths
       }
       const preview = cardPreviewHtml(g, m, lightboxIndex, opts);
       const actions = cardActionsHtml(g, m, lightboxIndex, opts);
+      const nativeCompare = NATIVE_SHELL && g.kind === "similar";
+      const path = escapeHtml(m.path);
+      const filename = `<div class="name" title="${path}">${escapeHtml(fileName)}</div>`;
       return `
-        <article class="card ${singleReview ? "focus-card" : ""} ${decisionReview ? "decision-card" : ""} ${triage ? "triage-card" : ""} ${opts.isKeep ? "keep" : ""} ${opts.isSel ? "selected" : ""} ${opts.deleted ? "deleted" : ""} ${focused}" data-path="${escapeHtml(m.path)}" data-index="${memberIndex}">
+        <article class="card ${singleReview ? "focus-card" : ""} ${decisionReview ? "decision-card" : ""} ${triage ? "triage-card" : ""} ${opts.isKeep ? "keep" : ""} ${opts.isSel ? "selected" : ""} ${opts.deleted ? "deleted" : ""} ${focused}" data-path="${path}" data-index="${memberIndex}">
           ${preview}
           <div class="card-body">
-            <div class="name" title="${escapeHtml(m.path)}">${escapeHtml(fileName)}</div>
-            <div class="path" title="${escapeHtml(m.path)}">${escapeHtml(m.path)}</div>
+            ${nativeCompare ? `<div class="mac-card-heading">${filename}<span class="mac-compare-status">${nativeComparisonStatus(g, m.path, opts.isSel)}</span></div>` : filename}
+            <div class="path" title="${path}">${nativeCompare ? escapeHtml(reviewFolderLabel(m.path)) : path}</div>
             <div class="card-meta">
+              ${nativeCompare ? `<span class="mac-media-extension">${escapeHtml(extLabel(m))}</span>` : ""}
               <span>${formatBytes(m.size)}</span>
               <span>${opts.dims}</span>
               <span class="file-extra" title="Modified">${escapeHtml(formatMtime(m.mtime))}</span>
@@ -2035,7 +2077,6 @@ const memberObserver = new IntersectionObserver((entries) => {
 // opens in the swipe deck, and the header toggle flips it to the classic card
 // list (which keeps checkboxes, bulk selection, and the whole-group "Mark as
 // distinct" button). "Board" in the header returns to the board.
-const SIMILAR_VIEW_KEY = "dedupe.similarView";
 try {
   const savedView = localStorage.getItem(SIMILAR_VIEW_KEY);
   if (["board", "grid", "swipe"].includes(savedView)) state.similarView = savedView;

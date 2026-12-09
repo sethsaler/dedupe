@@ -9,6 +9,7 @@ import {
   renderTabCounts,
   rememberFocusedGroup,
   resetGroupListWindow,
+  setResultCategory,
 } from "./groups.js";
 import { selectGroup } from "./members.js";
 import { confirmModal } from "./modal.js";
@@ -24,8 +25,8 @@ import {
   scanGoalShortLabel,
   syncCollapseButtonVisibility,
 } from "./settings.js";
-import { state } from "./state.js";
-import { refreshStatus, renderSession, startStatusPolling } from "./status.js";
+import { NATIVE_SHELL, state } from "./state.js";
+import { refreshStatus, renderMacScanProgress, renderSession, startStatusPolling } from "./status.js";
 import { $, toast } from "./util.js";
 
 // —— Scan ——
@@ -135,8 +136,13 @@ function kindSupportedBySettings(kind, settings) {
 
 function targetTabForScan(settings, explicitOverrides = false) {
   const presetTab = !explicitOverrides ? presetResultsTab() : null;
+  if (NATIVE_SHELL) {
+    if (presetTab && presetTab !== "all") return presetTab;
+    if (settings.exact) return "exact";
+    if (kindSupportedBySettings("similar", settings)) return "similar";
+  }
   if (presetTab) return presetTab;
-  if (kindSupportedBySettings(state.kind, settings)) return state.kind;
+  if (!NATIVE_SHELL && kindSupportedBySettings(state.kind, settings)) return state.kind;
   const duplicatesEnabled = Boolean(
     settings.exact || settings.similar || settings.semantic || settings.video_versions,
   );
@@ -162,7 +168,7 @@ export async function startScan(overrides = {}) {
     : parsePathsInput(settings.paths);
   if (!paths.length) {
     toast("Enter at least one folder path");
-    $("paths").focus();
+    ($("macScanOptions") && !$("macScanOptions").open ? $("btnPickFolder") : $("paths")).focus();
     return;
   }
   settings.paths = paths;
@@ -184,6 +190,7 @@ export async function startScan(overrides = {}) {
   scanBtn.disabled = true;
   const tabBeforeScan = state.kind;
   const previous = {
+    chooseNativeResultCategory: state.chooseNativeResultCategory,
     groups: state.groups,
     allGroups: state.allGroups,
     currentId: state.currentId,
@@ -202,6 +209,7 @@ export async function startScan(overrides = {}) {
   };
   state.groups = [];
   state.allGroups = [];
+  state.chooseNativeResultCategory = NATIVE_SHELL;
   state.currentId = null;
   state.groupsVersion = -1;
   state.loadedGroupsVersion = -1;
@@ -222,12 +230,13 @@ export async function startScan(overrides = {}) {
   $("btnCancelScan").textContent = "Cancel";
   $("btnCancelScanProgress").disabled = false;
   $("btnCancelScanProgress").hidden = false;
-  $("btnCancelScanProgress").textContent = "Cancel scan";
+  $("btnCancelScanProgress").textContent = $("btnCancelScanProgress").dataset.idleLabel;
   $("progressWrap").hidden = false;
   $("progressBar").removeAttribute("value");
-  $("progressMsg").textContent = settings.new_only
+  const startingPhase = settings.new_only
     ? "Checking new arrivals against baseline…"
     : "Starting…";
+  if (!renderMacScanProgress({ paths, phase: startingPhase })) $("progressMsg").textContent = startingPhase;
   $("scanStatus").textContent = "Scanning…";
   $("scanStatus").classList.remove("error");
   $("scanQuality").hidden = true;
@@ -282,7 +291,7 @@ export async function startScan(overrides = {}) {
       const nextKind = targetTabForScan(settings, hasOverrides);
       const goalTab = tabButtons.find((tab) => tab.dataset.kind === nextKind);
       if (goalTab && !goalTab.classList.contains("active")) {
-        activateTab(goalTab);
+        activateTab(goalTab, { automatic: true });
       } else {
         renderBoard();
       }
@@ -294,6 +303,7 @@ export async function startScan(overrides = {}) {
     }
   } catch (e) {
     if (!state.scanning) {
+      state.chooseNativeResultCategory = previous.chooseNativeResultCategory;
       state.groups = previous.groups;
       state.allGroups = previous.allGroups;
       state.currentId = previous.currentId;
@@ -312,9 +322,9 @@ export async function startScan(overrides = {}) {
       $("btnCancelScan").textContent = "Cancel";
       $("btnCancelScanProgress").hidden = true;
       $("btnCancelScanProgress").disabled = false;
-      $("btnCancelScanProgress").textContent = "Cancel scan";
+      $("btnCancelScanProgress").textContent = $("btnCancelScanProgress").dataset.idleLabel;
       scanBtn.disabled = false;
-      scanBtn.querySelector(".btn-label").textContent = "Scan";
+      scanBtn.querySelector(".btn-label").textContent = scanBtn.dataset.idleLabel;
       renderTabCounts();
       renderGroupList();
       updateSelectionSummary();
@@ -336,15 +346,9 @@ export function switchTab(kind) {
   return Promise.resolve();
 }
 
-async function activateTab(tab) {
-  tabButtons.forEach((t) => {
-    const active = t === tab;
-    t.classList.toggle("active", active);
-    t.setAttribute("aria-selected", active ? "true" : "false");
-    // Roving tabindex: only the active tab is in the Tab order; arrows move.
-    t.tabIndex = active ? 0 : -1;
-  });
-  state.kind = tab.dataset.kind;
+async function activateTab(tab, { automatic = false } = {}) {
+  if (!automatic) state.chooseNativeResultCategory = false;
+  setResultCategory(tab.dataset.kind);
   resetGroupListWindow();
   // Switch layouts now (the Similar board or the sidebar) rather than after
   // any refetch.
@@ -384,18 +388,19 @@ tabButtons.forEach((tab) => {
 
 // WAI tablist: ←/→/Home/End move between tabs and activate on move.
 document.querySelector(".filter-tabs").addEventListener("keydown", (e) => {
-  const current = tabButtons.indexOf(document.activeElement);
+  const visibleTabs = NATIVE_SHELL ? tabButtons.filter((tab) => tab.getClientRects().length) : tabButtons;
+  const current = visibleTabs.indexOf(document.activeElement);
   if (current < 0) return;
   let next = null;
-  if (e.key === "ArrowRight") next = (current + 1) % tabButtons.length;
-  else if (e.key === "ArrowLeft") next = (current - 1 + tabButtons.length) % tabButtons.length;
+  if (e.key === "ArrowRight") next = (current + 1) % visibleTabs.length;
+  else if (e.key === "ArrowLeft") next = (current - 1 + visibleTabs.length) % visibleTabs.length;
   else if (e.key === "Home") next = 0;
-  else if (e.key === "End") next = tabButtons.length - 1;
+  else if (e.key === "End") next = visibleTabs.length - 1;
   if (next === null) return;
   e.preventDefault();
   e.stopPropagation(); // keep the global arrow handlers (cards/groups) out of this
-  tabButtons[next].focus();
-  activateTab(tabButtons[next]);
+  visibleTabs[next].focus();
+  activateTab(visibleTabs[next]);
 });
 
 const LIVE_FILTER_IDS = [
@@ -440,11 +445,12 @@ $("groupList").addEventListener("click", (event) => {
   const action = event.target.closest("[data-empty-action]")?.dataset.emptyAction;
   if (action === "clear") {
     $("btnClearFilters").click();
+    if (NATIVE_SHELL) $("macResultFilters").open = true;
     $("resultSearch").focus();
   } else if (action === "all") {
     const tab = tabButtons.find((tab) => tab.dataset.kind === "all");
-    tab.focus();
     activateTab(tab);
+    tab.focus();
   } else if (action === "setup") {
     expandScanPanel({ focusId: "scanPreset" });
   }
@@ -494,6 +500,7 @@ $("btnResumeSession").addEventListener("click", async () => {
   try {
     const resumed = await api("/api/review-session/resume", { method: "POST", body: "{}" });
     state.scanId = resumed.scan_id || state.scanId;
+    state.chooseNativeResultCategory = NATIVE_SHELL;
     const status = await refreshStatus();
     const saved = status?.scan_settings || state.lastScanSettings || {};
     const hydrated = {

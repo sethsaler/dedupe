@@ -189,6 +189,12 @@ function renderSession(metadata, resumed = false) {
     && state.dismissedSessionKey !== "";
   $("sessionStatus").hidden = (!available && !corrupt) || dismissible;
   if (dismissible) return;
+  const savedTitle = $("macSavedReviewTitle");
+  const showSaved = Boolean(savedTitle && available && metadata.peeked && !corrupt);
+  if (savedTitle) {
+    savedTitle.hidden = $("macSavedReviewIcon").hidden = !showSaved;
+    $("sessionFlag").hidden = showSaved;
+  }
   $("sessionStatus").classList.toggle("warn", corrupt);
   if (!available && !corrupt) return;
   if (corrupt) {
@@ -207,7 +213,19 @@ function renderSession(metadata, resumed = false) {
   $("btnResumeSession").hidden = !metadata.peeked;
   const when = metadata.saved_at ? new Date(metadata.saved_at).toLocaleString() : "an earlier session";
   const pruned = metadata.pruned_files ? ` · ${metadata.pruned_files} stale file${metadata.pruned_files === 1 ? "" : "s"} pruned` : "";
-  $("sessionStatusText").textContent = `${resumed ? "Resumed" : "Saved"} review from ${when}${pruned}`;
+  const savedText = $("sessionStatusText");
+  const description = `${resumed ? "Resumed" : "Saved"} review from ${when}${pruned}`;
+  savedText.textContent = description;
+  if (showSaved) {
+    const roots = metadata.roots || [];
+    const place = roots.length > 1 ? `${roots.length} folders` : basename(roots[0] || "");
+    const count = metadata.group_count || 0;
+    savedText.textContent = [place, `${count} ${count === 1 ? "group" : "groups"} remaining`]
+      .filter(Boolean).join(" · ");
+    savedText.title = description;
+  } else {
+    savedText.removeAttribute("title");
+  }
   renderPrunedDetail(metadata);
 }
 
@@ -228,6 +246,22 @@ function notifyNativeBusyState(busy) {
   } catch {
     /* ignore when not running inside WKWebView */
   }
+}
+
+export function renderMacScanProgress({ paths = [], phase, total = 0, done = 0, percent, details = [] }) {
+  const title = $("macScanProgressTitle");
+  if (!title) return false;
+  const folder = paths.length === 1 ? basename(paths[0].replace(/[\\/]+$/, "")) || paths[0] : "";
+  title.textContent = folder ? `Scanning ${folder}` : paths.length > 1 ? `Scanning ${paths.length} locations` : "Scanning…";
+  $("macScanProgressPhase").textContent = phase || "Comparing photos and videos…";
+  $("progressMsg").textContent = total > 0
+    ? `${done.toLocaleString()} of ${total.toLocaleString()} files checked`
+    : "Checking for files…";
+  $("macScanProgressPercent").textContent = percent == null ? "" : `${percent}%`;
+  const detail = $("macScanProgressDetail");
+  detail.textContent = details.filter(Boolean).join(" · ");
+  detail.hidden = !detail.textContent;
+  return true;
 }
 
 async function refreshStatus(payload = null, { handleGroups = true } = {}) {
@@ -360,16 +394,23 @@ async function refreshStatus(payload = null, { handleGroups = true } = {}) {
     const elapsedText = Number(p.elapsed_seconds) >= 1
       ? `${formatDuration(p.elapsed_seconds)} elapsed`
       : "";
-    const parts = [
-      total > 0 ? `${done}/${total}` : "",
-      baseMsg,
+    const details = [
       groupsSoFar > 0
         ? `${groupsSoFar} group${groupsSoFar === 1 ? "" : "s"} so far`
         : "",
       elapsedText,
       p.eta_seconds > 0 ? `about ${formatDuration(p.eta_seconds)} left` : "",
     ];
-    msg.textContent = parts.filter(Boolean).join(" · ");
+    if (!renderMacScanProgress({
+      paths: s.scan_settings?.paths || state.lastScanSettings?.paths,
+      phase: baseMsg,
+      total,
+      done,
+      percent: bar.hasAttribute("value") ? bar.value : undefined,
+      details,
+    })) {
+      msg.textContent = [total > 0 ? `${done}/${total}` : "", baseMsg, ...details].filter(Boolean).join(" · ");
+    }
   } else {
     $("btnScan").disabled = false;
     $("btnCancelScan").hidden = true;
@@ -377,8 +418,9 @@ async function refreshStatus(payload = null, { handleGroups = true } = {}) {
     $("btnCancelScan").textContent = "Cancel";
     $("btnCancelScanProgress").hidden = true;
     $("btnCancelScanProgress").disabled = false;
-    $("btnCancelScanProgress").textContent = "Cancel scan";
-    $("btnScan").querySelector(".btn-label").textContent = "Scan";
+    $("btnCancelScanProgress").textContent = $("btnCancelScanProgress").dataset.idleLabel;
+    $("btnScan").querySelector(".btn-label").textContent = $("btnScan").dataset.idleLabel;
+    if ($("macScanProgressTitle") && !state.pendingScanStart) wrap.hidden = true;
     if (s.progress?.done) {
       bar.value = 100;
       msg.textContent = s.progress.message || "Done";

@@ -1,0 +1,419 @@
+/* Native review workspace. The browser keeps its existing layout and defaults. */
+.mac-app .results {
+  grid-template-columns: clamp(220px, 23vw, 250px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  flex: 1 1 0;
+  min-height: 0;
+  gap: 0;
+  animation: none;
+  color: var(--mac-ink);
+}
+
+.mac-app .results :is(.sidebar, .detail, .similar-board) {
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.mac-app .results .sidebar {
+  display: flex;
+  gap: 8px;
+  padding: 21px 13px 0;
+  background: var(--mac-soft);
+  border-right: 1px solid var(--mac-line);
+}
+
+.mac-app .results .filter-tabs {
+  position: static;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  flex: 0 0 auto;
+  min-width: 0;
+  gap: 2px;
+  padding: 3px;
+  overflow: visible;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  background: var(--mac-bg);
+  mask-image: none;
+}
+
+.mac-app .results .filter-tabs::after { display: none; }
+
+.mac-app .results .tab {
+  min-height: 28px;
+  padding: 0 5px;
+  margin: 0;
+  gap: 5px;
+  color: var(--mac-muted);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font: 510 13px/18px var(--mac-ui);
+}
+
+.mac-app .results .tab.active {
+  background: var(--mac-panel);
+  color: var(--mac-ink);
+  font-weight: 590;
+}
+
+.mac-app .results .tab:not([data-kind="exact"], [data-kind="similar"]) { display: none; }
+.mac-app .results .tab.active:not([data-kind="exact"], [data-kind="similar"]) {
+  display: flex;
+  grid-column: 1 / -1;
+}
+
+.mac-app .results .tab-count {
+  color: inherit;
+  padding: 0;
+  font: 500 12px/16px var(--mac-ui);
+  letter-spacing: normal;
+  background: transparent;
+}
+
+.mac-app .mac-group-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+  padding: 0 5px 0 8px;
+}
+
+.mac-app .mac-group-toolbar h2 {
+  margin: 0;
+  color: var(--mac-muted);
+  font: 590 12px/16px var(--mac-ui);
+  white-space: nowrap;
+}
+
+.mac-app .mac-group-toolbar #resultSort {
+  width: auto;
+  min-width: 0;
+  max-width: 81px;
+  min-height: 26px;
+  padding: 3px 18px 3px 4px;
+  border: 1px solid transparent;
+  background-color: transparent;
+  color: var(--mac-muted);
+  font-size: 12px;
+}
+
+.mac-app .mac-result-filters {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 54%;
+  padding: 0 6px;
+  overflow: auto;
+}
+
+.mac-app .mac-result-filters > summary {
+  width: fit-content;
+  padding: 2px;
+  cursor: pointer;
+  color: var(--mac-muted);
+  font: 510 12px/16px var(--mac-ui);
+}
+
+.mac-app .results .result-controls {
+  max-block-size: none;
+  padding: 8px 0 12px;
+  gap: 8px;
+  overflow: visible;
+  background: transparent;
+}
+
+.mac-app .results .result-control-grid { grid-template-columns: minmax(0, 1fr); }
+.mac-app .results .bulk-row .btn { padding-inline: 7px; }
+.mac-app .results .filter-head-row { flex-wrap: wrap; }
+
+.mac-app .results #groupList {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: transparent;
+}
+
+.mac-app .mac-group-item {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 59px;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--mac-ink);
+  box-shadow: none;
+}
+
+.mac-app .mac-group-item + .mac-group-item { margin-top: 3px; }
+.mac-app .mac-group-item:hover { background: var(--mac-bg); }
+.mac-app .mac-group-item.active,
+.mac-app .mac-group-item.active:hover {
+  background: var(--mac-wash);
+  box-shadow: none;
+}
+
+.mac-app .mac-group-item:focus-visible {
+  outline: 2px solid var(--mac-accent);
+  outline-offset: -2px;
+}
+
+.mac-app .mac-group-text {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.mac-app .mac-group-item .g-name {
+  font: 550 13px/17px var(--mac-ui);
+  color: var(--mac-ink);
+}
+
+.mac-app .mac-group-item.active .g-name { color: var(--mac-accent); }
+.mac-app .mac-group-summary { color: var(--mac-muted); font-size: 12px; line-height: 16px; }
+.mac-app .mac-group-state { flex: 0 0 17px; color: var(--mac-accent); text-align: right; }
+
+.mac-app .results .detail {
+  padding: 22px clamp(20px, 2.8vw, 31px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--mac-panel);
+}
+
+.mac-app .results .detail-empty { min-height: 0; }
+
+.mac-app .results .detail-header {
+  gap: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+  flex-flow: row wrap;
+  margin-bottom: 16px;
+}
+
+.mac-app .results .detail-heading { flex: 1 1 min(30ch, 55%); }
+
+.mac-app .results #detailTitle {
+  font: 590 25px/30px var(--mac-ui);
+  letter-spacing: -.025em;
+  color: var(--mac-ink);
+  overflow-wrap: anywhere;
+}
+
+.mac-app .results #detailMeta {
+  margin: 4px 0 0;
+  font: 400 14px/19px var(--mac-ui);
+  letter-spacing: normal;
+  color: var(--mac-muted);
+}
+
+.mac-app .mac-group-nav:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  color: var(--mac-muted);
+  font: 510 12px/16px var(--mac-ui);
+}
+
+.mac-app .mac-group-nav .btn {
+  min-height: 35px;
+  align-self: auto;
+  padding-inline: 10px;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  color: var(--mac-ink);
+  background: var(--mac-panel);
+  white-space: nowrap;
+}
+
+.mac-app .mac-group-nav .btn:not(:disabled):hover { background: var(--mac-bg); }
+.mac-app .mac-group-nav #macReviewOptions { font-size: 17px; }
+
+.mac-app :is([data-kind="exact"], [data-kind="similar"]):not(.mac-show-review-options)
+  > :is(.selection-toolbar, .review-toolbar),
+.mac-app :is([data-kind="exact"], [data-kind="similar"]):not(.mac-show-review-options)
+  > .detail-header > :is(#btnMediaDetails, #btnSimilarBoard, #btnSimilarView, #btnMarkGroupReviewed),
+.mac-app [data-kind="exact"]:not(.mac-show-review-options) .copy-keep {
+  display: none;
+}
+
+.mac-app .results.board-mode .sidebar { display: flex; }
+.mac-app .results.board-mode :is(.mac-group-toolbar, .mac-result-filters, #groupList, .group-more-slot, #groupListPosition) { display: none; }
+.mac-app .results .similar-board {
+  grid-column: 2;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--mac-panel);
+}
+
+.mac-app .results .exact-review { display: block; }
+
+.mac-app .results :is(.copy-list, .mac-similar-cards) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+
+.mac-app .results .mac-similar-cards .member-batch {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: subgrid;
+}
+
+.mac-app .results :is(.copy-list, .mac-similar-cards) .card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  border: 1px solid var(--mac-line);
+  border-radius: 10px;
+  background: var(--mac-panel);
+  box-shadow: none;
+  outline: none;
+  transform: none;
+}
+
+.mac-app .results :is(.copy-list, .mac-similar-cards) .card.selected {
+  border-color: color-mix(in srgb, var(--mac-accent) 28%, var(--mac-line));
+}
+
+.mac-app .results :is(.copy-list, .mac-similar-cards) .thumb-wrap {
+  width: 100%;
+  height: 236px;
+  height: clamp(148px, calc(var(--tile-size, 360px) - 124px), 360px);
+  aspect-ratio: auto;
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 0;
+  background: #263a4b;
+}
+
+.mac-app .results :is(.copy-list, .mac-similar-cards) .thumb-wrap:focus-visible {
+  outline: 2px solid var(--mac-accent);
+  outline-offset: -3px;
+}
+
+.mac-app .results :is(.copy-list, .mac-similar-cards) .thumb-wrap :is(img, video) { object-fit: contain; }
+.mac-app .results .mac-similar-cards .thumb-badge { display: none; }
+
+.mac-app .results .copy-info,
+.mac-app .results .mac-similar-cards .card-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 5px;
+  padding: 13px 14px 12px;
+}
+
+.mac-app .mac-card-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  min-width: 0;
+  gap: 6px;
+  color: var(--mac-ink);
+  font: 590 14px/19px var(--mac-ui);
+}
+
+.mac-app .mac-card-heading .name { min-width: 0; font-weight: inherit; }
+.mac-app .mac-card-heading .copy-chips { justify-content: flex-end; }
+
+.mac-app .mac-card-heading :is(.copy-chip, .mac-compare-status) {
+  display: inline-block;
+  flex-shrink: 0;
+  padding: 3px 7px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--lt-keep);
+  background: var(--lt-keep-soft);
+  color: light-dark(#28644d, #99d2b6);
+  background: light-dark(#e9f4ed, #213830);
+  font: 590 11px/14px var(--mac-ui);
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+}
+
+.mac-app .mac-card-heading .copy-chip.removing,
+.mac-app .selected .mac-compare-status {
+  color: var(--mac-accent);
+  background: var(--mac-wash);
+}
+
+.mac-app .mac-card-heading .copy-chip.error {
+  color: var(--lt-warn);
+  background: var(--lt-warn-soft);
+}
+
+.mac-app .results :is(.copy-info, .mac-similar-cards .card-body) .path {
+  color: var(--mac-muted);
+  font: 400 13px/18px var(--mac-ui);
+  letter-spacing: normal;
+}
+
+.mac-app .results :is(.copy-info, .mac-similar-cards .card-body) .card-meta {
+  gap: 4px 6px;
+  color: var(--mac-muted);
+  font: 400 12px/17px var(--mac-ui);
+  letter-spacing: normal;
+}
+
+.mac-app .results .copy-info .file-extra { display: none; }
+.mac-app .results .show-file-details .copy-info .file-extra { display: inline; }
+
+.mac-app .results .copy-side,
+.mac-app .results .mac-similar-cards .card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 0;
+  padding: 9px 13px;
+  border-top: 1px solid var(--mac-line);
+}
+
+.mac-app .results .mac-similar-cards .card-actions {
+  margin: auto -14px -12px;
+}
+
+.mac-app .results :is(.copy-side, .mac-similar-cards .card-actions) .reveal {
+  border: 0;
+  padding: 5px;
+  color: var(--mac-accent);
+  font: 590 13px/17px var(--mac-ui);
+}
+
+.mac-app .results .copy-side .copy-keep { min-height: 35px; }
+
+.mac-app .mac-mark-control {
+  display: inline-flex;
+  align-items: center;
+  min-height: 35px;
+  padding: 0 12px;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  background: var(--mac-panel);
+  color: var(--mac-ink);
+  font: 590 13px/17px var(--mac-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mac-app .mac-mark-control:hover { background: var(--mac-bg); }
+.mac-app .mac-mark-control:focus-within { outline: 2px solid var(--mac-accent); outline-offset: 2px; }
+.mac-app .mac-mark-control:has(:disabled) { opacity: .6; cursor: default; }
+
+@media (max-width: 860px) {
+  .mac-app .results { grid-template-columns: 190px minmax(0, 1fr); }
+  .mac-app .results .sidebar { padding-inline: 10px; }
+  .mac-app .results .detail { padding-inline: 16px; }
+  .mac-app .results :is(.copy-list, .mac-similar-cards) .thumb-wrap { height: 184px; }
+}

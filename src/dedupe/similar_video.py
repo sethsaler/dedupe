@@ -3492,7 +3492,7 @@ def find_similar_video_groups(
                     partial_results = map_parallel(
                         _safe_partial_hash,
                         partial_targets,
-                        workers=resolve_workers(workers, cap=DEFAULT_WORKERS_CAP),
+                        workers=resolve_workers(workers, cap=DEFAULT_VIDEO_WORKERS_CAP),
                         backend="thread",
                         cancelled=cancelled,
                     )
@@ -3575,7 +3575,7 @@ def find_similar_video_groups(
                         sha_results = map_parallel(
                             _safe_sha256,
                             sha_targets,
-                            workers=resolve_workers(workers, cap=DEFAULT_WORKERS_CAP),
+                            workers=resolve_workers(workers, cap=DEFAULT_VIDEO_WORKERS_CAP),
                             backend="thread",
                             cancelled=cancelled,
                         )
@@ -5539,7 +5539,7 @@ def find_video_version_matches(
                     part_results = map_parallel(
                         _safe_partial_hash,
                         [path for _, path in partial_needed],
-                        workers=resolve_workers(workers, cap=DEFAULT_WORKERS_CAP),
+                        workers=resolve_workers(workers, cap=DEFAULT_VIDEO_WORKERS_CAP),
                         backend="thread",
                         cancelled=cancelled,
                     )
@@ -5567,7 +5567,7 @@ def find_video_version_matches(
                     sha_results = map_parallel(
                         _safe_sha256,
                         [path for _, path in sha_needed],
-                        workers=resolve_workers(workers, cap=DEFAULT_WORKERS_CAP),
+                        workers=resolve_workers(workers, cap=DEFAULT_VIDEO_WORKERS_CAP),
                         backend="thread",
                         cancelled=cancelled,
                     )

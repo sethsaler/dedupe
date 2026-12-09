@@ -3,11 +3,13 @@
 
 const CSRF_TOKEN =
   document.querySelector('meta[name="dedupe-token"]')?.getAttribute("content") || "";
+const NATIVE_SHELL = document.querySelector('meta[name="dedupe-native-shell"]')?.content === "true";
 // Sidebar renders at most this many rows initially (state.groupListLimit).
 const GROUP_RENDER_CHUNK = 50;
 
 const state = {
-  kind: "all",
+  kind: NATIVE_SHELL ? "exact" : "all",
+  chooseNativeResultCategory: NATIVE_SHELL,
   groups: [],
   allGroups: [],
   currentId: null,
@@ -65,7 +67,7 @@ const state = {
   // Similar review layout: "board" (every group as a row, Similar tab only),
   // "swipe" (pair deck), or "grid" (classic cards). Outside the Similar tab a
   // "board" preference opens single groups in the swipe deck.
-  similarView: "board",
+  similarView: NATIVE_SHELL ? "grid" : "board",
   // Similar board: rows in the DOM, the focused row and tile, the board's own
   // filter ("all" | "uncertain" | "strong" | "semantic" | "videos"), sort,
   // and "Not duplicates" rows that stay in place with an Undo (group id → { group, index })
@@ -87,4 +89,6 @@ const state = {
   pendingSwipeDecision: null,
 };
 
-export { CSRF_TOKEN, GROUP_RENDER_CHUNK, state };
+const SIMILAR_VIEW_KEY = NATIVE_SHELL ? "dedupe.macSimilarView" : "dedupe.similarView";
+
+export { CSRF_TOKEN, GROUP_RENDER_CHUNK, NATIVE_SHELL, SIMILAR_VIEW_KEY, state };

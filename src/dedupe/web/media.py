@@ -436,6 +436,53 @@ def thumbnail_cache_file(key: str, *, cache_dir: Path | None = None) -> Path:
     return base / key[:2] / f"{key[2:]}.jpg"
 
 
+def _derive_thumbnail_bytes(
+    path: Path, *, variant: str, cache_dir: Path | None
+) -> bytes | None:
+    """Downscale an already-cached larger variant instead of re-decoding
+    the source image. The cached JPEG is already EXIF-transposed and
+    flattened at a larger size, so one LANCZOS resize plus re-encode at the
+    requested quality replaces a full source decode. Returns ``None`` when
+    no larger cached variant exists (or the requested variant is ``full``).
+    """
+    if is_video(path):
+        return None
+    max_side = VARIANT_MAX_SIDE.get(variant, VARIANT_MAX_SIDE["thumb"])
+    if max_side is None:
+        return None
+    larger = sorted(
+        side
+        for side in VARIANT_MAX_SIDE.values()
+        if side is not None and side > max_side
+    )
+    if not larger:
+        return None
+    from PIL import Image
+
+    quality = VARIANT_QUALITY.get(variant, VARIANT_QUALITY["thumb"])
+    for side in larger:
+        source_variant = next(name for name, size in VARIANT_MAX_SIDE.items() if size == side)
+        try:
+            source_key = thumbnail_cache_key(path, variant=source_variant)
+        except OSError:
+            return None
+        source_file = thumbnail_cache_file(source_key, cache_dir=cache_dir)
+        if not source_file.is_file():
+            continue
+        try:
+            with Image.open(source_file) as img:
+                if max(img.size) <= max_side:
+                    continue
+                img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS, reducing_gap=3.0)
+                derived = _flatten_to_rgb(img)
+                output = BytesIO()
+                derived.save(output, format="JPEG", quality=quality)
+                return output.getvalue()
+        except Exception:
+            continue
+    return None
+
+
 def generate_thumbnail_bytes(path: Path, *, variant: str) -> bytes | None:
     if is_video(path):
         return video_thumbnail_bytes(path, variant=variant)
@@ -504,8 +551,10 @@ def cached_thumbnail(
         cached = _stored_thumbnail(destination, key)
         if cached is not None:
             return cached
-        with _generate_semaphore:
-            data = generate_thumbnail_bytes(path, variant=variant)
+        data = _derive_thumbnail_bytes(path, variant=variant, cache_dir=cache_dir)
+        if data is None:
+            with _generate_semaphore:
+                data = generate_thumbnail_bytes(path, variant=variant)
         if not data:
             return None
         try:

@@ -1635,9 +1635,6 @@ def run_scan(
 
         def _dimensions_stage() -> float:
             try:
-                _wait_event(image_done)
-                _wait_event(video_done)
-                check_cancelled()
                 started_at = time.monotonic()
 
                 def resolution_progress(processed: int, total: int) -> None:
@@ -1648,13 +1645,29 @@ def run_scan(
                         total,
                     )
 
-                stage_errors["low_resolution"] = _populate_missing_dimensions(
+                # Probe already-known missing dimensions now, in parallel
+                # with hashing, instead of leaving every probe on the tail
+                # after image+video finish. Hashing fills most dimensions
+                # itself, so a second pass after the waits only re-probes
+                # records still missing them.
+                dim_errors = _populate_missing_dimensions(
                     independent_records,
                     media_types=set(low_resolution_bounds),
                     workers=n_workers,
                     cancelled=is_cancelled,
                     progress=resolution_progress,
                 )
+                _wait_event(image_done)
+                _wait_event(video_done)
+                check_cancelled()
+                dim_errors += _populate_missing_dimensions(
+                    independent_records,
+                    media_types=set(low_resolution_bounds),
+                    workers=n_workers,
+                    cancelled=is_cancelled,
+                    progress=resolution_progress,
+                )
+                stage_errors["low_resolution"] = dim_errors
                 _stage_finished("dims", "Dimensions ready")
                 return time.monotonic() - started_at
             finally:

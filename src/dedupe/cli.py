@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib
-import importlib.metadata
 import json
 import math
 import os
@@ -17,27 +15,109 @@ import threading
 from pathlib import Path
 
 from . import __version__
-from .actions import (
-    apply_actions,
-    format_bytes,
-    isolate_groups,
-    summarize_scan,
-    undo_action,
-)
-from .decider import decider_available, decider_url
-from .engine import run_scan, run_scans_parallel
-from .grouping import apply_smart_select_all
-from .human_detection import DEFAULT_PHOTON_MODEL, HUMAN_BACKENDS
 from .models import GroupKind, SmartRule
-from .semantic import DEFAULT_DUPLICATE_THRESHOLD as SEMANTIC_DUPLICATE_THRESHOLD
+
+# Parser constants mirrored from their owning modules so that --help and
+# --version stay import-light; tests/test_cli.py pins them to the sources
+# (human_detection.HUMAN_BACKENDS / DEFAULT_PHOTON_MODEL,
+# semantic.DEFAULT_DUPLICATE_THRESHOLD).
+HUMAN_BACKENDS = ("opencv", "photon", "ensemble")
+DEFAULT_PHOTON_MODEL = "moondream3.1-9B-A2B"
+SEMANTIC_DUPLICATE_THRESHOLD = 0.92
+
+
+# Heavy scan/action entry points are imported lazily inside these delegates:
+# every CLI invocation (even --help) previously paid for the engine, decider
+# and human-detection import chains. Delegates keep the module-level names
+# that tests monkeypatch (cli.run_scan, cli.apply_actions, ...).
+def run_scan(*args, **kwargs):
+    from .engine import run_scan as _run_scan
+
+    return _run_scan(*args, **kwargs)
+
+
+def run_scans_parallel(*args, **kwargs):
+    from .engine import run_scans_parallel as _run_scans_parallel
+
+    return _run_scans_parallel(*args, **kwargs)
+
+
+def apply_actions(*args, **kwargs):
+    from .actions import apply_actions as _apply_actions
+
+    return _apply_actions(*args, **kwargs)
+
+
+def isolate_groups(*args, **kwargs):
+    from .actions import isolate_groups as _isolate_groups
+
+    return _isolate_groups(*args, **kwargs)
+
+
+def summarize_scan(*args, **kwargs):
+    from .actions import summarize_scan as _summarize_scan
+
+    return _summarize_scan(*args, **kwargs)
+
+
+def undo_action(*args, **kwargs):
+    from .actions import undo_action as _undo_action
+
+    return _undo_action(*args, **kwargs)
+
+
+def format_bytes(*args, **kwargs):
+    from .actions import format_bytes as _format_bytes
+
+    return _format_bytes(*args, **kwargs)
+
+
+def decider_available(*args, **kwargs):
+    from .decider import decider_available as _decider_available
+
+    return _decider_available(*args, **kwargs)
+
+
+def decider_url(*args, **kwargs):
+    from .decider import decider_url as _decider_url
+
+    return _decider_url(*args, **kwargs)
+
+
+def apply_smart_select_all(*args, **kwargs):
+    from .grouping import apply_smart_select_all as _apply_smart_select_all
+
+    return _apply_smart_select_all(*args, **kwargs)
 
 
 def application_version() -> str:
     """Return the installed distribution version, including in source checkouts."""
+    import importlib.metadata
+
     try:
         return importlib.metadata.version("dedupe-media")
     except importlib.metadata.PackageNotFoundError:
         return __version__
+
+
+class _VersionAction(argparse.Action):
+    """Print the distribution version only when --version is actually used,
+    so building the parser (every invocation) stays import-light."""
+
+    def __init__(
+        self,
+        option_strings,
+        dest=argparse.SUPPRESS,
+        default=argparse.SUPPRESS,
+        help=None,
+    ):
+        super().__init__(
+            option_strings=option_strings, dest=dest, default=default, nargs=0, help=help
+        )
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(f"dedupe {application_version()}")
+        parser.exit()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -48,7 +128,9 @@ def build_parser() -> argparse.ArgumentParser:
             "`dedupe PATH...` is a shortcut for `dedupe scan PATH...`."
         ),
     )
-    p.add_argument("--version", action="version", version=f"dedupe {application_version()}")
+    p.add_argument(
+        "--version", action=_VersionAction, help="show program's version number and exit"
+    )
     sub = p.add_subparsers(dest="command", required=True)
 
     scan = sub.add_parser("scan", help="Scan folders for duplicates")
@@ -1144,6 +1226,8 @@ def _path_status(path: Path) -> dict[str, object]:
 
 def collect_doctor_report() -> dict[str, object]:
     """Collect local diagnostics without scanning media or loading Photon."""
+    import importlib
+    import importlib.metadata
     required_modules = {
         "PIL": "Pillow",
         "imagehash": "ImageHash",

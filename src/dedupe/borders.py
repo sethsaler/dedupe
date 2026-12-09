@@ -2275,6 +2275,7 @@ def _level_bars(
     interface=(False, False),
     return_details: bool = False,
     allow_blurred: bool = True,
+    skip_gradient: bool = False,
 ):
     """Bar tuples per aggressiveness level, ``None`` where a level declines.
 
@@ -2378,15 +2379,17 @@ def _level_bars(
                 in_rgb, loose=True, interface=in_iface, min_rows=min_rows, min_cols=min_cols
             )
             loose_colour = _add_inner_bars(base_off, lc_in, width, height)
-            gr_in = _detect_gradient_bars(in_rgb, min_rows=min_rows, min_cols=min_cols)
-            gradient = _add_inner_bars(base_off, gr_in, width, height)
-            if allow_blurred and gradient is None:
+            if not skip_gradient:
+                gr_in = _detect_gradient_bars(in_rgb, min_rows=min_rows, min_cols=min_cols)
+                gradient = _add_inner_bars(base_off, gr_in, width, height)
+            if allow_blurred and gradient is None and not skip_gradient:
                 bl_img = _detect_blurred_image_bars(in_luma_b, in_rgb)
                 blurred = _add_inner_bars(base_off, bl_img, width, height)
         else:
             loose_colour = detect_colour_bars(rgb, loose=True, interface=interface)
-            gradient = _detect_gradient_bars(rgb, min_rows=min_rows, min_cols=min_cols)
-            if allow_blurred and gradient is None and levels["balanced"] is None:
+            if not skip_gradient:
+                gradient = _detect_gradient_bars(rgb, min_rows=min_rows, min_cols=min_cols)
+            if allow_blurred and gradient is None and not skip_gradient and levels["balanced"] is None:
                 blurred = _detect_blurred_image_bars(luma, rgb)
         if loose_colour is not None:
             levels["aggressive"] = _merge_bars_monotone(
@@ -5890,6 +5893,16 @@ def _frame_level_bars(lumas, *, loose_allowed: bool, rgbs=None, return_details: 
     per_loose_colour: list = []
     per_gradient: list = []
     any_inner_black = False
+    # Gradient screening: the gradient scan is the most expensive per-frame
+    # pass, and a gradient edge only matters when >70% of pictured frames
+    # carry it. Screen the first two pictured frames; when no edge can
+    # still reach that majority even if every remaining frame hits, the
+    # remaining frames skip the scan (their gradient vote stays empty).
+    pictured_total = sum(1 for frame_luma in lumas if not _black_frame(frame_luma))
+    pictured_seen = 0
+    gradient_screen_hits = [0, 0, 0, 0]
+    gradient_screened = False
+    skip_gradient = False
     for idx, luma in enumerate(lumas):
         if _black_frame(luma):
             for frames in per_level.values():
@@ -5914,7 +5927,21 @@ def _frame_level_bars(lumas, *, loose_allowed: bool, rgbs=None, return_details: 
             rgb=rgb,
             return_details=True,
             allow_blurred=False,
+            skip_gradient=skip_gradient,
         )
+        pictured_seen += 1
+        if not gradient_screened:
+            found_gradient = details["gradient"] or (0, 0, 0, 0)
+            for edge in range(4):
+                if found_gradient[edge] > 0:
+                    gradient_screen_hits[edge] += 1
+            if pictured_seen >= 2:
+                gradient_screened = True
+                remaining = pictured_total - pictured_seen
+                skip_gradient = not any(
+                    hits + remaining > VIDEO_MAJORITY * pictured_total
+                    for hits in gradient_screen_hits
+                )
         for name in CROP_LEVELS:
             per_level[name].append(levels[name] or (0, 0, 0, 0))
         per_strict_black.append(details["strict_black"] or (0, 0, 0, 0))

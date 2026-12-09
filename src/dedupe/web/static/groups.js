@@ -17,7 +17,7 @@ import {
   restartMemberList,
   selectGroup,
 } from "./members.js";
-import { GROUP_RENDER_CHUNK, state } from "./state.js";
+import { GROUP_RENDER_CHUNK, NATIVE_SHELL, state } from "./state.js";
 import { $, basename, escapeHtml, formatBytes, toast } from "./util.js";
 
 const GROUP_FETCH_PAGE = 250;
@@ -87,6 +87,32 @@ function markEmptyTabs() {
   });
 }
 
+function setResultCategory(kind) {
+  state.kind = kind;
+  for (const tab of document.querySelectorAll(".filter-tabs .tab")) {
+    const active = tab.dataset.kind === kind;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+  }
+  if (NATIVE_SHELL) {
+    $("macGroupsTitle").textContent = kind === "exact" || kind === "similar"
+      ? "Duplicate groups" : "Results";
+  }
+}
+
+function choosePopulatedNativeCategory() {
+  if (!state.chooseNativeResultCategory || state.scanning || !state.allGroups.length) return;
+  state.chooseNativeResultCategory = false;
+  const categories = new Set(state.allGroups.map((group) => group.kind));
+  if (categories.has(state.kind)) return;
+  // All Files is available as an explicit choice because it also contains
+  // media from scans that found no duplicates or other candidates.
+  const category = ["exact", "similar", "crop", "sets", "low_resolution", "random_review",
+    "no_humans", "faces"].find((kind) => categories.has(kind));
+  if (category) setResultCategory(category);
+}
+
 // The focused group survives a page reload: remembered in sessionStorage and
 // restored on the first group-list load, if it still exists after the scan.
 const FOCUS_KEY = "dedupe.focusedGroupId";
@@ -116,6 +142,7 @@ async function loadGroups({ preserveSelection = false } = {}) {
     state.loadedGroupsVersion = loadedVersion;
   }
   state.allGroups = loaded.groups;
+  choosePopulatedNativeCategory();
   applyResultControls({ fromRender: true });
   renderTabCounts();
 
@@ -332,6 +359,7 @@ function applyResultControls({ fromRender = false } = {}) {
     return (b.reclaimable_bytes || 0) - (a.reclaimable_bytes || 0);
   });
   state.groups = groups;
+  updateNativeGroupNavigation();
   $("filteredCount").textContent = `${groups.length} of ${categoryCount} groups shown`;
   // Clear filters only appears when there is something to clear.
   $("btnClearFilters").hidden = !(filters.anyActive || selection !== "all"
@@ -373,6 +401,18 @@ function groupItemHtml(g) {
   const suggestedOnly = !attention && !isIndependentReview(g) && !groupReviewed(g);
   const stateLabel = attention ? "Needs review" : suggestedOnly ? "Suggested selection" : "Reviewed";
   const stateGlyph = attention ? "●" : suggestedOnly ? "◐" : "✔";
+  if (NATIVE_SHELL && (g.kind === "exact" || g.kind === "similar")) {
+    const name = basename(g.suggested_keep) || nameLabel;
+    const copies = `${g.member_count} ${g.member_count === 1 ? "copy" : "copies"}`;
+    const summary = `${copies} · ${formatBytes(g.reclaimable_bytes)}`;
+    const selectionLabel = sel ? `, ${sel} marked for Trash` : "";
+    const current = active ? "true" : "false";
+    const glyph = sel ? "✓" : attention ? "•" : "";
+    return `<button class="group-item mac-group-item ${active}" data-id="${g.id}" id="gopt-${g.id}" type="button" aria-current="${current}" aria-label="${escapeHtml(`${name}, ${summary} reclaimable, ${stateLabel}${selectionLabel}`)}">
+      <span class="mac-group-text"><span class="g-name">${escapeHtml(name)}</span><span class="mac-group-summary">${summary}</span></span>
+      <span class="mac-group-state" aria-hidden="true">${glyph}</span>
+    </button>`;
+  }
   return `
         <button class="group-item ${active} ${attention ? "attention" : "done"}" data-id="${g.id}" id="gopt-${g.id}" type="button" aria-current="${active ? "true" : "false"}">
           ${!folderLabel && nameLabel ? `<div class="g-name">${escapeHtml(nameLabel)}</div>` : ""}
@@ -583,6 +623,9 @@ function updateGroupListItem(g) {
   if (!fresh) return false;
   node.className = fresh.className;
   node.setAttribute("aria-current", fresh.getAttribute("aria-current"));
+  if (NATIVE_SHELL && fresh.hasAttribute("aria-label")) {
+    node.setAttribute("aria-label", fresh.getAttribute("aria-label"));
+  }
   node.innerHTML = fresh.innerHTML;
   return true;
 }
@@ -596,6 +639,7 @@ function selectionFiltersActive() {
 }
 
 function markGroupListActive(id) {
+  updateNativeGroupNavigation();
   const list = $("groupList");
   list.querySelectorAll(".group-item.active").forEach((node) => {
     node.classList.remove("active");
@@ -607,6 +651,44 @@ function markGroupListActive(id) {
     node.setAttribute("aria-current", "true");
   }
   return node;
+}
+
+function updateNativeGroupNavigation() {
+  if (!NATIVE_SHELL) return;
+  const index = state.groups.findIndex((group) => group.id === state.currentId);
+  const group = state.groups[index];
+  const visible = group?.kind === "exact" || group?.kind === "similar";
+  $("macGroupNav").hidden = !visible;
+  if (!visible) return;
+  const position = `${index + 1} of ${state.groups.length}`;
+  if ($("macGroupPosition").textContent !== position) $("macGroupPosition").textContent = position;
+  const singleGroup = state.groups.length === 1;
+  $("macGroupPosition").hidden = singleGroup;
+  $("macPreviousGroup").hidden = singleGroup;
+  $("macNextGroup").hidden = singleGroup;
+  $("macPreviousGroup").disabled = index === 0;
+  $("macNextGroup").disabled = index >= state.groups.length - 1;
+}
+
+if (NATIVE_SHELL) {
+  for (const [id, delta] of [["macPreviousGroup", -1], ["macNextGroup", 1]]) {
+    $(id).addEventListener("click", async () => {
+      const index = state.groups.findIndex((group) => group.id === state.currentId);
+      const next = index >= 0 && state.groups[index + delta];
+      if (!next) return;
+      try {
+        await selectGroup(next.id, { silent: true });
+        $("groupList").querySelector(`.group-item[data-id="${CSS.escape(next.id)}"]`)
+          ?.scrollIntoView({ block: "nearest" });
+      } catch (error) {
+        toast(error.message || String(error), "error");
+      }
+    });
+  }
+  $("macReviewOptions").addEventListener("click", () => {
+    const open = $("detailBody").classList.toggle("mac-show-review-options");
+    $("macReviewOptions").setAttribute("aria-expanded", String(open));
+  });
 }
 
 function ensureGroupVisible(id) {
@@ -647,4 +729,5 @@ export {
   memberMatchesSidebarFilters,
   memberFilterSignature,
   groupMatchesSidebarFilters,
+  setResultCategory,
 };

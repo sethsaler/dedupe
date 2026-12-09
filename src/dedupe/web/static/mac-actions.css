@@ -1,0 +1,262 @@
+/* Native file-action sheets and the cleanup result. */
+.mac-app {
+  --mac-action-danger: #a4283b;
+  --mac-action-success-ink: #28644d;
+  --mac-action-success-fill: #e9f4ed;
+}
+
+@supports (color: light-dark(#000, #fff)) {
+  .mac-app {
+    --mac-action-danger: light-dark(#a4283b, #b73349);
+    --mac-action-success-ink: light-dark(#28644d, #a1dcc0);
+    --mac-action-success-fill: light-dark(#e9f4ed, #263e35);
+  }
+}
+
+.mac-app .mac-sheet-icon {
+  display: none;
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] {
+  animation: none;
+  transition: none;
+}
+
+.mac-app #modalBackdrop[data-mac-appearance][open] {
+  justify-content: center;
+  align-items: flex-start;
+  padding: 22px 16px 16px;
+  background: transparent;
+  overflow: auto;
+}
+
+.mac-app #modalBackdrop[data-mac-appearance]::backdrop {
+  background: rgb(23 39 56 / 28%);
+  background: light-dark(rgb(23 39 56 / 28%), rgb(0 0 0 / 52%));
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal {
+  flex: 0 0 auto;
+  width: min(476px, 100%);
+  height: auto;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  color: var(--mac-ink);
+  background: var(--mac-panel);
+  border: 1px solid var(--mac-line);
+  border-radius: 13px;
+  box-shadow: 0 10px 28px rgb(23 39 56 / 14%);
+  transform: none;
+  transition: none;
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .mac-sheet-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  padding: 24px 24px 17px;
+}
+
+.mac-app #modalBackdrop:is([data-mac-appearance="trash"], [data-mac-appearance="quarantine"]) .mac-sheet-icon {
+  flex: 0 0 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  color: #a4283b;
+  color: light-dark(#a4283b, #ffafbb);
+  background: #ffeef0;
+  background: light-dark(#ffeef0, #4d2a35);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance="trash"] .mac-sheet-quarantine,
+.mac-app #modalBackdrop[data-mac-appearance="quarantine"] .mac-sheet-trash {
+  display: none;
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal #modalTitle {
+  margin: 0;
+  color: var(--mac-ink);
+  font: 590 23px/28px var(--mac-ui);
+  letter-spacing: -0.025em;
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal #macModalSubtitle {
+  margin: 5px 0 0;
+  color: var(--mac-muted);
+  font: 500 14px/19px var(--mac-ui);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal #modalBody {
+  padding: 0 24px 14px;
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .review-sheet p {
+  margin: 0 0 7px;
+  color: var(--mac-muted);
+  font: 400 13px/18px var(--mac-ui);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .review-sheet p:last-child {
+  margin-bottom: 0;
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .review-sheet strong,
+.mac-app #modalBackdrop[data-mac-appearance] .modal .review-sheet code {
+  color: var(--mac-ink);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .review-sheet .mac-preview-destination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: var(--mac-bg);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .review-sheet .mac-preview-keeper {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 32px;
+  color: var(--mac-ink);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .mac-preview-keeper svg {
+  flex: none;
+  color: var(--mac-action-success-ink);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .modal-actions {
+  order: 1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 9px;
+  padding: 13px 17px;
+  border-top: 1px solid var(--mac-line);
+  background: var(--mac-soft);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .modal-validity {
+  margin: 0;
+  padding: 0 24px 13px;
+  color: var(--mac-muted);
+  font: 400 12px/17px var(--mac-ui);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .modal-actions .btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  gap: 7px;
+  align-items: center;
+  justify-content: center;
+  min-height: 35px;
+  line-height: 17px;
+  padding: 6px 13px;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  font-family: var(--mac-ui);
+  font-size: 13px;
+  font-weight: 590;
+  color: var(--mac-ink);
+  background: var(--mac-panel);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .modal-actions .btn.primary {
+  color: #fff;
+  background: var(--mac-primary);
+  border-color: var(--mac-primary);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .modal-actions .btn.danger {
+  color: #fff;
+  background: var(--mac-action-danger);
+  border-color: var(--mac-action-danger);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .modal-actions .btn:not(:disabled):hover {
+  filter: brightness(0.94);
+}
+
+.mac-app #modalBackdrop[data-mac-appearance] .modal .modal-actions .btn:focus-visible {
+  outline: 2px solid var(--mac-accent);
+  outline-offset: 2px;
+}
+
+.mac-app .mac-action-result {
+  width: min(550px, calc(100% - 48px));
+  min-height: 0;
+  margin: 0 auto;
+  padding: clamp(32px, 10vh, 67px) 0 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  text-align: center;
+  color: var(--mac-ink);
+  overflow: auto;
+}
+
+.mac-app .mac-action-result-heading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.mac-app .mac-action-result-icon {
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  border-radius: 10px;
+  color: var(--mac-action-success-ink);
+  background: var(--mac-action-success-fill);
+}
+
+.mac-app #macActionResultTitle {
+  margin: 0;
+  color: var(--mac-ink);
+  font: 590 31px/38px var(--mac-ui);
+  letter-spacing: -0.032em;
+}
+
+.mac-app #macActionResultTitle:focus {
+  outline: none;
+}
+
+.mac-app #macActionResultSize {
+  margin: 0;
+  color: var(--mac-muted);
+  font: 400 15px/20px var(--mac-ui);
+}
+
+.mac-app .mac-action-result-counts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  padding: 16px 12px;
+  border-block: 1px solid var(--mac-line);
+  color: var(--mac-muted);
+  font: 590 13px/19px var(--mac-ui);
+}
+
+.mac-app .mac-action-result-counts strong {
+  color: var(--mac-ink);
+  font-size: 14px;
+  font-weight: 510;
+}
+
+.mac-app .mac-action-result-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}

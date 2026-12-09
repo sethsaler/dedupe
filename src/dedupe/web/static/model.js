@@ -1,7 +1,7 @@
 // Group predicates, diff summaries, and lookups over the shared state.
 
 import { state } from "./state.js";
-import { formatBytes } from "./util.js";
+import { basename, formatBytes } from "./util.js";
 
 function isDecisionReview(g) {
   return g?.kind === "low_resolution" || g?.kind === "random_review";
@@ -98,6 +98,33 @@ function parentDirectory(path) {
 function parentFolderName(path) {
   const parts = String(path || "").split(/[/\\]/).filter(Boolean);
   return parts.length >= 2 ? parts[parts.length - 2] : "";
+}
+
+function reviewFolderLabel(path) {
+  const localPath = (value) => value.replace(/^\/private(?=\/(?:var|tmp)(?:\/|$))/, "");
+  const file = localPath(path);
+  const folder = parentDirectory(file) || "/";
+  const roots = [...(state.reviewSession?.roots || []), ...(state.lastScanSettings?.paths || [])];
+  const root = roots.map((item) => {
+    const candidate = localPath(item).replace(/\/+$/, "");
+    return candidate === file ? parentDirectory(candidate) : candidate;
+  })
+    .filter((item) => item && (folder === item || folder.startsWith(`${item}/`)))
+    .reduce((best, item) => item.length > best.length ? item : best, "");
+  if (!root) {
+    const parts = folder.split("/").filter(Boolean);
+    return parts.length > 3 ? ["…", ...parts.slice(-3)].join(" / ") : folder;
+  }
+  const relative = folder.slice(root.length).split("/").filter(Boolean);
+  const compact = relative.length > 3 ? ["…", ...relative.slice(-2)] : relative;
+  return [basename(root), ...compact].join(" / ");
+}
+
+function comparisonMembers(group) {
+  const members = group.members || [];
+  const keeper = members.find((member) => member.path === group.suggested_keep);
+  if (!keeper || keeper === members[0]) return members;
+  return [keeper, ...members.filter((member) => member !== keeper)];
 }
 
 function formatPxRatio(ratio) {
@@ -239,6 +266,9 @@ export {
   markGroupTouched,
   parentDirectory,
   parentFolderName,
+  reviewFolderLabel,
+  comparisonMembers,
+  extLabel,
   memberDiffPills,
   lightboxItemFor,
 };

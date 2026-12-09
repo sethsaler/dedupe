@@ -1,0 +1,362 @@
+/* The native window supplies the title bar. These styles apply below it. */
+.mac-app {
+  --mac-bg: light-dark(#f2f5f7, #1b2632);
+  --mac-panel: light-dark(#ffffff, #222e3a);
+  --mac-soft: light-dark(#f8fafc, #263441);
+  --mac-ink: light-dark(#172738, #eef4fb);
+  --mac-muted: light-dark(#506276, #b5c4d4);
+  --mac-line: light-dark(#d8e1e8, #405265);
+  --mac-accent: light-dark(#205593, #a8cfff);
+  --mac-wash: light-dark(#e5eff9, #303f54);
+  --mac-primary: light-dark(#205593, #245e9f);
+  --mac-danger: light-dark(#a4283b, #db7790);
+  --mac-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --lt-ui: var(--mac-ui);
+  --lt-display: var(--mac-ui);
+  --lt-table: var(--mac-panel);
+  --lt-loupe: var(--mac-soft);
+  --lt-sleeve: var(--mac-line);
+  --lt-control-border: var(--mac-line);
+  --lt-graphite: var(--mac-muted);
+  --lt-faint: var(--mac-muted);
+  --lt-ink: var(--mac-ink);
+  --lt-focus: var(--mac-accent);
+  --bg: var(--mac-bg);
+  --panel: var(--mac-panel);
+  --panel-2: var(--mac-soft);
+  --border: var(--mac-line);
+  --border-soft: var(--mac-line);
+  --text: var(--mac-ink);
+  --muted: var(--mac-muted);
+  --faint: var(--mac-muted);
+  background: var(--mac-bg);
+  color: var(--mac-ink);
+  font-family: var(--mac-ui);
+}
+
+/* macOS 12's WebKit predates light-dark(). Keep a readable palette there. */
+@supports not (color: light-dark(white, black)) {
+  .mac-app {
+    --mac-bg: #f2f5f7;
+    --mac-panel: #fff;
+    --mac-soft: #f8fafc;
+    --mac-ink: #172738;
+    --mac-muted: #506276;
+    --mac-line: #d8e1e8;
+    --mac-accent: #205593;
+    --mac-wash: #e5eff9;
+    --mac-primary: #205593;
+    --mac-danger: #a4283b;
+  }
+
+  :root[data-theme="dark"] .mac-app {
+    --mac-bg: #1b2632;
+    --mac-panel: #222e3a;
+    --mac-soft: #263441;
+    --mac-ink: #eef4fb;
+    --mac-muted: #b5c4d4;
+    --mac-line: #405265;
+    --mac-accent: #a8cfff;
+    --mac-wash: #303f54;
+    --mac-primary: #245e9f;
+    --mac-danger: #db7790;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme]) .mac-app {
+      --mac-bg: #1b2632;
+      --mac-panel: #222e3a;
+      --mac-soft: #263441;
+      --mac-ink: #eef4fb;
+      --mac-muted: #b5c4d4;
+      --mac-line: #405265;
+      --mac-accent: #a8cfff;
+      --mac-wash: #303f54;
+      --mac-primary: #245e9f;
+      --mac-danger: #db7790;
+    }
+  }
+}
+
+.mac-app > .app,
+.mac-app > .app:has(> .results:not([hidden])) {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  max-width: none;
+  overflow: hidden;
+  gap: 0;
+  padding: 0;
+  margin: 0;
+}
+
+.mac-app > .app > :is(.topbar, #emptyState),
+.mac-app:not([data-mac-view="review"]) > .app > :is(#results, #actionBar),
+.mac-app:is([data-mac-view="setup"], [data-mac-view="progress"]) .mac-toolbar,
+.mac-app[data-mac-view="result"] #scanPanel {
+  display: none;
+}
+
+.mac-app:is([data-mac-view="setup"], [data-mac-view="progress"]) > .app > #scanPanel {
+  flex: 1 1 auto;
+  max-height: none;
+  overflow-y: auto;
+}
+
+.mac-app[data-mac-view="review"] #scanPanel {
+  flex: 0 0 auto;
+  max-height: 24dvh;
+  overflow: auto;
+  padding: 0 22px;
+  border: 0;
+  border-bottom: 1px solid var(--mac-line);
+  border-radius: 0;
+  background: var(--mac-soft);
+  box-shadow: none;
+}
+
+.mac-app[data-mac-view="review"] #scanPanel:not(:has(
+  #sessionStatus:not([hidden]) #sessionPruned:not([hidden]),
+  #scanQuality:not([hidden]) #scanQualityWarning:not([hidden])
+)) {
+  display: none;
+}
+
+.mac-app[data-mac-view="review"] #scanPanel > :is(.scan-collapse, .progress-wrap),
+.mac-app[data-mac-view="review"] #sessionStatus:not(:has(#sessionPruned:not([hidden]))),
+.mac-app[data-mac-view="review"] #scanQuality:not(:has(#scanQualityWarning:not([hidden]))) {
+  display: none;
+}
+
+.mac-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  flex: 0 0 65px;
+  padding: 0 21px;
+  border-bottom: 1px solid var(--mac-line);
+  background: var(--mac-panel);
+}
+
+.mac-button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 35px;
+  gap: 8px;
+  padding: 0 13px;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  background: var(--mac-panel);
+  color: var(--mac-ink);
+  font: 600 13px/17px var(--mac-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mac-button:hover:not(:disabled) { background: var(--mac-soft); }
+.mac-button:disabled { opacity: .55; cursor: default; }
+.mac-button:focus-visible, .mac-tools-group button:focus-visible {
+  outline: 2px solid var(--mac-accent);
+  outline-offset: 2px;
+}
+
+.mac-button.mac-primary {
+  background: var(--mac-primary);
+  border-color: var(--mac-primary);
+  color: #fff;
+}
+
+.mac-button.mac-primary:hover:not(:disabled) {
+  background: #194675;
+  background: light-dark(#194675, #2e6aac);
+}
+
+.mac-source {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--mac-muted);
+}
+
+.mac-source svg, .mac-action-summary svg {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 17px;
+  color: var(--mac-muted);
+}
+
+.mac-source strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--mac-ink);
+}
+
+#macReviewGroups { white-space: nowrap; }
+
+.mac-tools-popover {
+  position: fixed;
+  inset: 57px 22px auto auto;
+  max-height: calc(100dvh - 68px);
+  width: 318px;
+  max-width: calc(100vw - 44px);
+  overflow: auto;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid var(--mac-line);
+  border-radius: 11px;
+  background: var(--mac-panel);
+  color: var(--mac-ink);
+  box-shadow: 0 10px 24px rgba(23, 39, 56, .2);
+}
+
+@supports not selector(:popover-open) {
+  .mac-tools-popover { z-index: 30; }
+  .mac-tools-popover:not(.\:popover-open) { display: none; }
+}
+
+.mac-tools-group { display: grid; }
+.mac-tools-group + .mac-tools-group {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--mac-line);
+}
+
+.mac-tools-heading {
+  padding: 6px 9px 5px;
+  color: var(--mac-muted);
+  font: 600 12px/16px var(--mac-ui);
+}
+
+.mac-tools-group button {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 10px;
+  min-height: 34px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 6px;
+  text-align: left;
+  background: transparent;
+  color: var(--mac-ink);
+  font: 500 13px/19px var(--mac-ui);
+  cursor: pointer;
+}
+
+.mac-tools-group button:hover, .mac-tools-group button[aria-pressed="true"] {
+  color: var(--mac-accent);
+  background: var(--mac-wash);
+}
+
+.mac-tools-group small { color: var(--mac-muted); font-size: 11px; }
+.mac-tools-group button:disabled { opacity: .55; cursor: default; }
+
+.mac-app[data-mac-view="review"] > .app > #actionBar {
+  position: static;
+  flex: 0 0 auto;
+  min-height: 63px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  padding: 10px 22px;
+  background: var(--mac-soft);
+  border: 0;
+  border-top: 1px solid var(--mac-line);
+  border-radius: 0;
+  box-shadow: none;
+  animation: none;
+}
+
+.mac-app[data-mac-view="review"] > .app > #actionBar.no-actions:not([aria-busy="true"]),
+.mac-app #actionBar > :is(#btnTrashAllExact, #btnTrashExact, #btnTrashSimilar, #btnTrashReview, #boardKeysHint) {
+  display: none;
+}
+
+.mac-action-summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font: 400 13px/19px var(--mac-ui);
+  color: var(--mac-muted);
+}
+
+.mac-action-summary strong {
+  color: var(--mac-ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.mac-app #actionBar #actionBusyNote {
+  color: var(--mac-muted);
+  margin-inline-start: auto;
+}
+
+#macPreviewTrash { order: 1; }
+
+.mac-app[data-mac-view="setup"] #sessionStatus {
+  width: min(600px, 100%);
+  margin: 24px auto 0;
+  padding: 18px 0 0;
+  border: 0;
+  border-top: 1px solid var(--mac-line);
+  border-radius: 0;
+  background: transparent;
+}
+
+.mac-app[data-mac-view="setup"] #sessionStatus:not(.warn):not(:has(
+  #btnResumeSession:not([hidden]), #sessionPruned:not([hidden])
+)) {
+  display: none;
+}
+
+.mac-app[data-mac-view="setup"] #sessionStatus .session-status-main {
+  flex: 1 1 180px;
+  gap: 12px;
+}
+
+.mac-saved-review-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 36px;
+  height: 36px;
+  color: var(--mac-accent);
+  background: var(--mac-wash);
+  border-radius: 10px;
+}
+
+.mac-saved-review-copy {
+  display: grid;
+  color: var(--mac-ink);
+  font: 600 14px/19px var(--mac-ui);
+}
+
+.mac-app #sessionStatus .mac-saved-review-copy #sessionStatusText {
+  color: var(--mac-muted);
+  font: 400 13px/18px var(--mac-ui);
+}
+
+.mac-app[data-mac-view="setup"] #btnResumeSession {
+  min-height: 35px;
+  padding: 0 13px;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  background: var(--mac-panel);
+  color: var(--mac-ink);
+  font-weight: 600;
+}
+
+.mac-app[data-mac-view="progress"] #scanPanel > :is(#sessionStatus, #scanQuality) {
+  display: none;
+}
