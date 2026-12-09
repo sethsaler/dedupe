@@ -227,3 +227,104 @@ def test_high_dpi_dynamic_island_and_translucent_panel_snap_precisely(tmp_path, 
         assert abs(box.top - panel_end) <= 1
     else:
         assert 104 < box.top <= 120
+
+
+def _textured_canvas(width: int, height: int) -> Image.Image:
+    import numpy as np
+
+    y, x = np.indices((height, width))
+    rng = np.random.default_rng(21)
+    light = 108 + 24 * np.sin(y / 41 + x / 19) + 22 * np.sin(y / 19 - x / 57)
+    texture = light + rng.normal(0, 18, light.shape)
+    return Image.fromarray(
+        np.clip(texture[:, :, None] + [45, 8, -26], 0, 255).astype("uint8")
+    )
+
+
+def _draw_vector_status(draw: ImageDraw.ImageDraw, width: int, x: int, y: int, h: int) -> None:
+    s = max(2, round(h * 0.16))
+    w = round(h * 0.60)
+    draw.rounded_rectangle((x, y, x + w, y + round(h * 0.56)), round(s * 1.1), outline="white", width=s)
+    draw.rectangle((x + w - s, y + round(h * 0.2), x + w, y + h), fill="white")
+    draw.rectangle((x + s, y + h - s, x + w, y + h), fill="white")
+    cx = x + w + round(h * 0.22)
+    draw.rectangle((cx, y + round(h * 0.22), cx + s, y + round(h * 0.22) + s), fill="white")
+    draw.rectangle((cx, y + round(h * 0.64), cx + s, y + round(h * 0.64) + s), fill="white")
+    x4 = cx + s + round(h * 0.22)
+    draw.rectangle((x4, y, x4 + s, y + round(h * 0.60)), fill="white")
+    draw.rectangle((x4, y + round(h * 0.48), x4 + w, y + round(h * 0.48) + s), fill="white")
+    draw.rectangle((x4 + round(w * 0.65), y, x4 + round(w * 0.65) + s, y + h), fill="white")
+    x1 = x4 + w + round(h * 0.18)
+    draw.rectangle((x1, y, x1 + s, y + h), fill="white")
+
+    sr = max(2, round(h * 0.14))
+    bw = round(h * 1.95)
+    bx1 = width - round(h * 1.2)
+    bx0 = bx1 - bw
+    draw.rounded_rectangle((bx0, y, bx1, y + h), max(2, round(h * 0.22)), outline="white", width=sr)
+    draw.rounded_rectangle(
+        (bx0 + sr + 1, y + sr + 1, bx1 - sr - 4, y + h - sr - 1),
+        max(1, round(h * 0.12)),
+        fill="white",
+    )
+    wx1 = bx0 - round(h * 0.45)
+    wx0 = wx1 - round(h * 1.2)
+    draw.polygon([(wx0, y + round(h * 0.1)), (wx1, y + round(h * 0.1)), ((wx0 + wx1) // 2, y + h)], fill="white")
+    sx1 = wx0 - round(h * 0.45)
+    bar_w = max(2, round(h * 0.18))
+    gap = max(2, round(h * 0.16))
+    for i in range(4):
+        bx = sx1 - (4 - i) * (bar_w + gap)
+        bh = round(h * (0.35 + 0.21 * i))
+        draw.rectangle((bx, y + h - bh, bx + bar_w, y + h), fill="white")
+
+
+def test_ipad_and_landscape_phone_status_and_home_overlays(tmp_path: Path) -> None:
+    ipad = _textured_canvas(1668, 2388)
+    dr = ImageDraw.Draw(ipad)
+    _draw_vector_status(dr, 1668, 44, 18, 28)
+    dr.rounded_rectangle((560, 2354, 1108, 2366), 6, fill="white")
+    p_ipad = tmp_path / "ipad_shot.png"
+    ipad.save(p_ipad)
+    box_i = detect_crop_levels(p_ipad)["balanced"]
+    assert box_i is not None and box_i.chrome == ("top", "bottom")
+    assert 46 <= box_i.top <= 62 and 2344 <= box_i.bottom <= 2356
+
+    lphone = _textured_canvas(2532, 1170)
+    dr2 = ImageDraw.Draw(lphone)
+    _draw_vector_status(dr2, 2532, 90, 24, 34)
+    dr2.rounded_rectangle((966, 1138, 1566, 1152), 7, fill="white")
+    p_lp = tmp_path / "landscape_phone.png"
+    lphone.save(p_lp)
+    box_l = detect_crop_levels(p_lp)["balanced"]
+    assert box_l is not None and box_l.chrome == ("top", "bottom")
+    assert 58 <= box_l.top <= 74 and 1126 <= box_l.bottom <= 1140
+
+
+@pytest.mark.parametrize(
+    ("label", "pill_colour"),
+    [("recording_red", (255, 59, 48)), ("call_green", (52, 199, 89))],
+)
+def test_colored_status_pills_behind_clock_detected_and_decoy_rejected(
+    tmp_path: Path, label: str, pill_colour: tuple[int, int, int]
+) -> None:
+    img = _textured_canvas(1290, 2796)
+    dr = ImageDraw.Draw(img)
+    dr.rounded_rectangle((74, 44, 244, 112), 34, fill=pill_colour)
+    _draw_vector_status(dr, 1290, 100, 56, 42)
+    path = tmp_path / f"Screenshot-{label}.jpg"
+    img.save(path, quality=85)
+    box = detect_crop_levels(path)["balanced"]
+    assert box is not None and box.chrome == ("top",)
+    assert 112 <= box.top <= 130
+
+    # Solid coloured pill without a clock inside stays rejected.
+    decoy = _textured_canvas(1290, 2796)
+    dd = ImageDraw.Draw(decoy)
+    dd.rounded_rectangle((74, 44, 244, 112), 34, fill=pill_colour)
+    # Right icons only, no clock
+    _draw_vector_status(dd, 1290, 100, 56, 42)
+    dd.rounded_rectangle((74, 44, 244, 112), 34, fill=pill_colour)
+    dpath = tmp_path / f"Screenshot-decoy-{label}.png"
+    decoy.save(dpath)
+    assert detect_crop_levels(dpath)["balanced"] is None

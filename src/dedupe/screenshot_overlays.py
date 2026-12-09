@@ -81,17 +81,31 @@ def _horizontal_close(strokes, width: int):
     return binary_closing(strokes, structure=np.ones((1, k)))
 
 
-def _overlay_clock_rows(mask, marks, max_bottom: int | None = None):
+def _overlay_clock_rows(
+    mask,
+    marks,
+    max_bottom: int | None = None,
+    *,
+    ref_width: float | None = None,
+    x_zone_anywhere: bool = False,
+):
     """Find a compact H:MM or HH:MM clock by its colon and adjacent aligned digits."""
     width = mask.shape[1]
+    ref = float(width) if ref_width is None else float(ref_width)
+    min_h = max(6.0, 0.013 * ref)
+    max_h = max(min_h + 2.0, 0.06 * ref)
     digits = sorted(
         (x0, y0, x1, y1)
         for x0, y0, x1, y1, area in marks
-        if (0.01 * width <= x0 and x1 < 0.32 * width or 0.4 * width < x0 < x1 < 0.6 * width)
+        if (
+            x_zone_anywhere
+            or (0.01 * width <= x0 and x1 < 0.32 * width)
+            or (0.4 * width < x0 < x1 < 0.6 * width)
+        )
         and (max_bottom is None or y1 <= max_bottom)
-        and 0.013 * width <= y1 - y0 <= 0.06 * width
+        and min_h <= y1 - y0 <= max_h
         and 0.12 <= (x1 - x0) / (y1 - y0) <= 0.95
-        and 0.18 <= area / ((x1 - x0) * (y1 - y0)) <= 0.96
+        and 0.18 <= area / ((x1 - x0) * (y1 - y0)) <= (1.0 if (x1 - x0) <= 0.30 * (y1 - y0) else 0.96)
     )
     for i, (left, top, right, bottom) in enumerate(digits):
         height = bottom - top
@@ -205,9 +219,11 @@ def _status_icons_end(
     *,
     rgb=None,
     is_light: bool = True,
+    ref_width: float | None = None,
 ) -> int:
     """Bottom of a battery and nearby aligned connectivity icons at the right margin."""
     width = mask.shape[1]
+    ref = float(width) if ref_width is None else float(ref_width)
     height = clock_bottom - clock_top
     icons = [
         (x0, y0, x1, y1)
@@ -219,7 +235,7 @@ def _status_icons_end(
     ]
     for x0, y0, x1, y1 in sorted(icons, key=lambda box: box[2], reverse=True):
         w, h = x1 - x0, y1 - y0
-        if x1 < 0.85 * width or w > 0.085 * width or h < 0.4 * height:
+        if x1 < 0.85 * width or w > 0.085 * ref or h < 0.4 * height:
             continue
         # A horizontal battery (or its solid charge level). A vertical Android
         # battery instead has a raised terminal above its straight-sided body.
@@ -280,12 +296,19 @@ def _status_icons_end(
 
 
 def _colored_battery_icons_end(
-    rgb, neutral_marks, clock_top: int, clock_bottom: int, *, is_light: bool
+    rgb,
+    neutral_marks,
+    clock_top: int,
+    clock_bottom: int,
+    *,
+    is_light: bool,
+    ref_width: float | None = None,
 ) -> int:
     """Match a charging (green), low-power (yellow), or low-battery (red) icon beside neutral icons."""
     import numpy as np
 
     width = rgb.shape[1]
+    ref = float(width) if ref_width is None else float(ref_width)
     height = clock_bottom - clock_top
     icons = [
         (x0, y0, x1, y1)
@@ -318,7 +341,7 @@ def _colored_battery_icons_end(
         for cx0, cy0, cx1, cy1, area in _overlay_components(cmask, 8):
             x0, y0, x1, y1 = cx0 + x_start, cy0 + y_start, cx1 + x_start, cy1 + y_start
             w, h = x1 - x0, y1 - y0
-            if x1 < 0.85 * width or w > 0.085 * width or h < 0.4 * height:
+            if x1 < 0.85 * width or w > 0.085 * ref or h < 0.4 * height:
                 continue
             if not 1.55 <= w / h <= 4.4:
                 continue
@@ -415,19 +438,162 @@ def _status_panel_end(rgb, end: int, stop: int | None = None) -> int:
     return best_row
 
 
-def _overlaid_status_bar(rgb_image) -> int:
-    """Remove the clock and system icons drawn directly on portrait phone media."""
+def _colored_pill_clock_hits(
+    rgb, rgb_image, *, scale: float, max_bottom: int, ref_width: float
+):
+    """Detect a white clock inside an iOS/Android saturated status pill (recording/call/location).
+
+    Downscaling blends white clock strokes with the red/green/blue/orange pill
+    behind them so neutral-white masks miss the clock. Inspect the candidate
+    pill region at full resolution (when scaled) using contrast against the
+    pill's background colour so white digits emerge cleanly.
+    """
+    import numpy as np
+
+    strip_h, strip_w = rgb.shape[:2]
+    x_stop = min(strip_w, max(32, round(0.32 * strip_w)))
+    y_stop = min(strip_h, max(12, max_bottom + 4))
+    roi = rgb[:y_stop, :x_stop].astype(np.int16)
+    r_ch, g_ch, b_ch = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
+    pill_masks = (
+        # Red screen-recording pill (iOS #FF3B30)
+        (r_ch >= 175) & (r_ch - np.maximum(g_ch, b_ch) >= 65),
+        # Green active-call / hotspot pill (iOS #34C759)
+        (g_ch >= 135) & (g_ch - np.maximum(r_ch, b_ch) >= 40),
+        # Blue navigation / location / mirroring pill (iOS #007AFF)
+        (b_ch >= 170) & (b_ch - r_ch >= 60),
+        # Orange audio/mic pill
+        (r_ch >= 195) & (g_ch >= 90) & (b_ch <= 95) & (r_ch - b_ch >= 100),
+    )
+    full_w, full_h = rgb_image.size
+    min_pill_area = max(40, int(0.0012 * ref_width * ref_width))
+    for pmask in pill_masks:
+        if int(pmask.sum()) < min_pill_area:
+            continue
+        for px0, py0, px1, py1, area in _overlay_components(pmask, min_pill_area):
+            pw, ph = px1 - px0, py1 - py0
+            if not (0.05 * ref_width <= pw <= 0.30 * ref_width):
+                continue
+            if not (0.022 * ref_width <= ph <= 0.095 * ref_width):
+                continue
+            if not (1.35 <= pw / ph <= 4.6):
+                continue
+            # White digits inside the pill lower pill-colour fill from ~0.95 to ~0.40-0.88.
+            if not (0.35 <= area / (pw * ph) <= 0.94):
+                continue
+            # Crop the pill at full resolution (avoiding Lanczos colour bleeding)
+            # to read crisp white glyphs inside it.
+            fx0 = max(0, int(px0 / scale) - 1)
+            fy0 = max(0, int(py0 / scale) - 1)
+            fx1 = min(full_w, round(px1 / scale) + 2)
+            fy1 = min(full_h, round(py1 / scale) + 2)
+            if fx1 - fx0 < 16 or fy1 - fy0 < 8:
+                continue
+            patch = np.asarray(rgb_image.crop((fx0, fy0, fx1, fy1)))
+            # White digits have high brightness across all channels compared to
+            # the saturated pill colour (whose darkest channel is low).
+            p_min = patch.min(axis=2)
+            p_luma = (
+                0.299 * patch[:, :, 0] + 0.587 * patch[:, :, 1] + 0.114 * patch[:, :, 2]
+            )
+            bg_min = float(np.percentile(p_min, 25))
+            if bg_min > 140.0:
+                continue
+            # Require pixels significantly brighter on all channels than the pill bg.
+            digit_thresh = max(155.0, bg_min + 75.0)
+            for dmask in (
+                (p_min >= digit_thresh) & (p_luma >= 185.0),
+                (p_min >= max(135.0, bg_min + 55.0)) & (p_luma >= 170.0),
+            ):
+                # Exclude outer 1px border of the patch so surrounding photo white
+                # outside the rounded pill corners cannot form bogus glyphs.
+                if dmask.shape[0] > 4 and dmask.shape[1] > 4:
+                    inner = dmask.copy()
+                    inner[:1, :] = False
+                    inner[-1:, :] = False
+                    inner[:, :1] = False
+                    inner[:, -1:] = False
+                else:
+                    inner = dmask
+                if int(inner.sum()) < 15:
+                    continue
+                dmarks = _overlay_components(inner, 2)
+                full_ref = ref_width / scale
+                for ct, cb in _overlay_clock_rows(
+                    inner, dmarks, ref_width=full_ref, x_zone_anywhere=True
+                ):
+                    # Map confirmed full-res clock rows back into strip coordinates
+                    # and keep the pill's own bottom so the pill itself is cropped.
+                    st = max(py0, round((fy0 + ct) * scale))
+                    sb = min(strip_h - 1, max(py1, round((fy0 + cb) * scale)))
+                    yield st, sb, py1
+                    break
+
+
+def _colored_pill_bottom(rgb, clock_top: int, clock_bottom: int, ref_width: float) -> int:
+    """If a confirmed clock sits inside a saturated status pill, return the pill's bottom row."""
+    import numpy as np
+
+    strip_h, strip_w = rgb.shape[:2]
+    x_stop = min(strip_w, max(32, round(0.32 * strip_w)))
+    y_stop = min(strip_h, clock_bottom + max(8, round(0.03 * ref_width)))
+    if y_stop <= clock_top or x_stop < 16:
+        return 0
+    roi = rgb[:y_stop, :x_stop].astype(np.int16)
+    r_ch, g_ch, b_ch = roi[:, :, 0], roi[:, :, 1], roi[:, :, 2]
+    pill_masks = (
+        (r_ch >= 175) & (r_ch - np.maximum(g_ch, b_ch) >= 65),
+        (g_ch >= 135) & (g_ch - np.maximum(r_ch, b_ch) >= 40),
+        (b_ch >= 170) & (b_ch - r_ch >= 60),
+        (r_ch >= 195) & (g_ch >= 90) & (b_ch <= 95) & (r_ch - b_ch >= 100),
+    )
+    clock_mid = 0.5 * (clock_top + clock_bottom)
+    min_pill_area = max(40, int(0.0012 * ref_width * ref_width))
+    for pmask in pill_masks:
+        if int(pmask.sum()) < min_pill_area:
+            continue
+        for px0, py0, px1, py1, area in _overlay_components(pmask, min_pill_area):
+            pw, ph = px1 - px0, py1 - py0
+            if (
+                0.05 * ref_width <= pw <= 0.30 * ref_width
+                and 0.022 * ref_width <= ph <= 0.095 * ref_width
+                and 1.35 <= pw / ph <= 4.6
+                and 0.35 <= area / (pw * ph) <= 0.94
+                and py0 <= clock_top + 2
+                and py1 >= clock_bottom - 2
+                and abs(0.5 * (py0 + py1) - clock_mid) <= 0.35 * ph
+            ):
+                return py1
+    return 0
+
+
+def _overlaid_status_bar(rgb_image, *, portrait_phone_only: bool = False) -> int:
+    """Remove the clock and system icons drawn directly on phone or tablet media."""
     import math
 
     import numpy as np
     from PIL import Image
 
     width, height = rgb_image.size
-    if width < 240 or height < 1.5 * width:
+    short_side = min(width, height)
+    if short_side < 240:
         return 0
-    strip_height = min(round(width * 0.165), round(height * 0.08))
-    clock_zone_height = min(round(width * 0.13), round(height * 0.065))
-    sample_width = min(640, width)
+    portrait_phone = height >= 1.5 * width
+    if portrait_phone_only and not portrait_phone:
+        return 0
+    if portrait_phone:
+        strip_height = min(round(width * 0.165), round(height * 0.08))
+        clock_zone_height = min(round(width * 0.13), round(height * 0.065))
+        sample_width = min(640, width)
+    else:
+        # iPads (4:3 / 3:2) and landscape phones draw a slimmer status bar
+        # relative to screen width; keep a higher sample width so 20-24px
+        # status glyphs preserve crisp colon dots and aligned digits.
+        strip_height = min(round(short_side * 0.12), round(height * 0.10))
+        clock_zone_height = min(round(short_side * 0.095), round(height * 0.08))
+        sample_width = min(1100, width)
+    if strip_height < 16:
+        return 0
     scale = sample_width / width
     strip = rgb_image.crop((0, 0, width, strip_height))
     if scale < 1:
@@ -435,6 +601,34 @@ def _overlaid_status_bar(rgb_image) -> int:
     rgb = np.asarray(strip)
     darkest_channel, brightest_channel = rgb.min(axis=2), rgb.max(axis=2)
     max_clock_bottom = round(clock_zone_height * scale)
+    # Use short_side scaled to strip coordinates as the glyph/battery size
+    # reference on wide tablets & landscape phones (for portrait phones ref == sample_width).
+    ref_width = float(sample_width) if portrait_phone else float(min(sample_width, round(short_side * scale * 0.92)))
+
+    def finish_status(top: int, bottom: int, icons_end: int, pill_end: int = 0) -> int:
+        island_end = (
+            _overlay_island_end(brightest_channel, top, bottom)
+            if portrait_phone
+            else 0
+        )
+        end = max(bottom, icons_end, pill_end, island_end)
+        panel = _status_panel_end(rgb, end)
+        if scale < 1:
+            if panel:
+                pad = max(4, math.ceil(2.0 / scale))
+                est = round(panel / scale)
+                lo = max(1, est - pad)
+                hi = min(height, est + pad + 1)
+                band = np.asarray(rgb_image.crop((0, lo - 1, width, hi)))
+                refined = _status_panel_end(band, 1, stop=len(band))
+                if refined:
+                    return lo - 1 + refined
+                return math.ceil(panel / scale)
+            full_end = math.ceil(end / scale)
+            return full_end + max(2, math.ceil(0.12 * (bottom - top) / scale))
+        padded_end = end + max(2, 0.12 * (bottom - top))
+        return math.ceil(max(panel, padded_end))
+
     # A softer mask also catches grey system ink and thin resampled strokes.
     mask_specs = (
         (darkest_channel >= 222, True),
@@ -442,39 +636,43 @@ def _overlaid_status_bar(rgb_image) -> int:
         (darkest_channel >= 196, True),
         (brightest_channel <= 59, False),
     )
+    cached_marks: list[tuple[object, list, bool]] = []
     for mask, is_light in mask_specs:
         count_on = int(mask.sum())
         if count_on < 20 or count_on > 0.90 * mask.size:
             continue
         marks = _overlay_components(mask, 2)
-        for top, bottom in _overlay_clock_rows(mask, marks, max_bottom=max_clock_bottom):
+        cached_marks.append((mask, marks, is_light))
+        for top, bottom in _overlay_clock_rows(
+            mask, marks, max_bottom=max_clock_bottom, ref_width=ref_width
+        ):
             icons_end = _status_icons_end(
-                mask, marks, top, bottom, rgb=rgb, is_light=is_light
+                mask, marks, top, bottom, rgb=rgb, is_light=is_light, ref_width=ref_width
             )
             if not icons_end:
                 icons_end = _colored_battery_icons_end(
-                    rgb, marks, top, bottom, is_light=is_light
+                    rgb, marks, top, bottom, is_light=is_light, ref_width=ref_width
                 )
             if icons_end:
-                # Include the antialiasing around the glyphs, keeping the scene
-                # immediately below them when there is no opaque bar boundary.
-                end = max(bottom, icons_end, _overlay_island_end(brightest_channel, top, bottom))
-                panel = _status_panel_end(rgb, end)
-                if scale < 1:
-                    if panel:
-                        pad = max(4, math.ceil(2.0 / scale))
-                        est = round(panel / scale)
-                        lo = max(1, est - pad)
-                        hi = min(height, est + pad + 1)
-                        band = np.asarray(rgb_image.crop((0, lo - 1, width, hi)))
-                        refined = _status_panel_end(band, 1, stop=len(band))
-                        if refined:
-                            return lo - 1 + refined
-                        return math.ceil(panel / scale)
-                    full_end = math.ceil(end / scale)
-                    return full_end + max(2, math.ceil(0.12 * (bottom - top) / scale))
-                padded_end = end + max(2, 0.12 * (bottom - top))
-                return math.ceil(max(panel, padded_end))
+                return finish_status(top, bottom, icons_end, pill_end=_colored_pill_bottom(rgb, top, bottom, ref_width))
+
+    # Fallback for an active screen-recording (red), call (green), navigation
+    # (blue), or mic (orange) status pill behind the clock: match the clock
+    # inside the pill at full res and pair it with right-side status icons.
+    if cached_marks:
+        for top, bottom, pill_bottom in _colored_pill_clock_hits(
+            rgb, rgb_image, scale=scale, max_bottom=max_clock_bottom, ref_width=ref_width
+        ):
+            for mask, marks, is_light in cached_marks:
+                icons_end = _status_icons_end(
+                    mask, marks, top, bottom, rgb=rgb, is_light=is_light, ref_width=ref_width
+                )
+                if not icons_end:
+                    icons_end = _colored_battery_icons_end(
+                        rgb, marks, top, bottom, is_light=is_light, ref_width=ref_width
+                    )
+                if icons_end:
+                    return finish_status(top, bottom, icons_end, pill_end=pill_bottom)
     return 0
 
 
@@ -613,7 +811,30 @@ def _bottom_panel_edge(rgb, control_top):
     ordered = np.sort(step, axis=1)
     strength = np.maximum(ordered[:, 2], -ordered[:, -3])
     peak = int(np.argmax(strength))
-    return start + peak + 2 if strength[peak] >= 18 else control_top
+    if strength[peak] >= 18:
+        return start + peak + 2
+    # Fallback for translucent black/white scrims over darker scenes where raw
+    # brightness step is 9-17: verify uniform overlay opacity across all channels.
+    best_row, best_str = control_top, 0.0
+    for row in range(max(1, start), max(1, stop - 1)):
+        above = rgb[row - 1].astype(np.float32)
+        below = rgb[row].astype(np.float32)
+        change = (below - above).mean(axis=1)
+        if (change <= -7.0).mean() >= 0.85:
+            tint = 0.0
+        elif (change >= 7.0).mean() >= 0.85:
+            tint = 255.0
+        else:
+            continue
+        if above.std(axis=0).max() < 10.0:
+            continue
+        dist = np.abs(above.mean(axis=1) - tint)
+        opacity = float(np.median(np.abs(change) / np.maximum(dist, 1.0)))
+        residual = np.abs(below - (above + opacity * (tint - above))).max(axis=1)
+        mag = float(abs(np.median(change)))
+        if 0.15 <= opacity <= 0.85 and (residual <= 7.0).mean() >= 0.85 and mag > best_str:
+            best_row, best_str = row, mag
+    return best_row
 
 
 def _refine_bottom_panel_full_res(rgb_image, est_y: int, pad: int) -> int:
@@ -644,6 +865,8 @@ def _refine_bottom_panel_full_res(rgb_image, est_y: int, pad: int) -> int:
     peak2 = int(np.argmax(strength2))
     if strength2[peak2] >= 18.0:
         return lo + peak2 + 2
+    if strength1[peak1] >= 7.0:
+        return lo + peak1 + 1
     return est_y
 
 
@@ -674,6 +897,99 @@ def _tinted_reply_edges(rgb):
     return edges
 
 
+def _android_3button_nav_row(icons, mask, *, certain: bool, rgb):
+    """Match a translucent Android 3-button navigation bar (Back / Home / Recents).
+
+    Three compact, distinct-silhouette buttons aligned near the bottom edge
+    symmetrically around the horizontal centre (one centred, two equidistant
+    flanks), with clean space between them and either a translucent panel edge
+    above them or ``certain`` screenshot evidence.
+    """
+    import numpy as np
+    from PIL import Image
+
+    rows, width = mask.shape
+    if len(icons) < 3:
+        return None
+    # Restrict to icons near the bottom of the strip.
+    near_bottom = [
+        icon
+        for icon in icons
+        if rows - icon[3] <= 0.16 * width
+        and 0.022 * width <= icon[3] - icon[1] <= 0.085 * width
+        and 0.022 * width <= icon[2] - icon[0] <= 0.085 * width
+    ]
+    if len(near_bottom) < 3:
+        return None
+    centres = [
+        icon
+        for icon in near_bottom
+        if abs((icon[0] + icon[2]) / 2.0 - width / 2.0) <= 0.045 * width
+    ]
+    for mid_icon in centres:
+        mcx = (mid_icon[0] + mid_icon[2]) / 2.0
+        mcy = (mid_icon[1] + mid_icon[3]) / 2.0
+        mh = mid_icon[3] - mid_icon[1]
+        # Reject rows holding 4+ aligned toolbar icons (e.g. a 4/5-slot app tab bar).
+        row_peers = [
+            ic
+            for ic in icons
+            if ic is not mid_icon
+            and abs((ic[1] + ic[3]) / 2.0 - mcy) <= max(4.0, 0.35 * mh)
+        ]
+        if len(row_peers) != 2:
+            continue
+        aligned = [
+            ic
+            for ic in row_peers
+            if 0.60 * mh <= ic[3] - ic[1] <= 1.55 * mh
+        ]
+        if len(aligned) != 2:
+            continue
+        lefts = [ic for ic in aligned if (ic[0] + ic[2]) / 2.0 < mcx - 0.12 * width]
+        rights = [ic for ic in aligned if (ic[0] + ic[2]) / 2.0 > mcx + 0.12 * width]
+        for li in lefts:
+            lcx = (li[0] + li[2]) / 2.0
+            dl = mcx - lcx
+            if dl > 0.38 * width:
+                continue
+            for ri in rights:
+                rcx = (ri[0] + ri[2]) / 2.0
+                dr = rcx - mcx
+                if dr > 0.38 * width or abs(dl - dr) > 0.04 * width:
+                    continue
+                trio = (li, mid_icon, ri)
+                # Every button has a different silhouette (triangle/chevron,
+                # circle/pill, square/bars) — reject 3 repeated photo motifs.
+                patches = []
+                for x0, y0, x1, y1 in trio:
+                    p_img = Image.fromarray(mask[y0:y1, x0:x1].astype(np.uint8) * 255)
+                    patches.append(
+                        np.asarray(p_img.resize((12, 12), Image.Resampling.BOX), dtype=np.int16)
+                    )
+                if not (
+                    np.abs(patches[0] - patches[1]).mean() > 22
+                    and np.abs(patches[1] - patches[2]).mean() > 22
+                    and np.abs(patches[0] - patches[2]).mean() > 22
+                ):
+                    continue
+                nav_top = min(ic[1] for ic in trio)
+                nav_bot = max(ic[3] for ic in trio)
+                # Ensure the horizontal band around the 3 buttons is not
+                # cluttered with dense photo ink outside the 3 icon boxes.
+                band = mask[nav_top:nav_bot].copy()
+                for x0, _y0, x1, _y1 in trio:
+                    band[:, max(0, x0 - 2) : min(width, x1 + 2)] = False
+                if float(band.mean()) > 0.12:
+                    continue
+                edge = _bottom_panel_edge(rgb, nav_top)
+                if edge < nav_top - 2:
+                    return (edge, True)
+                if certain and rows - nav_bot <= 0.09 * width:
+                    return (nav_top, False)
+    return None
+
+
 def _bottom_controls_boundary(rgb, strokes, components, *, certain, home_top):
     rows, columns = strokes.shape
     icons = _bottom_toolbar_icons(components, columns)
@@ -701,42 +1017,55 @@ def _bottom_controls_boundary(rgb, strokes, components, *, certain, home_top):
         # Require a toolbar boundary or the independent home indicator.
         if home_top is not None or edge < tabs - 2:
             boundaries.append((edge, edge < tabs))
+    if home_top is None:
+        nav3 = _android_3button_nav_row(icons, strokes, certain=certain, rgb=rgb)
+        if nav3 is not None:
+            boundaries.append(nav3)
     return min(boundaries, key=lambda item: item[0], default=None)
 
 
 def _phone_bottom_overlay(rgb_image, *, certain: bool, known_bottom: int) -> int:
-    """Rows through a home indicator and app controls composited over portrait media."""
+    """Rows through a home indicator and app controls composited over phone/tablet media."""
     import math
 
     import numpy as np
     from PIL import Image
 
     width, height = rgb_image.size
-    if height < 1.3 * width or width < 160:
+    short_side = min(width, height)
+    if short_side < 160:
         return 0
-    # Work in phone layout units. Only the bottom of the full-resolution screenshot
+    portrait = height >= 1.3 * width
+    # Work in layout units. Only the bottom of the full-resolution screenshot
     # is needed, and icon aspect ratios and stroke widths must stay intact.
-    region_height = min(round(0.15 * height), round(0.36 * width))
-    if known_bottom >= region_height:
+    region_height = (
+        min(round(0.15 * height), round(0.36 * width))
+        if portrait
+        else min(round(0.14 * height), round(0.24 * short_side))
+    )
+    if region_height < 16 or known_bottom >= region_height:
         return known_bottom
     strip = rgb_image.crop((0, height - region_height, width, height))
-    columns = min(400, width)
-    rows = round(region_height * columns / width)
+    columns = min(400, width) if portrait else min(640, width)
+    rows = max(8, round(region_height * columns / width))
     rgb = np.asarray(strip.resize((columns, rows), Image.Resampling.BILINEAR))
     low, high = rgb.min(axis=2), rgb.max(axis=2)
     inks = (low >= 210, high <= 46)
     min_area = max(3, round(columns * 0.012))
     shapes = [_overlay_components(ink, min_area) for ink in inks]
 
+    ref_unit = float(columns) if portrait else float(columns * short_side / width)
     home_top = None
     for components in shapes:
         for left, top, right, bottom, area in components:
             length, thick = right - left, bottom - top
+            min_len = 0.20 * columns if portrait else 0.14 * columns
+            max_len = 0.40 * columns if portrait else 0.36 * columns
             if (
-                0.20 * columns <= length <= 0.40 * columns
-                and max(2, 0.006 * columns) <= thick <= 0.019 * columns
-                and abs((left + right) / 2 - columns / 2) <= 0.012 * columns
-                and 0.008 * columns <= rows - bottom <= 0.05 * columns
+                min_len <= length <= max_len
+                and max(2, 0.005 * ref_unit) <= thick <= 0.021 * ref_unit
+                and abs((left + right) / 2 - columns / 2) <= 0.016 * columns
+                and 0.006 * ref_unit <= rows - bottom <= 0.055 * ref_unit
                 and area >= 0.69 * length * thick
             ):
                 home_top = top
@@ -744,12 +1073,19 @@ def _phone_bottom_overlay(rgb_image, *, certain: bool, known_bottom: int) -> int
 
     boundaries: list[tuple[int, bool]] = []
     masks = (low >= 184, high <= 70)
-    for strokes, components in zip(masks, shapes):
-        cut = _bottom_controls_boundary(
-            rgb, strokes, components, certain=certain, home_top=home_top
-        )
-        if cut is not None:
-            boundaries.append(cut)
+    if portrait:
+        for strokes, components in zip(masks, shapes):
+            cut = _bottom_controls_boundary(
+                rgb, strokes, components, certain=certain, home_top=home_top
+            )
+            if cut is not None:
+                boundaries.append(cut)
+    else:
+        for strokes, components in zip(masks, shapes):
+            icons = _bottom_toolbar_icons(components, columns)
+            nav3 = _android_3button_nav_row(icons, strokes, certain=certain, rgb=rgb)
+            if nav3 is not None:
+                boundaries.append(nav3)
     if not boundaries and home_top is not None:
         # In a shared JPEG, thin antialiased buttons can be grey and fragmented
         # even when the thicker home indicator is clear. Rejoin their faded strokes.

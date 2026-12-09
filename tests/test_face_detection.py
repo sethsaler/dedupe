@@ -499,3 +499,40 @@ def test_face_counter_verifies_onnx_sha256_once_per_process(monkeypatch) -> None
     _YuNetFaceCounter(load_genderage=True)
     _YuNetFaceCounter(load_genderage=True)
     assert digests == 2
+
+
+def test_detect_best_unions_distinct_faces_across_scales_and_deduplicates_overlaps() -> None:
+    class _MultiScaleFaceDetector:
+        def setInputSize(self, _size) -> None:
+            return None
+
+        def detect(self, frame):
+            _h, w = frame.shape[:2]
+            if w == 960:
+                # 960px pass finds a small background face + one medium face.
+                return 1, np.array(
+                    [
+                        [50.0, 40.0, 36.0, 36.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.91],
+                        [300.0, 120.0, 80.0, 80.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.88],
+                    ],
+                    dtype=np.float32,
+                )
+            # 480px pass finds the SAME medium face (scaled 0.5x) + a large close-up face.
+            return 1, np.array(
+                [
+                    [151.0, 61.0, 39.0, 39.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.85],
+                    [240.0, 30.0, 170.0, 170.0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.93],
+                ],
+                dtype=np.float32,
+            )
+
+    counter = _YuNetFaceCounter.__new__(_YuNetFaceCounter)
+    counter.cv2 = _FakeCV2()
+    counter.face = _MultiScaleFaceDetector()
+
+    faces, candidate = counter._detect_best(np.zeros((1080, 1920, 3), dtype=np.uint8))
+
+    assert candidate.shape[:2] == (540, 960)
+    assert faces is not None and len(faces) == 3
+    xs = sorted(round(float(row[0])) for row in faces)
+    assert xs == [50, 300, 480]

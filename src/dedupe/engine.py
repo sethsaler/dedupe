@@ -13,6 +13,7 @@ from pathlib import Path
 from .borders import (
     BORDER_DISMISSED,
     _needs_border_measure,
+    _parallel_cv_scope,
     analyze_borders,
     is_croppable,
     validate_crop_level,
@@ -1156,13 +1157,23 @@ def run_scan(
                     if border_representatives
                     else border_records
                 )
-                stage_errors["black_borders"] = analyze_borders(
-                    work_records,
-                    level=crop_aggressiveness,
-                    workers=border_workers,
-                    progress=border_progress,
-                    cancelled=is_cancelled,
-                )
+                if find_no_humans or count_faces or semantic or decider:
+                    with _parallel_cv_scope():
+                        stage_errors["black_borders"] = analyze_borders(
+                            work_records,
+                            level=crop_aggressiveness,
+                            workers=border_workers,
+                            progress=border_progress,
+                            cancelled=is_cancelled,
+                        )
+                else:
+                    stage_errors["black_borders"] = analyze_borders(
+                        work_records,
+                        level=crop_aggressiveness,
+                        workers=border_workers,
+                        progress=border_progress,
+                        cancelled=is_cancelled,
+                    )
                 if border_representatives:
                     # General sibling sharing fills empty fields. A detector upgrade
                     # also needs to replace previously measured boxes and clean verdicts.
