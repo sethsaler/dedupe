@@ -114,3 +114,34 @@ def test_caption_frame_above_home_indicator_keeps_its_words():
     # A framed caption lacks the action buttons belonging to a reply field.
     bottom = detect_screenshot_chrome(image)[1]
     assert 827 <= image.height - bottom <= 829
+
+
+def test_high_dpi_translucent_bottom_tab_bar_snaps_precisely(tmp_path: Path):
+    with Image.open(Path(__file__).parent / "fixtures" / "astronaut.png") as source:
+        picture = ImageOps.fit(source.convert("RGB").crop((0, 0, 110, 236)), (1290, 2796))
+    picture = picture.point(lambda v: 16 + v * 0.65)
+    panel_top = 2530
+    box = (0, panel_top, picture.width, picture.height)
+    panel = picture.crop(box)
+    picture.paste(Image.blend(panel, Image.new("RGB", panel.size, "black"), 0.45), box)
+    draw = ImageDraw.Draw(picture)
+    for idx, cx in enumerate((129, 387, 645, 903, 1161)):
+        y = 2595
+        if idx == 0:
+            draw.ellipse((cx - 30, y, cx + 30, y + 60), outline="white", width=8)
+        elif idx == 1:
+            draw.rounded_rectangle((cx - 36, y + 4, cx + 36, y + 64), 14, outline="white", width=8)
+        elif idx == 2:
+            draw.rectangle((cx - 36, y + 6, cx + 36, y + 64), outline="white", width=8)
+            draw.ellipse((cx - 15, y + 20, cx + 15, y + 50), outline="white", width=6)
+        elif idx == 3:
+            draw.ellipse((cx - 32, y, cx + 32, y + 68), outline="white", width=8)
+        else:
+            draw.polygon([(cx - 28, y), (cx + 34, y + 34), (cx - 28, y + 68)], outline="white", width=8)
+    draw.rounded_rectangle((430, 2746, 860, 2762), 8, fill="white")
+    path = tmp_path / "Screenshot-hi-bottom.png"
+    picture.save(path)
+
+    crop = detect_crop_levels(path)["balanced"]
+    assert crop is not None and crop.chrome == ("bottom",)
+    assert abs(crop.bottom - panel_top) <= 1

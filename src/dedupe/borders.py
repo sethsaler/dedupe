@@ -53,11 +53,11 @@ from .similar_image import ensure_heif_registered
 
 # Bump when the detection rules change so cached verdicts are recomputed.
 # A user's dismissal under an earlier signature still stands.
-BORDER_SIGNATURE = "black-borders-v10"
+BORDER_SIGNATURE = "black-borders-v11"
 LEGACY_BORDER_SIGNATURES = frozenset(
     {"black-borders-v1", "black-borders-v2", "black-borders-v3", "black-borders-v4",
      "black-borders-v5", "black-borders-v6", "black-borders-v7", "black-borders-v8",
-     "black-borders-v9"}
+     "black-borders-v9", "black-borders-v10"}
 )
 # Cached verdict for a file the user dismissed ("No crop needed").
 BORDER_DISMISSED = "dismissed"
@@ -75,7 +75,7 @@ BORDER_DISMISSED = "dismissed"
 # stamped with their own signature, bumped when their rules change.
 CROP_LEVELS = ("conservative", "balanced", "aggressive")
 DEFAULT_CROP_LEVEL = "balanced"
-BORDER_LEVELS_SIGNATURE = "crop-levels-v4"
+BORDER_LEVELS_SIGNATURE = "crop-levels-v5"
 
 
 def validate_crop_level(level: str | None) -> str:
@@ -234,6 +234,9 @@ COLOUR_BAR_EDGE_FRACTION = 0.5
 # Lines of a colour bar that an edge's ringing may leave short of flat: an
 # edge inside a JPEG block rings through the rest of that block.
 COLOUR_BAR_RINGING_LINES = 7
+# 4:2:0 chroma subsampling groups two 8-row luma blocks into one 16-row MCU,
+# so chroma ringing before a hard picture edge can span up to 15 rows.
+JPEG_CHROMA_RINGING_LINES = 15
 # A frame's colour stays outside the picture. Where more than this share of
 # the rows or columns kept are that colour from end to end, with content on
 # both sides of them — the blank lines between a page's paragraphs — it is
@@ -685,6 +688,23 @@ def _luma(image):
     return np.asarray(image.convert("L"))
 
 
+def _rgb_to_luma(rgb):
+    """Fast BT.601 uint8 grayscale from an (H, W, 3) uint8 RGB array."""
+    import numpy as np
+
+    if rgb.ndim == 2:
+        return rgb
+    from .image_detail import _get_cv2
+
+    cv2 = _get_cv2()
+    if cv2 is not None and rgb.dtype == np.uint8:
+        return cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2GRAY)
+    r = rgb[:, :, 0].astype(np.uint16)
+    g = rgb[:, :, 1].astype(np.uint16)
+    b = rgb[:, :, 2].astype(np.uint16)
+    return ((r * 299 + g * 587 + b * 114 + 500) // 1000).astype(np.uint8)
+
+
 def _fast_median_1d(arr) -> float:
     """Fast exact median for a 1-D array without np.median ureduce/isnan overhead."""
     import numpy as np
@@ -1127,7 +1147,8 @@ def _colour_edge_bar(lines) -> int:
     if run <= 0:
         return 0  # one colour as far as a bar may reach: a backdrop, not a frame
     last_flat = lines[run - 1].astype(np.int16)
-    tail_end = min(n, run + COLOUR_BAR_RINGING_LINES + 1 + BAR_EDGE_LINES)
+    chroma_ring_max = min(n - 1, run + JPEG_CHROMA_RINGING_LINES)
+    tail_end = min(n, chroma_ring_max + 1 + BAR_EDGE_LINES)
     tail_share = _rgb_near_mask(lines[run:tail_end], colour_i16, BAR_TOLERANCE).mean(axis=1)
     base = run
     # The bar's last lines take the ringing of the edge beside them and are
@@ -1138,6 +1159,34 @@ def _colour_edge_bar(lines) -> int:
         if run >= n - 1 or tail_share[run - base] < AGGRESSIVE_LINE_FRACTION:
             break
         run += 1
+    # At typical web/social JPEG qualities (q=70-85), 8x8 DCT + 4:2:0 16x16
+    # chroma MCU ringing inside the boundary block can span up to 15 rows and
+    # dip tail_share below 85% while rows still oscillate around the bar's
+    # colour (median within BAR_TOLERANCE and >=85% within 2*BAR_TOLERANCE)
+    # right before a sharp single-row jump into the picture. Smooth gradients
+    # never jump > BAR_TOLERANCE in a single row.
+    if run < chroma_ring_max:
+        cand = run
+        while cand < chroma_ring_max:
+            row = lines[cand]
+            if (
+                float(_rgb_near_mask(row, colour_i16, 2 * BAR_TOLERANCE).mean())
+                < AGGRESSIVE_LINE_FRACTION
+            ):
+                break
+            if float(np.abs(_fast_median_rgb(row) - colour).max()) > BAR_TOLERANCE:
+                break
+            cand += 1
+        if cand > run:
+            for e in range(cand, min(n, cand + 2)):
+                row_e = lines[e].astype(np.int16)
+                prev_e = lines[e - 1].astype(np.int16)
+                step_prev = float((np.abs(row_e - prev_e) > BAR_TOLERANCE).any(axis=1).mean())
+                step_flat = float((np.abs(row_e - last_flat) > BAR_TOLERANCE).any(axis=1).mean())
+                off_bar = 1.0 - float(tail_share[e - base])
+                if min(step_prev, step_flat, off_bar) >= COLOUR_BAR_EDGE_FRACTION:
+                    run = e
+                    break
     # A JPEG stores colour at half height, so a bar's last line can share its
     # colour with the picture's first and sit between the two: still bar
     # where most of it is nearer the bar's colour than the line after it.
@@ -1215,6 +1264,17 @@ def _past_rounded_corners(
     if row_flat[0] or not row_flat[1:].any():
         return 0, 0
     c_end = int(np.argmax(row_flat[1:])) + 1
+    # In JPEG-compressed rounded corners, a stray ringing row immediately after
+    # the geometric corner radius can dip slightly below BAR_LINE_FRACTION inside
+    # the outer corner margins; advance past it while deviations stay strictly in
+    # the outer margins and a flat bar row follows within the corner probe.
+    while (
+        c_end + 1 < len(row_flat)
+        and not row_flat[c_end + 1]
+        and not (~near[c_end + 1, margin : across - margin]).any()
+        and row_flat[c_end + 2 :].any()
+    ):
+        c_end = c_end + 2 + int(np.argmax(row_flat[c_end + 2 :]))
     # Middle must stay flat across all corner rows, and deviations must stay
     # strictly inside the outer corner margins while shrinking inward.
     if not (near[:c_end, margin : across - margin].mean(axis=1) >= BAR_LINE_FRACTION).all():
@@ -1223,7 +1283,7 @@ def _past_rounded_corners(
     if corner_off[:, margin : across - margin].any():
         return 0, 0
     counts = corner_off.sum(axis=1)
-    if c_end >= 2 and (np.diff(counts) > 2).any():
+    if c_end >= 2 and (np.diff(counts) > 4).any():
         return 0, 0
     behind = measure(lines[c_end:])
     if behind < least:
@@ -1413,15 +1473,13 @@ def _without_page_ground(
     rgb, bars: tuple[int, int, int, int], *, layers=None
 ) -> tuple[int, int, int, int]:
     """``bars`` less every edge whose colour is the ground of what is kept."""
-    import numpy as np
-
     height, width = rgb.shape[:2]
     grounds: dict[tuple[int, ...], bool] = {}
 
     def is_ground(kept, colour) -> bool:
         key = (kept.shape[0], kept.shape[1], *(int(v) for v in colour))
         if key not in grounds:
-            near = (np.abs(kept - colour) <= BAR_TOLERANCE).all(axis=2)
+            near = _rgb_near_mask(kept, colour, BAR_TOLERANCE)
             rows = _share_between(near.mean(axis=1) >= BAR_LINE_FRACTION)
             columns = _share_between(near.mean(axis=0) >= BAR_LINE_FRACTION)
             grounds[key] = max(rows, columns) > COLOUR_GROUND_FRACTION
@@ -1430,7 +1488,7 @@ def _without_page_ground(
     result = list(bars)
     if layers is None:
         top, bottom, left, right = bars
-        kept = rgb[top : height - bottom, left : width - right].astype(np.int16)
+        kept = rgb[top : height - bottom, left : width - right]
         colours = _edge_colours(rgb, bars)
         for edge, thickness in enumerate(bars):
             if thickness and is_ground(kept, colours[edge]):
@@ -1442,7 +1500,7 @@ def _without_page_ground(
     while changed:
         changed = False
         top, bottom, left, right = result
-        kept = rgb[top : height - bottom, left : width - right].astype(np.int16)
+        kept = rgb[top : height - bottom, left : width - right]
         for edge in range(4):
             if not active[edge]:
                 continue
@@ -1485,12 +1543,13 @@ def _detect_gradient_bars(rgb, *, min_rows: int, min_cols: int) -> tuple[int, in
         diff = float(np.abs(row[1:] - row[:-1]).mean())
         if diff > 2.0:
             return False, diff, None
-        med = np.median(row, axis=0)
-        near = float((np.abs(row - med).max(axis=1) <= BAR_TOLERANCE + 2).mean()) >= 0.99
+        step = max(1, len(row_u8) // 256)
+        med = _fast_median_rgb(row_u8[::step])
+        near = float(_rgb_near_mask(row_u8, med.astype(np.int16), BAR_TOLERANCE + 2).mean()) >= 0.99
         return near, diff, med
 
     def axis_pair(arr, min_bar: int) -> tuple[int, int]:
-        n, _m = arr.shape[:2]
+        n, m = arr.shape[:2]
         max_bar = int(n * 0.40)
         if max_bar < min_bar:
             return 0, 0
@@ -1501,6 +1560,7 @@ def _detect_gradient_bars(rgb, *, min_rows: int, min_cols: int) -> tuple[int, in
         ok1, _, _ = row_smooth(arr[n - 1])
         if not ok1:
             return 0, 0
+        col_step = max(1, m // 256)
 
         def walk(rev: bool) -> int:
             s_arr = arr[::-1] if rev else arr
@@ -1512,19 +1572,35 @@ def _detect_gradient_bars(rgb, *, min_rows: int, min_cols: int) -> tuple[int, in
             chunk_size = 16
             while pos < max_bar:
                 end = min(max_bar, pos + chunk_size)
-                chunk = s_arr[pos:end].astype(np.int16)
+                raw_chunk = s_arr[pos:end]
+                chunk = raw_chunk.astype(np.int16)
                 diff_along = np.abs(chunk[:, 1:, :] - chunk[:, :-1, :]).mean(axis=(1, 2))
-                med = np.median(chunk, axis=1)
-                near_med = (
-                    (np.abs(chunk - med[:, None, :]).max(axis=2) <= BAR_TOLERANCE + 2).mean(axis=1)
-                    >= 0.99
-                )
+                sub = raw_chunk[:, ::col_step, :]
+                sub_mid = sub.shape[1] >> 1
+                if sub.shape[1] & 1:
+                    med = np.partition(sub, sub_mid, axis=1)[:, sub_mid, :].astype(np.float64)
+                else:
+                    part = np.partition(sub, (sub_mid - 1, sub_mid), axis=1)
+                    med = 0.5 * (
+                        part[:, sub_mid - 1, :].astype(np.float64)
+                        + part[:, sub_mid, :].astype(np.float64)
+                    )
                 stopped = False
                 for k in range(end - pos):
-                    if not near_med[k] or float(diff_along[k]) > 2.0:
+                    if float(diff_along[k]) > 2.0:
                         stopped = True
                         break
                     cur_med = med[k]
+                    if (
+                        float(
+                            _rgb_near_mask(
+                                raw_chunk[k], cur_med.astype(np.int16), BAR_TOLERANCE + 2
+                            ).mean()
+                        )
+                        < 0.99
+                    ):
+                        stopped = True
+                        break
                     if prev_med is not None and float(np.abs(cur_med - prev_med).max()) > 5.0:
                         stopped = True
                         break
@@ -1554,6 +1630,41 @@ def _detect_gradient_bars(rgb, *, min_rows: int, min_cols: int) -> tuple[int, in
                     )
                     if after_hf >= max(4.0, 2.5 * bar_hf):
                         return run
+            # Advance across JPEG 8x8/16x16 ringing rows right before the sharp
+            # picture boundary so JPEG-compressed story gradients are found cleanly
+            # and cut at the exact picture seam rather than 4-6px short.
+            ring_limit = min(n - 2, run + JPEG_CHROMA_RINGING_LINES + 2)
+            prev_i16 = prev_med.astype(np.int16)
+            for e in range(run, ring_limit):
+                row_e = s_arr[e].astype(np.float32)
+                step_outer = float(
+                    (np.abs(row_e - outer) >= BAR_STEP_CONTRAST).any(axis=1).mean()
+                )
+                step_prev = float(
+                    (np.abs(row_e - s_arr[e - 1].astype(np.float32)) >= BAR_STEP_CONTRAST)
+                    .any(axis=1)
+                    .mean()
+                )
+                if step_outer >= 0.80 and step_prev >= 0.65:
+                    after = s_arr[e : min(n, e + 24)].astype(np.int16)
+                    after_hf = float(
+                        np.abs(after[:, 1:, :] - after[:, :-1, :]).mean(axis=(1, 2)).mean()
+                    )
+                    if after_hf >= max(4.0, 2.5 * bar_hf):
+                        return e
+                # Only keep walking across rows that are still JPEG ringing of the gradient.
+                row_i16 = s_arr[e].astype(np.int16)
+                row_diff = float(np.abs(row_i16[1:] - row_i16[:-1]).mean())
+                if row_diff > 14.0:
+                    break
+                row_med = _fast_median_rgb(s_arr[e, ::col_step])
+                if float(np.abs(row_med - prev_med).max()) > BAR_TOLERANCE + 4:
+                    break
+                if (
+                    float(_rgb_near_mask(s_arr[e], prev_i16, 2 * BAR_TOLERANCE).mean())
+                    < 0.65
+                ):
+                    break
             return 0
 
         t1 = walk(False)
@@ -1819,6 +1930,9 @@ def _human_guard_boxes_pair(rgb):
     return entries, [expanded for _raw, _is_face, expanded in entries]
 
 
+_DEFAULT_HUMAN_GUARD_BOXES_PAIR = _human_guard_boxes_pair
+
+
 def _guarded_bars(bars, boxes, width: int, height: int):
     """Pull each bar back so no ``boxes`` person loses a pixel to the crop."""
     top, bottom, left, right = bars
@@ -2046,6 +2160,16 @@ def _masked_medians(pixels, mask):
     import numpy as np
 
     count = mask.shape[0]
+    if count == 0:
+        return np.zeros((0, 3), dtype=np.float64)
+    total = mask.sum(axis=1)
+    active = np.flatnonzero(total > 0)
+    if active.size == 0:
+        return np.zeros((count, 3), dtype=np.float64)
+    if active.size < count:
+        result = np.zeros((count, 3), dtype=np.float64)
+        result[active] = _masked_medians(pixels[active], mask[active])
+        return result
     bins = count * 3 * 256
     lanes = (
         np.arange(count, dtype=np.int32)[:, None, None] * 3
@@ -2054,12 +2178,11 @@ def _masked_medians(pixels, mask):
     flat = lanes + pixels
     flat[~mask] = bins  # a dump bin for the pixels outside the mask
     histogram = np.bincount(flat.ravel(), minlength=bins + 1)[:bins].reshape(count, 3, 256)
-    cumulative = histogram.cumsum(axis=2)
-    total = mask.sum(axis=1)
-    low = np.maximum((total - 1) // 2, 0)[:, None, None]
-    high = (total // 2)[:, None, None]
-    medians = ((cumulative <= low).sum(axis=2) + (cumulative <= high).sum(axis=2)) / 2.0
-    return np.where(total[:, None] > 0, medians, 0.0)
+    cum_dtype = np.uint16 if mask.shape[1] < 65535 else np.int64
+    cumulative = histogram.cumsum(axis=2, dtype=cum_dtype)
+    low = ((total - 1) // 2).astype(cum_dtype)[:, None, None]
+    high = (total // 2).astype(cum_dtype)[:, None, None]
+    return ((cumulative <= low).sum(axis=2) + (cumulative <= high).sum(axis=2)) * 0.5
 
 
 def _near_segment(pixels, doubled, base, colour):
@@ -2068,16 +2191,19 @@ def _near_segment(pixels, doubled, base, colour):
     it, which anti-aliasing draws anywhere along that segment."""
     import numpy as np
 
-    axis = colour - base
-    doubled_axis = (2 * axis).astype(np.int32)
-    scale = np.maximum((axis * axis).sum(axis=1), 1.0)[:, None]
-    along = np.einsum("rck,rk->rc", doubled, doubled_axis, dtype=np.int64) / 4.0 / scale
-    along = np.clip(along, 0.0, 1.0)
-    worst = None
-    for channel in range(3):  # channel by channel keeps the temporaries small
-        foot = base[:, channel][:, None] + along * axis[:, channel][:, None]
-        distance = np.abs(pixels[:, :, channel] - foot)
-        worst = distance if worst is None else np.maximum(worst, distance)
+    axis = (colour - base).astype(np.float32)
+    doubled_axis = (2.0 * axis).astype(np.int32)
+    dot = (
+        doubled[:, :, 0] * doubled_axis[:, 0:1]
+        + doubled[:, :, 1] * doubled_axis[:, 1:2]
+        + doubled[:, :, 2] * doubled_axis[:, 2:3]
+    )
+    scale = np.maximum((axis * axis).sum(axis=1), np.float32(1.0))[:, None]
+    along = np.clip(dot.astype(np.float32) * (np.float32(0.25) / scale), np.float32(0.0), np.float32(1.0))
+    base_f = base.astype(np.float32)
+    worst = np.abs(pixels[:, :, 0] - (base_f[:, 0:1] + along * axis[:, 0:1]))
+    np.maximum(worst, np.abs(pixels[:, :, 1] - (base_f[:, 1:2] + along * axis[:, 1:2])), out=worst)
+    np.maximum(worst, np.abs(pixels[:, :, 2] - (base_f[:, 2:3] + along * axis[:, 2:3])), out=worst)
     return worst <= CHROME_TOLERANCE
 
 
@@ -2130,11 +2256,25 @@ def _peel_colours(window, medians, far, one_colour):
     return plain
 
 
+def _fast_row_medians(arr):
+    """Exact per-row, per-channel median along axis=1 via np.partition."""
+    import numpy as np
+
+    cols = arr.shape[1]
+    mid = cols >> 1
+    if cols & 1:
+        return np.partition(arr, mid, axis=1)[:, mid, :].astype(np.float64)
+    part = np.partition(arr, (mid - 1, mid), axis=1)
+    return 0.5 * (
+        part[:, mid - 1, :].astype(np.float64) + part[:, mid, :].astype(np.float64)
+    )
+
+
 def _measure_rows(window) -> _Rows:
     import numpy as np
 
     count, columns = window.shape[:2]
-    medians = np.median(window, axis=1)
+    medians = _fast_row_medians(window)
     distance = np.abs(window - medians[:, None, :]).max(axis=2)
     far = distance > CHROME_TOLERANCE
     ink = far.mean(axis=1)
@@ -2147,23 +2287,33 @@ def _measure_rows(window) -> _Rows:
     suspect = np.flatnonzero((ink > 0.35) & ((plain < CHROME_PLAIN) | (ink > 0.55)))
     if suspect.size and columns >= 16:
         margin_w = max(4, min(16, columns // 25))
-        left_med = np.median(window[suspect, :margin_w], axis=1)
-        right_med = np.median(window[suspect, -margin_w:], axis=1)
+        sub_win = window[suspect]
+        left_med = _fast_row_medians(sub_win[:, :margin_w])
+        right_med = _fast_row_medians(sub_win[:, -margin_w:])
         for cand_med in (left_med, right_med):
-            cand_dist = np.abs(window[suspect] - cand_med[:, None, :]).max(axis=2)
+            cand_dist = np.abs(sub_win - cand_med[:, None, :]).max(axis=2)
             cand_far = cand_dist > CHROME_TOLERANCE
             cand_ink = cand_far.mean(axis=1)
-            cand_one = cand_ink <= 1.0 - CHROME_ONE_COLOUR
-            cand_plain = _peel_colours(window[suspect], cand_med, cand_far, cand_one)
-            take = (cand_plain >= CHROME_PLAIN) & (cand_ink < ink[suspect])
+            # Only rows where the margin reduces ink can ever pass ``take``;
+            # skip expensive colour peeling on all busy photo rows where it does not.
+            better = np.flatnonzero(cand_ink < ink[suspect])
+            if better.size == 0:
+                continue
+            b_med = cand_med[better]
+            b_far = cand_far[better]
+            b_ink = cand_ink[better]
+            b_one = b_ink <= 1.0 - CHROME_ONE_COLOUR
+            b_plain = _peel_colours(sub_win[better], b_med, b_far, b_one)
+            take = b_plain >= CHROME_PLAIN
             if take.any():
-                rows_idx = suspect[take]
-                medians[rows_idx] = cand_med[take]
-                distance[rows_idx] = cand_dist[take]
-                far[rows_idx] = cand_far[take]
-                ink[rows_idx] = cand_ink[take]
-                one_colour[rows_idx] = cand_one[take]
-                plain[rows_idx] = cand_plain[take]
+                chosen = better[take]
+                rows_idx = suspect[chosen]
+                medians[rows_idx] = b_med[take]
+                distance[rows_idx] = cand_dist[chosen]
+                far[rows_idx] = b_far[take]
+                ink[rows_idx] = b_ink[take]
+                one_colour[rows_idx] = b_one[take]
+                plain[rows_idx] = b_plain[take]
 
     strong = (distance > CHROME_CONTRAST).mean(axis=1)
     inked = ink >= CHROME_INK_FRACTION
@@ -2548,7 +2698,9 @@ def _is_dots(rows, start: int, end: int, height: int, scale: float) -> bool:
     return int(marked.sum()) == 1 and float(odd[~marked].max()) <= CHROME_DOT_MARK / 2
 
 
-def _strip_end(rows, start: int, height: int, band, busy_min: int) -> int | None:
+def _strip_end(
+    rows, start: int, height: int, band, busy_min: int, *, ensure_measured=None
+) -> int | None:
     """Where the picture begins past a gallery's filmstrip starting at row
     ``start``, or ``None`` when the rows there are no filmstrip.
 
@@ -2601,6 +2753,8 @@ def _strip_end(rows, start: int, height: int, band, busy_min: int) -> int | None
     block = tiled[tiled <= end]
     if block.size < height * 0.02:
         return None
+    if ensure_measured is not None:
+        ensure_measured(start + end + 1)
     if int(rows.busy[start + int(block[0]) : start + end + 1].sum()) < busy_min:
         return None  # icons or a field, not little pictures
     # Past the thumbnails' rounded tops, the band sets the strip apart.
@@ -2885,20 +3039,78 @@ def _edge_chrome(strip, height: int, edge: ChromeEdge, *, center_empty: bool,
     plain = np.flatnonzero(head_rows.one_colour)
     if head_rows.ink[0] > 1.0 - CHROME_EDGE_FLAT and not plain.size:
         return 0  # the picture runs to the edge; anything there is drawn over it
+    raw_window = strip[:window_end]
+    window = raw_window.astype(np.int16)
+    count = len(window)
+    cols = window.shape[1]
+
+    # Grow measured rows lazily in chunks on demand so stretches deep inside a
+    # photo (after the status bar or flat frame ends) are never measured.
     if head_len == window_end:
-        window = head_window
         rows = head_rows
+        measured_to = window_end
+
+        def ensure_measured(stop: int) -> None:
+            return
     else:
-        window = strip[:window_end].astype(np.int16)
-        rows = _measure_rows(window)
+        measured_to = head_len
+        rows = _Rows(
+            medians=np.empty((count, 3), dtype=np.float64),
+            ink=np.empty(count, dtype=np.float64),
+            strong=np.empty(count, dtype=np.float64),
+            one_colour=np.empty(count, dtype=bool),
+            busy=np.empty(count, dtype=bool),
+            glyph=np.empty(count, dtype=bool),
+            faint=np.empty(count, dtype=bool),
+            two_tone=np.empty(count, dtype=bool),
+            runs=np.empty(count, dtype=head_rows.runs.dtype),
+            longest=np.empty(count, dtype=np.float64),
+            span=np.empty((count, 2), dtype=np.float64),
+            coverage=np.empty(count, dtype=np.float64),
+            centre=np.empty(count, dtype=np.float64),
+            sides=np.empty((count, 2), dtype=bool),
+            far=np.empty((count, cols), dtype=bool),
+            pixels=window,
+        )
+
+        def _copy_rows(dst: _Rows, src_rows: _Rows, a: int, b: int) -> None:
+            dst.medians[a:b] = src_rows.medians
+            dst.ink[a:b] = src_rows.ink
+            dst.strong[a:b] = src_rows.strong
+            dst.one_colour[a:b] = src_rows.one_colour
+            dst.busy[a:b] = src_rows.busy
+            dst.glyph[a:b] = src_rows.glyph
+            dst.faint[a:b] = src_rows.faint
+            dst.two_tone[a:b] = src_rows.two_tone
+            dst.runs[a:b] = src_rows.runs
+            dst.longest[a:b] = src_rows.longest
+            dst.span[a:b] = src_rows.span
+            dst.coverage[a:b] = src_rows.coverage
+            dst.centre[a:b] = src_rows.centre
+            dst.sides[a:b] = src_rows.sides
+            dst.far[a:b] = src_rows.far
+
+        _copy_rows(rows, head_rows, 0, head_len)
+
+        def ensure_measured(stop: int) -> None:
+            nonlocal measured_to
+            target = min(count, stop)
+            if target <= measured_to:
+                return
+            # Align up in small chunks to amortize numpy dispatch while keeping
+            # wasted photo rows tiny.
+            chunk_end = min(count, max(target, measured_to + 64))
+            chunk = _measure_rows(window[measured_to:chunk_end])
+            _copy_rows(rows, chunk, measured_to, chunk_end)
+            measured_to = chunk_end
     band_min = max(3, int(height * 0.003))
     busy_min = max(3, int(height * CHROME_BUSY_ROWS))
     cluster_rows = int(height * edge.cluster_max)
     scale = width / window.shape[1]
-    count = len(window)
 
     def steps(row: int) -> bool:
         """The background jumps at ``row`` rather than drifting past the tolerance."""
+        ensure_measured(row + 2)
         before = rows.medians[max(row - 2, 0)]
         after = rows.medians[min(row + 1, count - 1)]
         return float(np.abs(after - before).max()) > CHROME_TOLERANCE
@@ -2917,31 +3129,62 @@ def _edge_chrome(strip, height: int, edge: ChromeEdge, *, center_empty: bool,
     ended = False
     while picture is None and not ended:
         ended = True
-        held = (np.abs(window[position:] - band).max(axis=2) > CHROME_TOLERANCE).mean(axis=1)
+        if raw_window.dtype == np.uint8 and (band == np.floor(band)).all():
+            held = (~_rgb_near_mask(raw_window[position:], band.astype(np.int16), CHROME_TOLERANCE)).mean(axis=1)
+        else:
+            held = (np.abs(window[position:] - band).max(axis=2) > CHROME_TOLERANCE).mean(axis=1)
         held = held >= CHROME_INK_FRACTION
         for start, end in _stretches(held, gap):
             start += position
             end += position
             if start > limit:
                 break
-            look = slice(start, min(end, start + lookahead))
-            other = rows.one_colour[start:end] & (
-                np.abs(rows.medians[start:end] - band).max(axis=1) > CHROME_TOLERANCE
+            look_stop = min(end, start + lookahead)
+            look = slice(start, look_stop)
+            # Probe only a small prefix first when a stretch spans deep into the
+            # photo; if the picture's busy rows already appear cleanly inside the
+            # prefix, we never need to measure hundreds of trailing photo rows.
+            prefix_stop = min(
+                look_stop, start + max(64, gap + band_min + busy_min + 16)
             )
-            # A gradient drifting past the tolerance is no change of background.
-            jump = bool(other.any()) and steps(start + int(np.argmax(other)))
-            if clusters and jump:
-                separators.append(start + int(np.argmax(other)))
-            # A band of another colour may begin behind a row or two of
-            # compression ringing or stray pixels.
+            ensure_measured(prefix_stop + 2)
+            # Determine if a plain band of another colour leads this stretch.
+            other_pre = rows.one_colour[start:prefix_stop] & (
+                np.abs(rows.medians[start:prefix_stop] - band).max(axis=1) > CHROME_TOLERANCE
+            )
             offset = 0
-            while offset < min(gap, len(other) - 1) and not other[offset] and (
+            while offset < min(gap, len(other_pre) - 1) and not other_pre[offset] and (
                 rows.faint[start + offset] or rows.one_colour[start + offset]
             ):
                 offset += 1
-            lead = len(other) - offset if other[offset:].all() else int(np.argmin(other[offset:]))
+            if other_pre[offset:].all() and prefix_stop < end:
+                # The new-colour band continues past the prefix; measure full stretch.
+                ensure_measured(max(end, look_stop) + 2)
+                other = rows.one_colour[start:end] & (
+                    np.abs(rows.medians[start:end] - band).max(axis=1) > CHROME_TOLERANCE
+                )
+                lead = len(other) - offset if other[offset:].all() else int(np.argmin(other[offset:]))
+            else:
+                lead = (
+                    len(other_pre) - offset
+                    if other_pre[offset:].all()
+                    else int(np.argmin(other_pre[offset:]))
+                )
+                other = other_pre
             if lead >= band_min:
                 change = start + offset
+                if int(rows.busy[start:prefix_stop].sum()) >= busy_min:
+                    picture = change  # the picture's own flat top
+                    flat_top = True
+                    break
+                ensure_measured(look_stop + 2)
+                other = rows.one_colour[start : max(end, look_stop)] & (
+                    np.abs(rows.medians[start : max(end, look_stop)] - band).max(axis=1)
+                    > CHROME_TOLERANCE
+                ) if measured_to >= end else other_pre
+                jump = bool(other.any()) and steps(start + int(np.argmax(other)))
+                if clusters and jump:
+                    separators.append(start + int(np.argmax(other)))
                 if rows.busy[look].sum() >= busy_min:
                     picture = change  # the picture's own flat top
                     flat_top = True
@@ -2956,13 +3199,39 @@ def _edge_chrome(strip, height: int, edge: ChromeEdge, *, center_empty: bool,
                 # Else a plain band — a desktop, an empty page — or a
                 # gradient ends the stack.
                 break
-            busy = int(rows.busy[look].sum())
-            two_tone = int(rows.two_tone[look].sum())
+            # Fast-path: busy photo begins right inside prefix. For CHROME_BOTTOM
+            # (edge.strip=True), _strip_end scans raw pixels first and only requests
+            # more measured rows if thumbnail tiles are actually present.
+            busy_pre = int(rows.busy[start:prefix_stop].sum())
+            if busy_pre >= busy_min:
+                if clusters and bool(other_pre.any()):
+                    first_other = start + int(np.argmax(other_pre))
+                    if steps(first_other):
+                        separators.append(first_other)
+                busy = busy_pre
+                two_tone = int(rows.two_tone[start:prefix_stop].sum())
+                anchor_stop = prefix_stop
+            else:
+                ensure_measured(look_stop + 2)
+                if end > look_stop and int(rows.busy[look].sum()) < busy_min and int(rows.two_tone[look].sum()) <= cluster_rows:
+                    ensure_measured(end + 2)
+                other = rows.one_colour[start : min(end, measured_to)] & (
+                    np.abs(rows.medians[start : min(end, measured_to)] - band).max(axis=1)
+                    > CHROME_TOLERANCE
+                )
+                jump = bool(other.any()) and steps(start + int(np.argmax(other)))
+                if clusters and jump:
+                    separators.append(start + int(np.argmax(other)))
+                busy = int(rows.busy[look].sum())
+                two_tone = int(rows.two_tone[look].sum())
+                anchor_stop = look_stop
             if edge.strip and busy >= busy_min and (clusters or start <= height * edge.first_ink_max):
                 # A gallery's filmstrip of the photos around this one is
                 # interface, however busy its thumbnails; the picture
                 # begins past it.
-                beyond = _strip_end(rows, start, height, band, busy_min)
+                beyond = _strip_end(
+                    rows, start, height, band, busy_min, ensure_measured=ensure_measured
+                )
                 if beyond is not None:
                     clusters.append(_Cluster(
                         start, beyond, content=False, words=False, text=False, line=False,
@@ -2977,7 +3246,7 @@ def _edge_chrome(strip, height: int, edge: ChromeEdge, *, center_empty: bool,
                 # of compression ringing to the band; glyphs touching the
                 # texture are the picture's own outline (a bottle's neck).
                 anchor = rows.busy if busy >= busy_min else rows.two_tone
-                solid = start + int(np.argmax(anchor[start:end]))
+                solid = start + int(np.argmax(anchor[start:anchor_stop]))
                 while solid > start and held[solid - 1 - position] and not rows.faint[solid - 1]:
                     solid -= 1
                 skip = 0
@@ -3005,6 +3274,7 @@ def _edge_chrome(strip, height: int, edge: ChromeEdge, *, center_empty: bool,
                             tight = caption
                             clusters.append(tight)
                 break
+            ensure_measured(end + 2)
             if not clusters:
                 inked = rows.glyph[start:end] | rows.two_tone[start:end]
                 if not inked.any():
@@ -3138,7 +3408,62 @@ def _chrome_strip(rgb_image, width: int, height: int):
     return np.asarray(rgb_image)
 
 
-def detect_screenshot_chrome(image, *, certain: bool = True) -> tuple[int, int, int, int]:
+def _chrome_edge_result(
+    rgb_image,
+    width: int,
+    height: int,
+    edge: ChromeEdge,
+    *,
+    reverse: bool,
+    center_empty: bool,
+    certain: bool,
+    require_picture: bool = False,
+) -> int:
+    """Measure one edge without resizing the middle of the image.
+
+    Because horizontal resampling keeps row count unchanged, cropping just the
+    edge's head rows first (and then its window) yields identical pixels to
+    resizing the whole image while skipping >95% of resize work on clean photos.
+    """
+    import numpy as np
+
+    limit = min(height - 2, int(height * edge.max_fraction))
+    if limit < 4:
+        return 0
+    lookahead = int(height * CHROME_LOOKAHEAD)
+    gap = max(2, int(height * 0.004))
+    window_end = min(height, limit + lookahead + 2)
+    head_len = min(window_end, gap + 1)
+
+    def crop_strip(rows_n: int):
+        box = (0, height - rows_n, width, height) if reverse else (0, 0, width, rows_n)
+        sub = rgb_image.crop(box)
+        arr = _chrome_strip(sub, width, rows_n)
+        return arr[::-1] if reverse else arr
+
+    if head_len < window_end and width > CHROME_SAMPLE_COLUMNS:
+        head_arr = crop_strip(head_len)
+        head_rows = _measure_rows(head_arr.astype(np.int16))
+        if head_rows.ink[0] > 1.0 - CHROME_EDGE_FLAT and not np.flatnonzero(head_rows.one_colour).size:
+            return 0
+    strip = crop_strip(window_end)
+    return _edge_chrome(
+        strip,
+        height,
+        edge,
+        center_empty=center_empty,
+        certain=certain,
+        width=width,
+        require_picture=require_picture,
+    )
+
+
+def detect_screenshot_chrome(
+    image,
+    *,
+    certain: bool = True,
+    edges: tuple[str, ...] | None = None,
+) -> tuple[int, int, int, int]:
     """Rows/columns of interface bar ``(top, bottom, left, right)`` on an upright screenshot.
 
     ``certain`` says the image is known to be a screenshot, by name or
@@ -3153,32 +3478,53 @@ def detect_screenshot_chrome(image, *, certain: bool = True) -> tuple[int, int, 
     width, height = flat_rgb.size
     if height < 64 or width < 64:
         return 0, 0, 0, 0
-    sample = _chrome_strip(flat_rgb, width, height)
     portrait = height >= width * 1.3
-    top = _edge_chrome(
-        sample, height, CHROME_TOP, center_empty=portrait, certain=certain, width=width
+    want = set(edges) if edges is not None else None
+    top = (
+        _chrome_edge_result(
+            flat_rgb, width, height, CHROME_TOP,
+            reverse=False, center_empty=portrait, certain=certain,
+        )
+        if (want is None or "top" in want)
+        else 0
     )
-    bottom = _edge_chrome(
-        sample[::-1], height, CHROME_BOTTOM, center_empty=False, certain=certain, width=width
+    bottom = (
+        _chrome_edge_result(
+            flat_rgb, width, height, CHROME_BOTTOM,
+            reverse=True, center_empty=False, certain=certain,
+        )
+        if (want is None or "bottom" in want)
+        else 0
     )
-    if portrait:
-        top, bottom = extend_phone_chrome(flat_rgb, top, bottom, certain=certain)
+    if portrait and (want is None or "top" in want or "bottom" in want):
+        ext_top, ext_bottom = extend_phone_chrome(flat_rgb, top, bottom, certain=certain)
+        if want is None or "top" in want:
+            top = ext_top
+        if want is None or "bottom" in want:
+            bottom = ext_bottom
     if height - top - bottom < height * MIN_CONTENT_FRACTION:
         top = bottom = 0
 
     left = right = 0
     inner_h = height - top - bottom
-    if width > height and inner_h >= 64:
+    if width > height and inner_h >= 64 and (want is None or "left" in want or "right" in want):
         inner_img = flat_rgb.crop((0, top, width, height - bottom))
         side_img = inner_img.transpose(Image.Transpose.TRANSPOSE)
-        side_sample = _chrome_strip(side_img, inner_h, width)
-        left = _edge_chrome(
-            side_sample, width, CHROME_SIDE, center_empty=False, certain=certain,
-            width=inner_h, require_picture=True,
+        left = (
+            _chrome_edge_result(
+                side_img, inner_h, width, CHROME_SIDE,
+                reverse=False, center_empty=False, certain=certain, require_picture=True,
+            )
+            if (want is None or "left" in want)
+            else 0
         )
-        right = _edge_chrome(
-            side_sample[::-1], width, CHROME_SIDE, center_empty=False, certain=certain,
-            width=inner_h, require_picture=True,
+        right = (
+            _chrome_edge_result(
+                side_img, inner_h, width, CHROME_SIDE,
+                reverse=True, center_empty=False, certain=certain, require_picture=True,
+            )
+            if (want is None or "right" in want)
+            else 0
         )
         if width - left - right < width * MIN_CONTENT_FRACTION:
             left = right = 0
@@ -3321,7 +3667,7 @@ def _boxes_for(
         rgb_full = np.asarray(_flattened(upright))
         if not any(chrome_4) and not _has_candidate_edge(rgb_full):
             return {name: None for name in CROP_LEVELS}
-        luma_full = _luma(upright)
+        luma_full = _rgb_to_luma(rgb_full)
 
     def measure_inside(c_tuple):
         ct, cb, cl, cr = c_tuple
@@ -3341,7 +3687,21 @@ def _boxes_for(
     if not any(chrome_4) and levels["aggressive"] is None:
         return {name: None for name in CROP_LEVELS}
 
-    guard_data = _human_guard_boxes_pair(rgb_full) if _human_guard_available() else None
+    # Pure strict black bars (no chrome, no colour/gradient bar, and no loose
+    # extension beyond strict_black) sit at the proven floor, so the human guard
+    # cannot alter any level's box. Skip YuNet + YOLOX inference when unpatched.
+    strict_only = (
+        not any(chrome_4)
+        and details["flat_colour"] is None
+        and details["strict_black"] is not None
+        and levels["aggressive"] == details["strict_black"]
+        and _human_guard_boxes is _DEFAULT_HUMAN_GUARD_BOXES
+        and _human_guard_boxes_pair is _DEFAULT_HUMAN_GUARD_BOXES_PAIR
+    )
+    if strict_only:
+        guard_data = ([], [])
+    else:
+        guard_data = _human_guard_boxes_pair(rgb_full) if _human_guard_available() else None
     if guard_data is None:
         # Guard unavailable: fall back to strict passes only (no loose/gradient bars).
         ct, cb, cl, cr = chrome_4
@@ -3537,7 +3897,7 @@ def detect_crop_levels(
         rgb_s = np.asarray(_flattened(screened))
         if not _has_candidate_edge(rgb_s):
             return {name: None for name in CROP_LEVELS}
-        luma_s = _luma(screened)
+        luma_s = _rgb_to_luma(rgb_s)
     screen = _level_bars(
         luma_s,
         speck=speck,
@@ -3551,8 +3911,12 @@ def detect_crop_levels(
         raise InterruptedError("scan cancelled")
     # The quick pass found bars; measure them accurately at full resolution.
     with Image.open(path) as source:
-        upright = ImageOps.exif_transpose(source)
-        upright.load()
+        if orient in (2, 3, 4, 5, 6, 7, 8):
+            upright = ImageOps.exif_transpose(source)
+            upright.load()
+        else:
+            source.load()
+            upright = source.copy()
     boxes = _boxes_for(upright, speck=speck, evidence=evidence)
     if screen["balanced"] is None:
         boxes["balanced"] = None
@@ -3879,17 +4243,31 @@ def _decode_video_sample_frames(
     height: int,
     *,
     cancelled: Callable[[], bool] | None = None,
+    native_out: list | None = None,
+    max_side: int | None = SCREEN_MAX_SIDE,
 ) -> list:
-    """Decode all sampled frames at screened RGB size in a single ffmpeg process."""
+    """Decode all sampled frames at screened RGB size in one pass.
+
+    When ``native_out`` is a list and OpenCV decodes frames whose native size
+    exceeds the screened size (up to 1080p), the native-resolution RGB frames
+    are appended so candidate bars can refine to exact native pixels without a
+    second decode.
+    """
     from .similar_video import _hwaccel_args
 
     longest = max(width, height)
-    if longest > SCREEN_MAX_SIDE:
-        scale_f = SCREEN_MAX_SIDE / longest
+    if max_side is not None and longest > max_side:
+        scale_f = max_side / longest
         sw = max(8, round(width * scale_f))
         sh = max(8, round(height * scale_f))
     else:
         sw, sh = width, height
+
+    keep_native = (
+        native_out is not None
+        and (sw, sh) != (width, height)
+        and width * height <= 1920 * 1080
+    )
 
     if (
         _run_cancellable_command is _ORIGINAL_RUN_CANCELLABLE_COMMAND
@@ -3909,16 +4287,27 @@ def _decode_video_sample_frames(
                     cap_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
                     cap_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
                     if fps > 0.1 and fc >= 1 and (cap_w, cap_h) == (width, height):
-                        def _to_rgb(bgr):
+                        def _to_rgb_pair(bgr):
+                            if keep_native:
+                                native_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                                small = cv2.resize(native_rgb, (sw, sh), interpolation=cv2.INTER_AREA)
+                                return small, native_rgb
                             if (bgr.shape[1], bgr.shape[0]) != (sw, sh):
                                 bgr = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
-                            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), None
 
                         targets = [min(max(0, math.ceil(t * fps - 1e-6)), fc - 1) for t in timestamps]
-                        if fc <= 600 and width * height <= 1280 * 720 and max(targets) <= 600:
+                        max_t = max(targets)
+                        # Single-pass sequential grab beats repeated H.264 seeks
+                        # for short clips even at 1080p/4K and avoids seeking past
+                        # the final frame's PTS on low-fps videos.
+                        if fc <= 600 and max_t <= 600 and (
+                            (width * height <= 1280 * 720)
+                            or (max_t * width * height <= 260_000_000)
+                        ):
                             tset = set(targets)
-                            max_t = max(targets)
                             grabbed = {}
+                            grabbed_nat = {}
                             idx = 0
                             while idx <= max_t:
                                 if cancelled and (idx & 31) == 0 and cancelled():
@@ -3930,22 +4319,38 @@ def _decode_video_sample_frames(
                                     if not ok or bgr is None:
                                         grabbed = {}
                                         break
-                                    grabbed[idx] = _to_rgb(bgr)
+                                    sm, nat = _to_rgb_pair(bgr)
+                                    grabbed[idx] = sm
+                                    if keep_native:
+                                        grabbed_nat[idx] = nat
                                 idx += 1
                             if len(grabbed) == len(tset):
+                                if keep_native:
+                                    native_out.extend(grabbed_nat[t] for t in targets)
                                 return [grabbed[t] for t in targets]
                         else:
                             out_frames = []
+                            out_native = []
                             for t in timestamps:
                                 if cancelled and cancelled():
                                     raise InterruptedError("scan cancelled")
                                 cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
                                 ok, bgr = cap.read()
+                                if (not ok or bgr is None) and fc >= 1:
+                                    # Low-fps clips can have their last PTS slightly
+                                    # before 0.92 * duration; clamp to the last frame.
+                                    cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, fc - 1))
+                                    ok, bgr = cap.read()
                                 if not ok or bgr is None:
                                     out_frames = []
                                     break
-                                out_frames.append(_to_rgb(bgr))
+                                sm, nat = _to_rgb_pair(bgr)
+                                out_frames.append(sm)
+                                if keep_native:
+                                    out_native.append(nat)
                             if len(out_frames) == len(timestamps):
+                                if keep_native:
+                                    native_out.extend(out_native)
                                 return out_frames
             except InterruptedError:
                 raise
@@ -4029,7 +4434,7 @@ def _black_frame(luma) -> bool:
     )
 
 
-def _blurred_seam_axis(lumas, *, axis: int) -> tuple[int, int] | None:
+def _blurred_seam_axis(lumas, *, axis: int, precomputed_laps=None) -> tuple[int, int] | None:
     """Detect stationary bilateral blurred/mirrored bars along one axis.
 
     ``axis=1`` checks left/right pillarbox seams; ``axis=0`` checks top/bottom
@@ -4050,19 +4455,26 @@ def _blurred_seam_axis(lumas, *, axis: int) -> tuple[int, int] | None:
         return None
 
     laps = []
-    diffs = []
-    for frame in lumas:
-        g = frame.astype(np.int16)
-        if axis == 0:
-            g = g.T
-        c = g[1:-1, 1:-1]
-        lap = np.abs(4 * c - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:])
-        prof = np.zeros(dim, dtype=np.float32)
-        prof[1:-1] = lap.mean(axis=0)
-        prof[0] = prof[1]
-        prof[-1] = prof[-2]
-        laps.append((lap, prof))
-        diffs.append(np.abs(g[:, 1:] - g[:, :-1]))
+    if precomputed_laps is not None:
+        for base_lap in precomputed_laps:
+            lap = base_lap if axis == 1 else base_lap.T
+            prof = np.zeros(dim, dtype=np.float32)
+            prof[1:-1] = lap.mean(axis=0)
+            prof[0] = prof[1]
+            prof[-1] = prof[-2]
+            laps.append((lap, prof))
+    else:
+        for frame in lumas:
+            g = frame.astype(np.int16)
+            if axis == 0:
+                g = g.T
+            c = g[1:-1, 1:-1]
+            lap = np.abs(4 * c - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:])
+            prof = np.zeros(dim, dtype=np.float32)
+            prof[1:-1] = lap.mean(axis=0)
+            prof[0] = prof[1]
+            prof[-1] = prof[-2]
+            laps.append((lap, prof))
 
     med_prof = np.median(np.stack([p for _, p in laps], axis=0), axis=0)
     c0, c1 = int(dim * 0.35), int(dim * 0.65)
@@ -4098,16 +4510,20 @@ def _blurred_seam_axis(lumas, *, axis: int) -> tuple[int, int] | None:
     if abs(left - right) > max(24, int(dim * 0.12)):
         return None
 
-    # Snap precisely to the strongest seam gradient step within ±5px of threshold crossing.
-    med_step = np.median(np.stack([np.median(d, axis=0) for d in diffs], axis=0), axis=0)
-
+    # Snap precisely to the strongest seam gradient step within ±5px of threshold crossing,
+    # computing differences only inside the tiny seam window rather than the whole frame.
     def refine_seam(est: int, from_left: bool) -> int:
         pos = est if from_left else (dim - est)
         lo = max(3, pos - 5)
         hi = min(dim - 4, pos + 5)
         if lo >= hi:
             return est
-        window = med_step[lo:hi]
+        per_frame = []
+        for frame in lumas:
+            sl = frame[:, lo : hi + 1] if axis == 1 else frame[lo : hi + 1, :].T
+            g_win = sl.astype(np.int16)
+            per_frame.append(np.median(np.abs(g_win[:, 1:] - g_win[:, :-1]), axis=0))
+        window = np.median(np.stack(per_frame, axis=0), axis=0)
         best = int(np.argmax(window))
         if window[best] >= 5.0:
             col = lo + best + (1 if from_left else 0)
@@ -4174,16 +4590,29 @@ def _blurred_seam_axis(lumas, *, axis: int) -> tuple[int, int] | None:
 
 def _detect_blurred_video_bars(lumas) -> tuple[int, int, int, int] | None:
     """Detect stationary bilateral blurred/mirrored pillarbox or letterbox video bars."""
+    import numpy as np
+
     pictured = [frame for frame in lumas if not _black_frame(frame)]
     if len(pictured) < VIDEO_MIN_USABLE_FRAMES:
         return None
     shapes = {frame.shape for frame in pictured}
     if len(shapes) != 1:
         return None
-    lr = _blurred_seam_axis(pictured, axis=1)
+    h, w = pictured[0].shape
+    if h < 48 or w < 48:
+        return None
+    # The 5-point Laplacian is symmetric under transpose; compute it once per frame.
+    base_laps = []
+    for frame in pictured:
+        g = frame.astype(np.int16)
+        c = g[1:-1, 1:-1]
+        base_laps.append(
+            np.abs(4 * c - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:])
+        )
+    lr = _blurred_seam_axis(pictured, axis=1, precomputed_laps=base_laps)
     if lr is not None:
         return (0, 0, lr[0], lr[1])
-    tb = _blurred_seam_axis(pictured, axis=0)
+    tb = _blurred_seam_axis(pictured, axis=0, precomputed_laps=base_laps)
     if tb is not None:
         return (tb[0], tb[1], 0, 0)
     return None
@@ -4214,8 +4643,21 @@ def _detect_static_video_ui_bars(rgbs, lumas) -> tuple[int, int, int, int] | Non
     shapes = {rgbs[i].shape for i in usable_indices}
     if len(shapes) != 1:
         return None
-    stack = np.stack([rgbs[i] for i in usable_indices], axis=0).astype(np.float32)
-    _, height, _width, _ = stack.shape
+    usable = [rgbs[i] for i in usable_indices]
+    height = usable[0].shape[0]
+    min_rows = max(MIN_BORDER_PIXELS, int(height * CHROME_MIN_FRACTION))
+    # Quick outer-row check rejects ordinary non-screen-recording videos before
+    # allocating a multi-frame float32 stack across the whole resolution.
+    peek = min(height, max(4, min_rows))
+    top_peek = np.std(np.stack([f[:peek] for f in usable], axis=0).astype(np.float32), axis=0).max(axis=2)
+    bot_peek = np.std(np.stack([f[height - peek :] for f in usable], axis=0).astype(np.float32), axis=0).max(axis=2)
+    if (
+        float((top_peek <= 2.5).mean(axis=1)[:2].max()) < 0.78
+        and float((bot_peek <= 2.5).mean(axis=1)[-2:].max()) < 0.78
+    ):
+        return None
+
+    stack = np.stack(usable, axis=0).astype(np.float32)
     temp_std = np.std(stack, axis=0).max(axis=2)
     row_static = (temp_std <= 2.5).mean(axis=1)
 
@@ -4237,7 +4679,6 @@ def _detect_static_video_ui_bars(rgbs, lumas) -> tuple[int, int, int, int] | Non
 
     static_top = walk_static(row_static)
     static_bottom = walk_static(row_static[::-1])
-    min_rows = max(MIN_BORDER_PIXELS, int(height * CHROME_MIN_FRACTION))
     if static_top < min_rows and static_bottom < min_rows:
         return None
     if static_top + static_bottom > height * 0.45:
@@ -4247,7 +4688,14 @@ def _detect_static_video_ui_bars(rgbs, lumas) -> tuple[int, int, int, int] | Non
         return None
 
     med_rgb = np.median(stack, axis=0).astype(np.uint8)
-    chrome = detect_screenshot_chrome(Image.fromarray(med_rgb), certain=True)
+    check_edges = tuple(
+        edge
+        for edge, active in (("top", static_top >= min_rows), ("bottom", static_bottom >= min_rows))
+        if active
+    )
+    chrome = detect_screenshot_chrome(
+        Image.fromarray(med_rgb), certain=True, edges=check_edges
+    )
     c_top, c_bottom = chrome[0], chrome[1]
     keep_top = (
         min(c_top, static_top + 2)
@@ -4443,9 +4891,6 @@ def detect_video_crop_levels(
     and temporal-constancy static UI bars behind a lazy Human Guard, and
     keeps every level monotonically ordered with structured provenance.
     """
-    import numpy as np
-    from PIL import Image
-
     empty = {name: None for name in CROP_LEVELS}
     if cancelled and cancelled():
         raise InterruptedError("scan cancelled")
@@ -4491,12 +4936,13 @@ def detect_video_crop_levels(
         or _video_frame_rgb is not _DEFAULT_VIDEO_FRAME_RGB
     )
     batched_rgbs: list | None = None
+    native_rgbs: list = []
     if not custom_video_frames:
         batched_rgbs = _decode_video_sample_frames(
-            path, timestamps, width, height, cancelled=cancelled
+            path, timestamps, width, height, cancelled=cancelled, native_out=native_rgbs
         )
         frames = [
-            np.asarray(Image.fromarray(rgb).convert("L")) if rgb is not None else None
+            _rgb_to_luma(rgb) if rgb is not None else None
             for rgb in batched_rgbs
         ]
     else:
@@ -4583,10 +5029,80 @@ def detect_video_crop_levels(
     native_flat_colour = to_native(details["flat_colour"])
     native_loose_colour = to_native(details["loose_colour"])
 
+    # Refine downscaled bar boundaries (1080p/4K) at native resolution so
+    # letterbox/pillarbox/colour seams land on exact native pixels instead of
+    # +/-2-6px screening quantization.
+    if (
+        batched_rgbs is not None
+        and (fw != width or fh != height)
+        and any(
+            x is not None and any(x)
+            for x in (details["strict_black"], details["flat_colour"], details["loose_colour"], level_bars["aggressive"])
+        )
+        and blurred is None
+        and static_ui is None
+    ):
+        if len(native_rgbs) != len(timestamps):
+            native_rgbs = _decode_video_sample_frames(
+                path, timestamps, width, height, cancelled=cancelled, max_side=None
+            )
+        if (
+            len(native_rgbs) == len(timestamps)
+            and any(f is not None and f.shape[:2] == (height, width) for f in native_rgbs)
+        ):
+            nat_lumas = [
+                _rgb_to_luma(rgb) if (rgb is not None and rgb.shape[:2] == (height, width)) else None
+                for rgb in native_rgbs
+            ]
+            has_colour = (
+                details["flat_colour"] is not None or details["loose_colour"] is not None
+            )
+            has_loose = (
+                level_bars["balanced"] != details["strict_black"]
+                or level_bars["aggressive"] != details["strict_black"]
+            )
+            refined_bars, refined_details = _frame_level_bars(
+                nat_lumas,
+                loose_allowed=(loose_allowed and (has_loose or has_colour)),
+                rgbs=(native_rgbs if has_colour else None),
+                return_details=True,
+            )
+            tol_y = max(4, math.ceil(scale_y * 3))
+            tol_x = max(4, math.ceil(scale_x * 3))
+            edge_tols = (tol_y, tol_y, tol_x, tol_x)
+            for name in CROP_LEVELS:
+                est = native_levels[name]
+                ref = refined_bars[name]
+                if est is not None and ref is not None:
+                    snapped = tuple(
+                        ref[i] if (est[i] > 0 and ref[i] > 0 and abs(ref[i] - est[i]) <= edge_tols[i]) else est[i]
+                        for i in range(4)
+                    )
+                    if (
+                        height - snapped[0] - snapped[1] >= height * MIN_CONTENT_FRACTION
+                        and width - snapped[2] - snapped[3] >= width * MIN_CONTENT_FRACTION
+                    ):
+                        native_levels[name] = snapped
+            if native_levels["conservative"] is not None:
+                native_levels["balanced"] = _merge_bars_monotone(
+                    native_levels["conservative"], native_levels["balanced"], width, height
+                )
+            if native_levels["balanced"] is not None:
+                native_levels["aggressive"] = _merge_bars_monotone(
+                    native_levels["balanced"], native_levels["aggressive"], width, height
+                )
+            if refined_details["strict_black"] is not None:
+                native_strict = refined_details["strict_black"]
+            if refined_details["flat_colour"] is not None:
+                native_flat_colour = refined_details["flat_colour"]
+            if refined_details["loose_colour"] is not None:
+                native_loose_colour = refined_details["loose_colour"]
+
     unguarded_levels = dict(native_levels)
     boxes: list[tuple[float, float, float, float]] = []
     if loose_allowed:
         guard_failed = False
+        running_agg = native_levels["aggressive"]
         for idx, (stamp, frame) in enumerate(zip(timestamps, frames)):
             if cancelled and cancelled():
                 raise InterruptedError("scan cancelled")
@@ -4603,6 +5119,11 @@ def detect_video_crop_levels(
                 guard_failed = True
             else:
                 boxes.extend(found)
+                if found and running_agg is not None:
+                    running_agg = _guarded_bars(running_agg, found, width, height)
+                    if not any(running_agg):
+                        # Every edge of every level is already pulled back to 0.
+                        return empty
         if guard_failed:
             # Strict fallback honors people from frames whose guard succeeded; drop
             # loose/blurred/UI/colour suggestions that lacked complete guard coverage.
@@ -4623,17 +5144,29 @@ def detect_video_crop_levels(
             if native_levels["aggressive"] is None:
                 return empty
 
-    direction = -1 if boxes else 1
-
     def finish(level_name: str, bars) -> CropBox | None:
         if bars is None:
             return None
         top, bottom, left, right = bars
         right, bottom = width - right, height - bottom
-        left_e = left + direction * (left % 2)
-        top_e = top + direction * (top % 2)
-        right_e = right - direction * (right % 2)
-        bottom_e = bottom - direction * (bottom % 2)
+        # Round odd edges inward to remove 1px slivers unless doing so would
+        # step into a detected person's guard box on that edge.
+        left_dir = -1 if (boxes and any(int(x0 * width) < left + 1 for x0, _, _, _ in boxes)) else 1
+        top_dir = -1 if (boxes and any(int(y0 * height) < top + 1 for _, y0, _, _ in boxes)) else 1
+        right_dir = (
+            -1
+            if (boxes and any(int(x1 * width + 0.999) > right - 1 for _, _, x1, _ in boxes))
+            else 1
+        )
+        bottom_dir = (
+            -1
+            if (boxes and any(int(y1 * height + 0.999) > bottom - 1 for _, _, _, y1 in boxes))
+            else 1
+        )
+        left_e = left + left_dir * (left % 2)
+        top_e = top + top_dir * (top % 2)
+        right_e = right - right_dir * (right % 2)
+        bottom_e = bottom - bottom_dir * (bottom % 2)
         if not (left_e or top_e or (width - right_e) or (height - bottom_e)):
             return None
         ui = native_static_ui if level_name != "conservative" else None
