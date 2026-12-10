@@ -28,8 +28,9 @@ document.addEventListener("keydown", async (e) => {
   const undoShortcut = (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey
     && e.key.toLowerCase() === "z" && !typing;
 
-  if ($("macActionResult")?.hidden === false && !modalOpen) {
-    if (undoShortcut && triggerActionButton("macActionUndo")) e.preventDefault();
+  if (undoShortcut && $("macActionResult")?.hidden === false && !modalOpen
+    && triggerActionButton("macActionUndo")) {
+    e.preventDefault();
     return;
   }
 

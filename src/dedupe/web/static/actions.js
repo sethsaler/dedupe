@@ -2,8 +2,9 @@
 
 import { api } from "./api.js";
 import * as boardModule from "./board.js";
+import { flushPendingExactSelections } from "./exact.js";
 import { applyResultControls, loadGroups, selectionFiltersActive, updateGroupListItem } from "./groups.js";
-import { renderMembers, restartMemberList, selectGroup } from "./members.js";
+import { flushPendingListSelections, renderMembers, restartMemberList, selectGroup } from "./members.js";
 import { confirmModal } from "./modal.js";
 import { currentGroup, isIndependentReview, isPagedIndependentReview, markGroupTouched } from "./model.js";
 import { scheduleRender } from "./render.js";
@@ -12,6 +13,7 @@ import { refreshStatus } from "./status.js";
 import { $, basename, escapeHtml, formatBytes, toast } from "./util.js";
 
 const SCOPE_KINDS = {
+  duplicates: ["exact", "similar"],
   exact: ["exact"],
   similar: ["similar"],
   review_suggestions: ["low_resolution", "random_review"],
@@ -33,7 +35,7 @@ function effectiveSelection(scope) {
   const protectedPaths = new Set();
   for (const g of source) {
     for (const member of g.members || []) if (member.protected) protectedPaths.add(member.path);
-    if (!isIndependentReview(g)) continue;
+    if (!isIndependentReview(g) || g.kind === "crop") continue;
     const selectedPaths = new Set(g.selected_for_removal || []);
     for (const path of g.reviewed_paths || []) {
       if (!selectedPaths.has(path)) protectedPaths.add(path);
@@ -58,7 +60,8 @@ function effectiveSelection(scope) {
     if (!kinds.includes(g.kind)) continue;
     if (isIndependentReview(g) || !(g.members || []).length) continue;
     if (g.members.every((m) => selected.has(m.path))) {
-      selected.delete(g.suggested_keep || g.members[0].path);
+      const keeper = g.members.find((m) => m.path === g.suggested_keep) || g.members[0];
+      selected.delete(keeper.path);
     }
   }
   return [...selected.values()];
@@ -141,10 +144,16 @@ function updateSelectionSummary() {
     ? `Trash every exact duplicate, keeping one copy per group (${exactGroups} group${exactGroups === 1 ? "" : "s"})`
     : "No exact duplicate groups";
   if (document.body.classList.contains("mac-app")) {
+    const marked = effectiveSelection("duplicates");
+    const exactPaths = new Set(exact.map((member) => member.path));
+    const markedExact = marked.filter((member) => exactPaths.has(member.path)).length;
     window.dispatchEvent(new CustomEvent("dedupe:selection-summary", { detail: {
-      kind: state.kind,
-      exact: { count: exact.length, bytes: exactBytes },
-      similar: { count: similar.length, bytes: similarBytes },
+      duplicates: {
+        count: marked.length,
+        bytes: marked.reduce((sum, member) => sum + (member.size || 0), 0),
+        exact: markedExact,
+        similar: marked.length - markedExact,
+      },
       review: { count: review.length, bytes: reviewBytes },
     } }));
   }
@@ -392,20 +401,16 @@ function dismissMacActionResult({ offerUndo = true } = {}) {
   }
 }
 
-function showMacActionResult(res, receipts, summary) {
+function showMacActionResult(res, receipts) {
+  dismissMacActionResult();
   const count = res.success_count;
-  const title = `${count} ${plural(count, "copy", "copies")} moved to Trash`;
-  const remaining = [
-    [summary.exact_groups, "exact"],
-    [summary.similar_groups, "similar"],
-  ].filter(([n]) => n > 0).map(([n, kind]) => `${n} ${kind} ${plural(n, "group", "groups")}`);
+  const title = `${count} ${plural(count, "file", "files")} moved to Trash`;
   macActionReport = { title, receipts };
   $("macActionResultTitle").textContent = title;
-  $("macActionResultSize").textContent = `${formatBytes(verifiedActionBytes(res.items))} total`;
-  $("macActionResultRemaining").textContent = remaining.join(" · ") || "No duplicate groups";
+  const size = formatBytes(verifiedActionBytes(res.items));
+  $("macActionResultSize").textContent = res.fail_count ? `${size} · ${res.fail_count} skipped` : size;
   $("macActionUndo").hidden = !receipts.length;
   $("macActionResult").hidden = false;
-  requestAnimationFrame(() => $("macActionResultTitle").focus());
 }
 
 // Disable the action bar and announce progress while a file action is in
@@ -506,6 +511,126 @@ async function undoAction(receipts, { attempt = 0 } = {}) {
   }
 }
 
+function requestTrash(scope, { dryRun, scanId = state.scanId, previewToken } = {}) {
+  return api("/api/action", {
+    method: "POST",
+    body: JSON.stringify({
+      action: "trash",
+      dry_run: dryRun,
+      scan_id: scanId,
+      kinds: scope,
+      preview_token: previewToken,
+    }),
+  });
+}
+
+async function reportTrashResult(res, { reviewScope = false, inline = false } = {}) {
+  const undoReceipts = res.log_paths?.length
+    ? res.log_paths
+    : (res.log_path ? [res.log_path] : []);
+  const useInline = $("macActionResult") && inline && res.success_count > 0;
+  if (useInline) showMacActionResult(res, undoReceipts);
+  if (!useInline || res.fail_count) {
+    let msg = res.fail_count > 0
+      ? `Done: ${res.success_count} ok, ${res.fail_count} skipped`
+      : `Done: ${res.success_count} ok — moved to ${reviewScope ? "Quarantine" : "Trash"}`;
+    if (res.review_quarantine_count && !reviewScope) {
+      msg += ` · ${res.review_quarantine_count} in _Dedupe Quarantine`;
+    }
+    if (res.log_path) msg += " · receipt saved";
+    const failed = res.items?.find((item) => item.error);
+    if (failed) msg += ` · ${basename(failed.path)}: ${failed.error}`;
+    toast(msg, res.fail_count ? "" : "ok", !useInline && undoReceipts.length
+      ? { actionLabel: "Undo", onAction: () => undoAction(undoReceipts) }
+      : {});
+  }
+  try {
+    await loadGroups();
+    await refreshStatus();
+  } catch (error) {
+    toast(`Could not refresh the review: ${error.message}`, "error");
+  }
+}
+
+function confirmMarkedTrash(preview, wantedPaths, notice) {
+  const items = new Map((preview.items || []).map((item) => [item.path, item]));
+  const blocked = [...wantedPaths].filter((path) => !items.get(path)?.ok);
+  const selectionChanged = [...items.keys()].some((path) => !wantedPaths.has(path));
+  const details = blocked.slice(0, 6).map((path) => `<li class="mac-preview-destination">
+    <span title="${escapeHtml(path)}">${escapeHtml(basename(path))}</span>
+    <strong>${escapeHtml(items.get(path)?.error || "No longer eligible")}</strong>
+  </li>`).join("");
+  const remaining = blocked.length - 6;
+  const count = preview.success_count;
+  let title = "Review the updated Trash selection";
+  if (blocked.length) {
+    title = `Review ${blocked.length} ${plural(blocked.length, "unavailable file", "unavailable files")}`;
+  }
+  if (selectionChanged) title = "Marked files changed";
+  return confirmModal({
+    title,
+    macAppearance: "trash",
+    macSubtitle: "No files were moved.",
+    body: `<div class="review-sheet">
+      ${previewNoticeHtml(notice)}
+      ${details ? `<ul class="mac-preview-blocked">${details}</ul>` : ""}
+      ${remaining > 0 ? `<p>${remaining} more unavailable</p>` : ""}
+      ${selectionChanged ? "<p>Return to review to check the new selection.</p>"
+        : `<p class="mac-preview-keeper">${count} verified ${plural(count, "file", "files")} · ${formatBytes(verifiedActionBytes(preview.items))}</p>`}
+    </div>`,
+    confirmLabel: `Move ${count} to Trash`,
+    confirmDisabled: selectionChanged || count === 0,
+    validitySeconds: Number(preview.preview_expires_in) || null,
+  });
+}
+
+async function runMarkedTrash() {
+  if (state.actionBusy || state.scanning || state.acting) return;
+  const wantedPaths = new Set(effectiveSelection("duplicates").map((member) => member.path));
+  if (!wantedPaths.size) return;
+  const scanId = state.scanId;
+  let notice = "";
+  setActionBusy(true, "Verifying marked files…");
+  try {
+    await Promise.all([
+      boardModule.flushPendingBoardSelections(),
+      flushPendingExactSelections(),
+      flushPendingListSelections(),
+    ]);
+    for (let attempt = 0; attempt <= MAX_PREVIEW_REFRESHES; attempt += 1) {
+      setActionBusy(true, "Verifying marked files…");
+      const preview = await requestTrash("duplicates", { dryRun: true, scanId });
+      const unchanged = !preview.fail_count && preview.success_count === wantedPaths.size
+        && preview.items.every((item) => item.ok && wantedPaths.has(item.path));
+      if (!unchanged || notice) {
+        setActionBusy(true);
+        const choice = await confirmMarkedTrash(preview, wantedPaths, notice);
+        if (choice === "expired") {
+          notice = "The preview expired. Review the newly verified files.";
+          continue;
+        }
+        if (!choice) return;
+      }
+      setActionBusy(true, "Moving files to Trash…");
+      try {
+        const result = await requestTrash("duplicates", {
+          dryRun: false, scanId, previewToken: preview.preview_token,
+        });
+        await reportTrashResult(result, { inline: true });
+        return;
+      } catch (error) {
+        if (!error.data?.preview_stale) throw error;
+        notice = "The verified selection changed. Review the current files.";
+      }
+    }
+    toast("The preview could not stay current. Try moving the marked files again.", "error");
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    setActionBusy(false);
+  }
+}
+
 async function runDelete(scope, options = {}) {
   const { attempt = 0, notice = "" } = options;
   if (attempt === 0) await boardModule.flushPendingBoardSelections?.();
@@ -519,16 +644,7 @@ async function runDelete(scope, options = {}) {
   setActionBusy(true, "Verifying the selection against the files on disk…");
   let preview;
   try {
-    preview = await api("/api/action", {
-      method: "POST",
-      body: JSON.stringify({
-        action: "trash",
-        dry_run: true,
-        quarantine_dir: null,
-        scan_id: state.scanId,
-        kinds: scope,
-      }),
-    });
+    preview = await requestTrash(scope, { dryRun: true });
   } catch (error) {
     setActionBusy(false);
     toast(`Could not verify selection: ${error.message}`, "error");
@@ -618,58 +734,12 @@ async function runDelete(scope, options = {}) {
 
   setActionBusy(true, reviewScope ? "Moving files to Quarantine…" : "Moving files to Trash…");
   try {
-    const res = await api("/api/action", {
-      method: "POST",
-      body: JSON.stringify({
-        action: "trash",
-        dry_run: false,
-        quarantine_dir: null,
-        scan_id: state.scanId,
-        kinds: scope,
-        preview_token: preview.preview_token,
-      }),
+    const res = await requestTrash(scope, { dryRun: false, previewToken: preview.preview_token });
+    await reportTrashResult(res, {
+      reviewScope,
+      inline: !reviewScope && !preview.fail_count && !res.fail_count && !res.review_quarantine_count,
     });
-    let msg = res.fail_count > 0
-      ? `Done: ${res.success_count} ok, ${res.fail_count} skipped`
-      : `Done: ${res.success_count} ok — moved to ${reviewScope ? "Quarantine" : "Trash"}`;
-    if (res.review_quarantine_count && !reviewScope) {
-      msg += ` · ${res.review_quarantine_count} in _Dedupe Quarantine`;
-    }
-    if (res.log_path) msg += " · receipt saved";
-    if (res.fail_count) {
-      const failed = res.items?.find((item) => item.error);
-      if (failed) {
-        msg += ` · ${basename(failed.path)}: ${failed.error}`;
-      }
-    }
-    // Undo restores files to their original paths from the action's
-    // receipts; the toast is sticky so the restore never times out.
-    const undoReceipts = res.log_paths?.length
-      ? res.log_paths
-      : (res.log_path ? [res.log_path] : []);
-    const notifyResult = () => toast(
-      msg,
-      res.fail_count ? "" : "ok",
-      undoReceipts.length
-        ? { actionLabel: "Undo", onAction: () => undoAction(undoReceipts) }
-        : {},
-    );
-    const useMacResult = $("macActionResult") && !reviewScope && !preview.fail_count
-      && !res.fail_count && res.success_count > 0 && !res.review_quarantine_count;
-    if (!useMacResult) notifyResult();
-    try {
-      await loadGroups();
-      const latest = await refreshStatus();
-      if (useMacResult) {
-        if (latest?.summary) showMacActionResult(res, undoReceipts, latest.summary);
-        else notifyResult();
-      }
-    } catch (error) {
-      if (useMacResult) notifyResult();
-      toast(`Could not refresh the review: ${error.message}`, "error");
-    } finally {
-      setActionBusy(false);
-    }
+    setActionBusy(false);
     return true;
   } catch (e) {
     const stale = e.data?.preview_stale
@@ -757,25 +827,15 @@ $("btnTrashExact").addEventListener("click", () => runDelete("exact"));
 $("btnTrashSimilar").addEventListener("click", () => runDelete("similar"));
 $("btnTrashReview").addEventListener("click", () => runDelete("review_suggestions"));
 
-function returnToMacReview({ offerUndo = true } = {}) {
-  dismissMacActionResult({ offerUndo });
-  requestAnimationFrame(() => $("main")?.focus());
-}
-
-$("macActionContinue")?.addEventListener("click", () => returnToMacReview());
 $("macActionUndo")?.addEventListener("click", async () => {
   const report = macActionReport;
   if (!report?.receipts.length || state.actionBusy || state.scanning || state.acting) return;
   const undo = $("macActionUndo");
-  const next = $("macActionContinue");
-  undo.disabled = next.disabled = true;
-  try {
-    if (await undoAction(report.receipts) && macActionReport === report) {
-      returnToMacReview({ offerUndo: false });
-    }
-  } finally {
-    undo.disabled = next.disabled = false;
-    if (macActionReport === report) undo.focus();
+  if (await undoAction(report.receipts) && macActionReport === report) {
+    dismissMacActionResult({ offerUndo: false });
+    $("main")?.focus();
+  } else if (macActionReport === report) {
+    undo.focus();
   }
 });
 
@@ -784,6 +844,7 @@ export {
   dismissMacActionResult,
   effectiveSelection,
   runDelete,
+  runMarkedTrash,
   undoAction,
   updateSelectionSummary,
 };

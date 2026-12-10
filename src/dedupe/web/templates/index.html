@@ -833,14 +833,13 @@
 
     <footer class="actionbar" id="actionBar" hidden aria-label="Delete selected matches">
       {% if native_shell %}
+      {% include "mac-action-result.html" %}
       <div class="mac-action-summary" id="macActionSummary">
         <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16m-3 0-1 14H8L7 6m2 0V4h6v2m-5 4v6m4-6v6"/></svg>
         <strong id="macMarkedCount"></strong>
         <span id="macMarkedSize"></span>
       </div>
-      <button type="button" class="mac-button mac-primary" id="macPreviewTrash" disabled>
-        <span id="macPreviewLabel">Preview Trash…</span> <span aria-hidden="true">→</span>
-      </button>
+      <button type="button" class="mac-button" id="macMoveToTrash" disabled>Move to Trash</button>
       {% endif %}
       <span class="board-keys-hint muted small" id="boardKeysHint" hidden><kbd>j</kbd>/<kbd>k</kbd> rows · <kbd>←</kbd>/<kbd>→</kbd> files · <kbd>Space</kbd> keep/remove · <kbd>⇧K</kbd> keep only this · <kbd>n</kbd> not duplicates · <kbd>Enter</kbd> compare</span>
       <button class="btn danger" id="btnTrashAllExact" type="button">
@@ -857,9 +856,6 @@
       </button>
       <span class="action-busy-note" id="actionBusyNote" role="status" hidden></span>
     </footer>
-    {% if native_shell %}
-    {% include "mac-action-result.html" %}
-    {% endif %}
   </div>
 
   <!-- Cleanup history drawer -->

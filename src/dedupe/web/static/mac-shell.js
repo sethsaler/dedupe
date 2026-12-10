@@ -1,22 +1,13 @@
 // Mac window navigation around the shared scan and review controls.
 
-import { dismissMacActionResult } from "./actions.js";
+import { dismissMacActionResult, runMarkedTrash } from "./actions.js";
 import { switchTab } from "./scan.js";
 import { expandScanPanel, setMacScanOptions } from "./settings.js";
 import { state } from "./state.js";
 import { $, basename, formatBytes, hideOverlay, isOverlayOpen, showOverlay, toast } from "./util.js";
 
-const REVIEW_SCOPES = {
-  exact: "exact",
-  similar: "similar",
-  low_resolution: "review",
-  random_review: "review",
-};
-const SCOPE_BUTTONS = {
-  exact: "btnTrashExact",
-  similar: "btnTrashSimilar",
-  review: "btnTrashReview",
-};
+const DUPLICATE_TABS = new Set(["all", "exact", "similar"]);
+const QUARANTINE_TABS = new Set(["low_resolution", "random_review"]);
 
 function initMacShell() {
   const scanPanel = $("scanPanel");
@@ -24,23 +15,21 @@ function initMacShell() {
   const actionResult = $("macActionResult");
   const tools = $("macToolsPopover");
   const moreTools = $("macMoreTools");
-  const preview = $("macPreviewTrash");
+  const actionButton = $("macMoveToTrash");
   const toolButtons = tools.querySelectorAll("[data-mac-kind]");
-  let previewTarget;
   let selection;
+  let reviewScanId = state.scanId;
 
   function syncView() {
     let view = "setup";
     if (state.scanning || state.pendingScanStart) {
       view = "progress";
-    } else if (!actionResult.hidden) {
-      view = "result";
     } else if (scanPanel.classList.contains("collapsed") && !results.hidden) {
       view = "review";
     }
     document.body.dataset.macView = view;
     document.querySelector(".skip-link").href = `#${{
-      setup: "scanPanel", progress: "scanPanel", review: "main", result: "macActionResultTitle",
+      setup: "scanPanel", progress: "scanPanel", review: "main",
     }[view]}`;
   }
 
@@ -61,24 +50,28 @@ function initMacShell() {
   }
 
   function syncSelection() {
-    const initialScope = REVIEW_SCOPES[state.kind];
-    const scope = initialScope || (state.kind === "all"
-      ? Object.keys(SCOPE_BUTTONS).find((key) => selection?.[key]?.count) || "exact"
-      : null);
-    const summary = scope && selection?.[scope];
+    const duplicates = DUPLICATE_TABS.has(state.kind);
+    const quarantine = QUARANTINE_TABS.has(state.kind);
+    const summary = selection?.[duplicates ? "duplicates" : "review"];
     const count = summary?.count || 0;
-    const noun = scope === "review" ? (count === 1 ? "file" : "files") : (count === 1 ? "copy" : "copies");
-    const qualifier = scope === "review" ? "" : `${scope} `;
+    const busy = state.scanning || state.acting || state.actionBusy;
     $("macMarkedCount").textContent = count
-      ? `${count} ${qualifier}${noun} marked for ${scope === "review" ? "Quarantine" : "Trash"}`
-      : scope === "review" ? "No files marked" : "No copies marked";
-    $("macMarkedSize").textContent = count ? `· ${formatBytes(summary.bytes)}` : "";
-    $("macPreviewLabel").textContent = scope === "review" ? "Preview Quarantine…" : "Preview Trash…";
-    previewTarget = scope ? $(SCOPE_BUTTONS[scope]) : null;
-    preview.disabled = !count || !previewTarget || previewTarget.disabled
-      || state.scanning || state.acting || state.actionBusy;
-    $("macActionSummary").hidden = !scope;
-    preview.hidden = !scope;
+      ? `${count} marked for ${quarantine ? "Quarantine" : "Trash"}`
+      : "No files marked";
+    const breakdown = duplicates && [
+      summary?.exact && `${summary.exact} exact`,
+      summary?.similar && `${summary.similar} similar`,
+    ].filter(Boolean).join(" + ");
+    $("macMarkedSize").textContent = count
+      ? [breakdown, formatBytes(summary.bytes)].filter(Boolean).join(" · ") : "";
+    actionButton.textContent = quarantine ? "Preview Quarantine…"
+      : count ? `Move ${count} to Trash` : "Move to Trash";
+    actionButton.classList.toggle("mac-primary", quarantine);
+    actionButton.classList.toggle("mac-trash-button", duplicates);
+    actionButton.disabled = busy || !count;
+    actionButton.hidden = $("macActionSummary").hidden = !(duplicates || quarantine)
+      || (!count && !actionResult.hidden);
+    $("macActionUndo").disabled = busy;
   }
 
   function openSetup({ options = false, focusId = "btnPickFolder" } = {}) {
@@ -94,7 +87,10 @@ function initMacShell() {
     syncView();
     if (document.body.dataset.macView === "review") $("macNewScan").focus();
   });
-  preview.addEventListener("click", () => previewTarget?.click());
+  actionButton.addEventListener("click", () => {
+    if (QUARANTINE_TABS.has(state.kind)) $("btnTrashReview").click();
+    else runMarkedTrash();
+  });
   function closeTools() {
     hideOverlay(tools);
     moreTools.setAttribute("aria-expanded", "false");
@@ -129,7 +125,6 @@ function initMacShell() {
     closeTools();
     moreTools.focus();
     if (button.dataset.macKind) {
-      dismissMacActionResult();
       switchTab(button.dataset.macKind).catch((error) => toast(error.message, "error"));
     }
   }, { capture: true });
@@ -173,13 +168,15 @@ function initMacShell() {
   for (const id of ["countExact", "countSimilar"]) {
     layoutObserver.observe($(id), { childList: true });
   }
-  for (const id of ["btnTrashAllExact", ...Object.values(SCOPE_BUTTONS)]) {
+  for (const id of ["btnTrashAllExact", "btnTrashReview"]) {
     layoutObserver.observe($(id), { attributes: true, attributeFilter: ["disabled"] });
   }
   const toolsObserver = new MutationObserver(syncToolStatus);
   toolsObserver.observe($("btnMonitorStatus"), { childList: true, attributes: true, attributeFilter: ["hidden"] });
   toolsObserver.observe($("themeLabel"), { childList: true });
-  window.addEventListener("dedupe:work-state", () => {
+  window.addEventListener("dedupe:work-state", ({ detail }) => {
+    if (reviewScanId && reviewScanId !== detail.scanId) dismissMacActionResult();
+    reviewScanId = detail.scanId;
     syncView();
     syncToolbar();
     syncSelection();

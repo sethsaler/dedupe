@@ -1,23 +1,13 @@
-<section class="mac-action-result" id="macActionResult" aria-labelledby="macActionResultTitle" hidden>
-  <div class="mac-action-result-heading">
+<div class="mac-action-result" id="macActionResult" hidden>
+  <div class="mac-action-result-heading" role="status">
     <span class="mac-action-result-icon" aria-hidden="true">
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4 10-10"/></svg>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4 10-10"/></svg>
     </span>
-    <h2 id="macActionResultTitle" tabindex="-1"></h2>
-    <p id="macActionResultSize"></p>
+    <strong id="macActionResultTitle"></strong>
+    <span id="macActionResultSize"></span>
   </div>
-  <p class="mac-action-result-counts">
-    <span>Remaining</span>
-    <strong id="macActionResultRemaining"></strong>
-  </p>
-  <div class="mac-action-result-buttons">
-    <button class="mac-button" id="macActionUndo" type="button">
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5-5 5 5 5M4 10h10a5 5 0 0 1 5 5v3"/></svg>
-      Undo…
-    </button>
-    <button class="mac-button mac-primary" id="macActionContinue" type="button">
-      Continue Review
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
-    </button>
-  </div>
-</section>
+  <button class="mac-button" id="macActionUndo" type="button">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5-5 5 5 5M4 10h10a5 5 0 0 1 5 5v3"/></svg>
+    Undo…
+  </button>
+</div>

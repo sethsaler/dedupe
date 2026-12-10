@@ -851,7 +851,7 @@ def _serve_app(app):
 
 
 @pytest.mark.e2e
-def test_mac_review_previews_trash_and_restores_files(
+def test_mac_review_moves_to_trash_in_one_click_and_restores_files(
     page, tmp_path: Path, duplicate_images: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("DEDUPE_NATIVE_SHELL", "1")
@@ -901,16 +901,11 @@ def test_mac_review_previews_trash_and_restores_files(
         page.get_by_role("button", name="All Files", exact=True).click()
         expect(page.locator('.tab[data-kind="all_files"]')).to_have_attribute("aria-selected", "true")
         exact.click()
-        page.locator("#macPreviewTrash").click()
-        expect(page.locator("#modalTitle")).to_contain_text("Trash")
-        expect(page.locator("#modalBody")).to_contain_text("macOS Trash")
-        page.locator("#modalCancel").click()
-        assert len(list(duplicate_images.iterdir())) == 2
-
-        page.locator("#macPreviewTrash").click()
-        page.locator("#modalConfirm").click()
-        expect(shell).to_have_attribute("data-mac-view", "result")
-        expect(page.locator("#macActionResultTitle")).to_have_text("1 copy moved to Trash")
+        page.get_by_role("button", name="Move 1 to Trash", exact=True).click()
+        expect(page.locator("#macActionResultTitle")).to_have_text("1 file moved to Trash")
+        expect(page.locator("#modalBackdrop")).to_be_hidden()
+        expect(shell).to_have_attribute("data-mac-view", "review")
+        expect(page.locator("#results")).to_be_visible()
         assert len(list(duplicate_images.iterdir())) == 1
         assert len(list(trash.iterdir())) == 1
 
@@ -928,6 +923,71 @@ def test_mac_review_previews_trash_and_restores_files(
         page.locator("#btnCollapseScan").click()
         expect(shell).to_have_attribute("data-mac-view", "review")
         assert errors == []
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("changed", [False, True], ids=["combined", "changed-file"])
+def test_mac_trash_uses_marked_files_across_exact_and_similar(
+    page, tmp_path: Path, duplicate_images: Path, monkeypatch: pytest.MonkeyPatch, changed: bool
+) -> None:
+    monkeypatch.setenv("DEDUPE_NATIVE_SHELL", "1")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    trash = tmp_path / "trash"
+    trash.mkdir()
+    monkeypatch.setattr(actions_module, "_send_to_trash", lambda source, batch: source.rename(
+        trash / source.name
+    ))
+    for name, color in (("similar-keep.png", "green"), ("similar-marked.png", "blue")):
+        Image.new("RGB", (48, 32), color).save(duplicate_images / name)
+    records = []
+    for name in ("keeper.png", "duplicate.png", "similar-keep.png", "similar-marked.png"):
+        path = duplicate_images / name
+        stat = path.stat()
+        records.append(FileRecord(
+            path=str(path), size=stat.st_size, mtime=stat.st_mtime, media_type=MediaType.IMAGE,
+            extension=".png", device=stat.st_dev, inode=stat.st_ino, mtime_ns=stat.st_mtime_ns,
+        ))
+    groups = build_groups([records[:2]], [records[2:]])
+    for group, keeper, marked in zip(groups, records[::2], records[1::2], strict=True):
+        group.suggested_keep = keeper.path
+        group.selected_for_removal = [marked.path]
+    app = create_app(
+        ScanResult(roots=[str(duplicate_images)], files=records, groups=groups),
+        review_session_path=tmp_path / "review.json",
+    )
+    page.set_viewport_size({"width": 1120, "height": 720})
+    with _serve_app(app) as url:
+        page.goto(url, wait_until="domcontentloaded")
+        button = page.get_by_role("button", name="Move 2 to Trash", exact=True)
+        expect(button).to_be_visible()
+        expect(page.locator("#macMarkedSize")).to_contain_text("1 exact + 1 similar")
+        page.locator('.tab[data-kind="similar"]').click()
+        expect(button).to_be_enabled()
+        if changed:
+            Path(records[1].path).write_bytes(b"changed since the scan")
+        button.click()
+        if changed:
+            expect(page.locator("#modalTitle")).to_have_text("Review 1 unavailable file")
+            expect(page.locator("#modalBody")).to_contain_text("duplicate.png")
+            expect(page.locator("#modalBody")).to_contain_text("1 verified file")
+            assert not list(trash.iterdir())
+            page.get_by_role("button", name="Move 1 to Trash", exact=True).click()
+
+        count = 1 if changed else 2
+        expect(page.locator("#macActionResultTitle")).to_have_text(
+            f"{count} {'file' if changed else 'files'} moved to Trash"
+        )
+        expect(page.locator("#modalBackdrop")).to_be_hidden()
+        expect(page.locator('.tab[data-kind="similar"]')).to_have_attribute("aria-selected", "true")
+        expect(page.locator("#macActionUndo")).to_be_enabled()
+        result_title = page.locator("#macActionResultTitle").bounding_box()
+        result_size = page.locator("#macActionResultSize").bounding_box()
+        assert result_title and result_size and abs(result_title["y"] - result_size["y"]) < 4
+        assert {path.name for path in trash.iterdir()} == (
+            {"similar-marked.png"} if changed else {"duplicate.png", "similar-marked.png"}
+        )
+        assert all(Path(records[i].path).exists() for i in (0, 2))
+        assert Path(records[1].path).exists() == changed
 
 
 @pytest.mark.e2e
