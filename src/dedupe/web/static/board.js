@@ -28,7 +28,7 @@ import {
 } from "./model.js";
 import { scheduleRender } from "./render.js";
 import { expandScanPanel } from "./settings.js";
-import { SIMILAR_VIEW_KEY, state } from "./state.js";
+import { NATIVE_SHELL, SIMILAR_VIEW_KEY, state } from "./state.js";
 import { $, basename, escapeHtml, formatBytes, toast, withMediaVersion } from "./util.js";
 
 // Rows rendered per batch; scrolling near the end appends the next batch.
@@ -478,7 +478,7 @@ function focusTile({ scroll = true } = {}) {
   if (!thumb) return;
   thumb.setAttribute("tabindex", "0");
   thumb.focus({ preventScroll: true });
-  if (scroll) row.scrollIntoView({ block: "nearest" });
+  if (scroll) (NATIVE_SHELL ? thumb : row).scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 // —— Selection (optimistic, coalesced per group) ——

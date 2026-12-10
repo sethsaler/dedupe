@@ -92,6 +92,16 @@
   padding: 0 24px 14px;
 }
 
+.mac-app #modalBackdrop:not([data-mac-appearance]) .modal {
+  background: var(--mac-panel);
+  color: var(--mac-ink);
+}
+
+.mac-app #modalBackdrop .modal :is(#modalTitle, .review-sheet h3) {
+  color: var(--mac-ink);
+  font-family: var(--mac-ui);
+}
+
 .mac-app #modalBackdrop[data-mac-appearance] .modal .review-sheet p {
   margin: 0 0 7px;
   color: var(--mac-muted);
@@ -243,7 +253,9 @@
   gap: 8px;
   margin: 0;
   padding: 16px 12px;
-  border-block: 1px solid var(--mac-line);
+  border: 1px solid var(--mac-line);
+  border-radius: 12px;
+  background: var(--mac-panel);
   color: var(--mac-muted);
   font: 590 13px/19px var(--mac-ui);
 }
@@ -259,4 +271,131 @@
   flex-wrap: wrap;
   justify-content: center;
   gap: 10px;
+}
+
+/* Utility sheets use the same hierarchy as confirmations. */
+.mac-app #historyPanel .history-drawer-inner {
+  inline-size: min(520px, 100vw);
+  padding: clamp(16px, 3vw, 24px);
+  background: var(--mac-bg);
+}
+
+.mac-app :is(#historyTitle, #helpTitle) {
+  color: var(--mac-ink);
+  font: 700 24px/30px var(--mac-ui);
+  letter-spacing: -.025em;
+}
+
+.mac-app #historyList {
+  display: grid;
+  gap: 10px;
+}
+
+.mac-app #historyList :is(p, h3) {
+  margin: 0;
+}
+
+.mac-app #historyList h3 {
+  color: var(--mac-ink);
+  font: 600 15px/20px var(--mac-ui);
+}
+
+.mac-app #historyList .history-entry {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  background: var(--mac-panel);
+  color: var(--mac-muted);
+  font-size: 13px;
+}
+
+.mac-app #historyList .history-entry strong {
+  color: var(--mac-ink);
+}
+
+.mac-app #historyList .history-entry details {
+  max-width: 100%;
+}
+
+.mac-app #helpBackdrop .help-modal {
+  width: min(720px, 100%);
+  border: 1px solid var(--mac-line);
+  border-radius: 12px;
+  background: var(--mac-panel);
+}
+
+.mac-app #helpBackdrop .help-section {
+  color: var(--mac-ink);
+  font: 600 15px/20px var(--mac-ui);
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.mac-app #helpBackdrop .shortcut-list dt kbd {
+  border-color: var(--mac-line);
+  background: var(--mac-soft);
+  color: var(--mac-ink);
+}
+
+/* Full-size inspection keeps a dark media mat regardless of the app theme. */
+.mac-app #lightbox {
+  --mac-panel: #222e3a;
+  --mac-soft: #263441;
+  --mac-ink: #eef4fb;
+  --mac-muted: #b5c4d4;
+  --mac-line: #405265;
+  --mac-control: #75879a;
+  --mac-accent: #a8cfff;
+  --mac-wash: #303f54;
+  background: #121b25;
+}
+
+.mac-app #lightbox .lb-media {
+  border: 1px solid var(--mac-line);
+  border-radius: 10px;
+}
+
+.mac-app #lightbox :is(.lb-close, .lb-nav) {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  background: var(--mac-panel);
+  color: var(--mac-ink);
+}
+
+.mac-app #lightbox :is(.lb-counter, .lb-meta, .lb-details, .lb-action-hint) {
+  color: var(--mac-muted);
+  font-family: var(--mac-ui);
+}
+
+.mac-app #cropEditor {
+  --lt-table: var(--mac-bg);
+  background: var(--mac-bg);
+}
+
+.mac-app #cropEditor .ce-panel {
+  background: var(--mac-panel);
+  padding: 16px;
+}
+
+.mac-app #cropEditor .ce-name {
+  font: 600 17px/22px var(--mac-ui);
+}
+
+.mac-app #cropEditor .ce-sides {
+  padding: 10px;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  background: var(--mac-soft);
+}
+
+.mac-app #cropEditor .ce-side input {
+  border-color: var(--mac-control);
+  background: var(--mac-panel);
+  color: var(--mac-ink);
 }

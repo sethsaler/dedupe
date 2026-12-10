@@ -25,7 +25,7 @@ import {
 import { openLightbox } from "./lightbox.js";
 import { currentGroup, patchGroup } from "./model.js";
 import { scheduleRender } from "./render.js";
-import { state } from "./state.js";
+import { NATIVE_SHELL, state } from "./state.js";
 import { confirmModal } from "./modal.js";
 import { openCropEditor, syncCropEditor } from "./cropeditor.js";
 import {
@@ -1250,9 +1250,11 @@ function syncCropFilters(g) {
     chip.setAttribute("aria-pressed", String(active));
     chip.classList.toggle("active", active);
     chip.classList.toggle("chosen", active);
-    chip.style.background = active ? "var(--lt-ink)" : "";
-    chip.style.borderColor = active ? "var(--lt-ink)" : "";
-    chip.style.color = active ? "var(--lt-table)" : "";
+    if (!NATIVE_SHELL) {
+      chip.style.background = active ? "var(--lt-ink)" : "";
+      chip.style.borderColor = active ? "var(--lt-ink)" : "";
+      chip.style.color = active ? "var(--lt-table)" : "";
+    }
   });
   const skipBtn = $("btnSkipAllCrops");
   if (skipBtn) {

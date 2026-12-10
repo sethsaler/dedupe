@@ -7,10 +7,11 @@
 }
 
 .mac-app[data-mac-view="setup"] #scanPanel {
-  width: min(600px, calc(100% - 48px));
+  width: min(640px, 100%);
   max-width: none;
   margin-inline: auto;
-  padding: 47px 0 32px;
+  padding: 26px 28px 32px;
+  scroll-padding-top: 64px;
 }
 
 .mac-app #scanCollapse {
@@ -21,31 +22,29 @@
   width: 100%;
   max-width: none;
   padding: 0;
-  gap: 24px;
+  gap: 16px;
   overflow: visible;
 }
 
 .mac-app .mac-scan-heading {
   display: grid;
-  gap: 8px;
+  gap: 5px;
 }
 
-.mac-app .mac-scan-heading h1,
-.mac-app .mac-progress-heading h2 {
+.mac-app .mac-scan-heading h1 {
   margin: 0;
   color: var(--mac-ink);
-  font-size: 34px;
-  font-weight: 600;
-  line-height: 39px;
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 35px;
   letter-spacing: -0.035em;
 }
 
-.mac-app .mac-scan-heading p,
-.mac-app .mac-progress-heading p {
+.mac-app .mac-scan-heading p {
   margin: 0;
   color: var(--mac-muted);
-  font-size: 15px;
-  line-height: 21px;
+  font-size: 14px;
+  line-height: 20px;
 }
 
 .mac-app .mac-path-picker {
@@ -74,8 +73,8 @@
   gap: 12px;
   width: 100%;
   max-width: none;
-  min-height: 72px;
-  padding: 11px 16px;
+  min-height: 58px;
+  padding: 11px 14px;
   border: 0;
   border-bottom: 1px solid var(--mac-line);
   border-radius: 0;
@@ -85,11 +84,11 @@
 .mac-app .mac-path-icon,
 .mac-app .mac-progress-icon {
   display: grid;
-  flex: 0 0 42px;
-  width: 42px;
-  height: 42px;
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
   place-items: center;
-  border-radius: 10px;
+  border-radius: 8px;
   background: var(--mac-wash);
   color: var(--mac-accent);
 }
@@ -102,7 +101,7 @@
   padding: 0;
   color: var(--mac-ink);
   font-family: inherit;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 600;
   line-height: 20px;
   text-align: left;
@@ -141,9 +140,8 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  min-height: 59px;
   gap: 12px;
-  padding: 12px 16px;
+  padding: 10px 14px;
 }
 
 .mac-app .mac-path-actions p {
@@ -160,7 +158,7 @@
 }
 
 .mac-app .mac-path-actions .path-pick,
-.mac-app #scanPanel .mac-scan-options > summary,
+.mac-app #btnMacScanOptions,
 .mac-app #scanPanel #btnScan.btn.primary,
 .mac-app #scanPanel #btnCollapseScan,
 .mac-app #scanPanel #btnCancelScanProgress {
@@ -193,7 +191,7 @@
   filter: brightness(1.1);
 }
 
-.mac-app #scanPanel :is(.mac-path-actions .path-pick, .mac-scan-options > summary, #btnCollapseScan, #btnCancelScanProgress):hover:not(:disabled) {
+.mac-app #scanPanel :is(.mac-path-actions .path-pick, #btnMacScanOptions, #btnCollapseScan, #btnCancelScanProgress):hover:not(:disabled) {
   background: var(--mac-soft);
 }
 
@@ -202,14 +200,24 @@
 }
 
 .mac-app .mac-scan-command {
-  position: relative;
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 8px;
+  margin-block: -6px;
+  padding-block: 6px;
+  background: var(--mac-bg);
 }
 
 .mac-app .mac-scan-command .scan-action-bar {
-  position: absolute;
-  z-index: auto;
-  inset: 0 0 auto auto;
-  display: flex;
+  position: static;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: flex-end;
+  min-width: 0;
   gap: 8px;
   margin: 0;
   padding: 0;
@@ -218,7 +226,15 @@
 }
 
 .mac-app .mac-scan-command .scan-action-bar .actions-row {
+  width: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
+}
+
+.mac-app .mac-scan-command #scanStatus.error {
+  order: 1;
+  overflow-wrap: anywhere;
 }
 
 .mac-app .mac-scan-command #scanStatus:not(.error) {
@@ -230,21 +246,16 @@
   white-space: nowrap;
 }
 
-.mac-app .mac-scan-options > summary {
-  width: max-content;
-  cursor: pointer;
-  list-style: none;
-}
-
-.mac-app .mac-scan-options > summary::-webkit-details-marker {
-  display: none;
+.mac-app #btnMacScanOptions[aria-expanded="true"] {
+  background: var(--mac-wash);
+  color: var(--mac-accent);
 }
 
 .mac-app .mac-scan-option-fields {
   display: grid;
-  gap: 18px;
-  margin-top: 16px;
-  padding: 18px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  padding: 16px;
   border: 1px solid var(--mac-line);
   border-radius: 12px;
   background: var(--mac-panel);
@@ -252,18 +263,175 @@
 
 .mac-app .mac-scan-option-fields .options {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 20px;
+  margin: 0;
+  padding: 12px;
+  border-radius: 8px;
+  animation: none;
 }
 
-.mac-app .mac-scan-option-fields :is(.path-input-wrap input, .path-pick, .path-pick-sm) {
-  min-height: 36px;
-  border: 1px solid var(--mac-line);
-  background: var(--mac-panel);
+.mac-app :is(.mac-scan-option-fields, .scan-goal) :is(.field-row, .path-input-wrap, .textarea-pick-row),
+.mac-app .mac-scan-option-fields .options > * {
+  min-width: 0;
+}
+
+.mac-app :is(.mac-scan-option-fields .field-row, .scan-goal) {
+  gap: 6px;
+}
+
+.mac-app :is(.mac-scan-option-fields, .scan-goal) :is(.field-row > label, .setup-heading, .options-heading h2, .opt-label) {
+  margin: 0;
   color: var(--mac-ink);
-  font-family: inherit;
+  font: 600 14px/18px var(--mac-ui);
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.mac-app :is(.mac-scan-option-fields, .scan-goal) .thresh-hint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.mac-app :is(.mac-scan-option-fields, .scan-goal) :is(input[type="text"], textarea, select) {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--mac-control);
+  border-radius: 8px;
+  background-color: var(--mac-bg);
+  color: var(--mac-ink);
+  font: 400 13px/18px var(--mac-ui);
+}
+
+.mac-app .scan-goal select {
+  background-color: var(--mac-panel);
+}
+
+.mac-app :is(.mac-scan-option-fields, .scan-goal) select {
+  padding-inline-end: 28px;
+}
+
+.mac-app .mac-scan-option-fields :is(.path-pick, .path-pick-sm, .job-controls .btn) {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  font: 600 13px/18px var(--mac-ui);
+}
+
+.mac-app .mac-scan-option-fields .path-input-wrap {
+  flex-wrap: wrap;
+}
+
+.mac-app .mac-scan-option-fields .path-input-wrap input {
+  flex: 1 1 180px;
+}
+
+.mac-app .mac-scan-option-fields .path-input-wrap .path-pick {
+  flex: 0 0 auto;
+}
+
+.mac-app .mac-recent-paths {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  margin-top: 4px;
+  color: var(--mac-muted);
+  font-size: 13px;
+}
+
+.mac-app .mac-recent-paths .recent-paths {
+  min-width: 0;
+  border: 0;
+}
+
+.mac-app .mac-recent-paths .recent-chip {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 120px) minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  font: 400 13px/18px var(--mac-ui);
+}
+
+.mac-app .mac-recent-paths .recent-chip:hover {
+  background: var(--mac-soft);
+  text-decoration: none;
+}
+
+.mac-app .mac-recent-add {
+  color: var(--mac-accent);
+}
+
+.mac-app .mac-recent-paths .mac-path-name {
+  color: var(--mac-ink);
+}
+
+.mac-app .mac-scan-option-fields :is(.protected-setup, .saved-jobs, .options-heading) {
+  margin: 0;
+  padding: 14px 0 0;
+  border: 0;
+  border-top: 1px solid var(--mac-line);
+}
+
+.mac-app .mac-scan-option-fields .protected-setup .field-row {
+  padding: 0;
+}
+
+.mac-app .mac-scan-option-fields :is(#protectedFoldersHint, #jobHint) {
+  margin-top: 8px;
+}
+
+.mac-app .mac-scan-option-fields .job-controls {
+  display: flex;
+  gap: 8px;
+}
+
+.mac-app .mac-scan-option-fields .job-controls label {
+  flex: 1 1 calc(50% - 4px);
+  min-width: 0;
+  color: var(--mac-muted);
+  font-size: 13px;
+}
+
+.mac-app .monitor-jobs-list li {
+  padding: 10px;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  background: var(--mac-soft);
+}
+
+.mac-app .monitor-jobs-list li + li {
+  margin-top: 6px;
+}
+
+.mac-app .mac-scan-option-fields .options > :is(.field-row, .semantic-fields) {
+  grid-column: auto;
+}
+
+.mac-app .mac-scan-option-fields .options .chip-check {
+  min-height: 28px;
+  padding-block: 2px;
+}
+
+.mac-app .mac-scan-option-fields .options .chip-check span {
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.mac-app .mac-scan-option-fields .options-heading + .options {
+  margin-top: -6px;
 }
 
 .mac-app #scanMain > :is(.cross-folder-hint, .setup-conflict-hint):not([hidden]) {
-  margin: -14px 0 0;
+  margin: -6px 0 0;
 }
 
 .mac-app[data-mac-view="progress"] #scanPanel {
@@ -271,7 +439,7 @@
   width: min(560px, calc(100% - 48px));
   max-width: none;
   margin-inline: auto;
-  padding: 95px 0 32px;
+  padding: clamp(32px, 9vh, 72px) 0 32px;
 }
 
 .mac-app[data-mac-view="progress"] #scanMain {
@@ -295,14 +463,20 @@
 }
 
 .mac-app .mac-progress-heading h2 {
+  margin: 0;
+  color: var(--mac-ink);
   font-size: 29px;
+  font-weight: 600;
   line-height: 34px;
   letter-spacing: -0.03em;
   overflow-wrap: anywhere;
 }
 
 .mac-app .mac-progress-heading p {
-  margin-top: 5px;
+  margin: 5px 0 0;
+  color: var(--mac-muted);
+  font-size: 15px;
+  line-height: 21px;
 }
 
 .mac-app .mac-progress-icon {
@@ -318,6 +492,16 @@
   border: 1px solid var(--mac-line);
   border-radius: 12px;
   background: var(--mac-panel);
+}
+
+.mac-app .stream-row {
+  padding: 8px 12px;
+  border-radius: 8px;
+}
+
+.mac-app .stream-row.active {
+  border-color: var(--mac-control);
+  background: var(--mac-soft);
 }
 
 .mac-app .mac-progress-counts {
@@ -374,24 +558,35 @@
 }
 
 @media (max-width: 520px) {
-  .mac-app[data-mac-view="setup"] #scanPanel,
+  .mac-app[data-mac-view="setup"] #scanPanel {
+    padding-inline: 16px;
+  }
+
   .mac-app[data-mac-view="progress"] #scanPanel {
     width: calc(100% - 32px);
     padding-top: 28px;
   }
 
-  .mac-app .mac-scan-heading h1 {
-    font-size: 29px;
-    line-height: 34px;
-  }
-
   .mac-app .mac-scan-option-fields .options {
     grid-template-columns: minmax(0, 1fr);
   }
+}
 
-  .mac-app .mac-scan-command .scan-action-bar {
-    position: static;
-    justify-content: flex-end;
-    margin-top: 12px;
+@media (max-width: 400px) {
+  .mac-app[data-mac-view="setup"] #scanPanel {
+    scroll-padding-top: 106px;
+  }
+
+  .mac-app .mac-scan-option-fields .job-controls label {
+    flex-basis: 100%;
+  }
+
+  .mac-app .mac-recent-paths .recent-chip {
+    grid-template-columns: 14px minmax(0, 1fr);
+    gap: 0 8px;
+  }
+
+  .mac-app .mac-recent-paths .mac-path-location {
+    grid-column: 2;
   }
 }

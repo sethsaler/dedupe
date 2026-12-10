@@ -8,6 +8,16 @@ import { $, basename, escapeHtml, toast } from "./util.js";
 const RECENT_KEY = "dedupe.recentPaths";
 const WORKERS_KEY = "dedupe.workers";
 const SETTINGS_KEY = "dedupe.scanSettings.v1";
+const macScanOptions = $("macScanOptions");
+const macScanOptionsButton = $("btnMacScanOptions");
+
+function setMacScanOptions(open) {
+  if (!macScanOptions) return;
+  macScanOptions.hidden = !open;
+  macScanOptionsButton.setAttribute("aria-expanded", String(open));
+}
+
+macScanOptionsButton?.addEventListener("click", () => setMacScanOptions(macScanOptions.hidden));
 
 /** Parse scan paths without splitting single folder names that contain commas. */
 function parsePathsInput(raw) {
@@ -121,8 +131,7 @@ function expandScanPanel({ focusId = null } = {}) {
   syncCollapseButtonVisibility();
   if (focusId) {
     const target = $(focusId);
-    const options = target?.closest(".mac-scan-options");
-    if (options) options.open = true;
+    if (target?.closest("#macScanOptions")) setMacScanOptions(true);
     target?.focus();
   }
 }
@@ -291,7 +300,7 @@ const SCAN_PRESETS = {
     on: ["optBlackBorders"],
     tab: "crop",
     badge: "Crops",
-    hint: "Find images and MP4/MOV videos framed by black bars, images framed in white or another flat colour, and screenshots with interface at the edges (status bar, app header, navigation bar, reply field), and suggest a crop for each. Videos are re-encoded when cropped. Duplicates are not checked.",
+    hint: "Suggest crops for flat borders, black bars, and screenshot controls. MP4 and MOV videos are re-encoded when cropped.",
   },
   faces: {
     on: ["optCountFaces"],
@@ -485,18 +494,19 @@ function saveRecent(path) {
 
 function renderRecent() {
   const box = $("recentPaths");
+  const macRecentPaths = $("macRecentPaths");
   const list = loadRecent();
-  if (!list.length) {
-    box.hidden = true;
-    box.innerHTML = "";
-    return;
-  }
-  box.hidden = false;
+  box.hidden = !list.length;
+  if (macRecentPaths) macRecentPaths.hidden = box.hidden;
   box.innerHTML = list
-    .map(
-      (p) =>
-        `<button type="button" class="recent-chip" data-path="${escapeHtml(p)}" title="${escapeHtml(p)}">${escapeHtml(p)}</button>`
-    )
+    .map((p) => {
+      const path = escapeHtml(p);
+      const name = escapeHtml(basename(p.replace(/[\\/]+$/, "")) || p);
+      const label = macRecentPaths
+        ? `<span class="mac-recent-add" aria-hidden="true">+</span><strong class="mac-path-name">${name}</strong><span class="mac-path-location">${path}</span>`
+        : path;
+      return `<button type="button" class="recent-chip" data-path="${path}" title="${path}">${label}</button>`;
+    })
     .join("");
   box.querySelectorAll(".recent-chip").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -555,7 +565,7 @@ $("pathChips")?.addEventListener("click", (event) => {
     return;
   }
   if (event.target.closest("[data-focus-path]")) {
-    if ($("macScanOptions")) $("macScanOptions").open = true;
+    setMacScanOptions(true);
     $("paths").focus();
   }
 });
@@ -576,7 +586,7 @@ function appendPickedPaths(paths, targetEl = $("paths"), { multiline = false } =
   }
   syncSetupConflictHint();
   targetEl.dispatchEvent(new Event(multiline ? "change" : "input", { bubbles: true }));
-  if (targetEl !== $("paths") || !$("macScanOptions") || $("macScanOptions").open) targetEl.focus();
+  if (targetEl !== $("paths") || !macScanOptions?.hidden) targetEl.focus();
 }
 
 const pendingNativePicks = new Map();
@@ -1083,6 +1093,7 @@ export {
   lowResolutionMaxPixels,
   collapseScanPanel,
   expandScanPanel,
+  setMacScanOptions,
   applyCapabilities,
   syncCrossFolderHint,
   syncSetupConflictHint,

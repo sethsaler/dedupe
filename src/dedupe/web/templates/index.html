@@ -54,7 +54,8 @@
         <button type="button" data-mac-kind="all_files">All Files</button>
         <button type="button" data-mac-kind="sets">Sets</button>
       </div>
-      <div class="mac-tools-group" role="group" aria-label="Scan and cleanup tools">
+      <div class="mac-tools-group" role="group" aria-labelledby="macCleanupToolsLabel">
+        <span class="mac-tools-heading" id="macCleanupToolsLabel">Scan &amp; cleanup</span>
         <button type="button" id="macMonitor">Folder Monitoring… <small id="macMonitorStatus" hidden></small></button>
         <button type="button" id="macScanDetails" hidden>Scan Details…</button>
         <button type="button" id="macAllExact" hidden>Preview All Exact Copies…</button>
@@ -107,10 +108,46 @@
           </p>
           <p class="thresh-hint setup-conflict-hint" id="setupConflictHint" hidden role="status"></p>
         {% endmacro %}
+        {% macro scan_goal() %}
+        <div class="field-row scan-goal">
+          <label for="scanPreset">Scan goal</label>
+          <select id="scanPreset" aria-describedby="presetHint">
+            <option value="custom">Custom settings</option>
+            <optgroup label="Duplicates">
+              <option value="cleanup" selected>Find duplicates quickly</option>
+              <option value="deep">Find duplicates and edited copies</option>
+            </optgroup>
+            <optgroup label="Review">
+              <option value="crop">Find images &amp; videos to crop</option>
+              <option value="faces">Find photos with faces</option>
+              <option value="no_humans">Find photos without people</option>
+              <option value="low_resolution">Find low-resolution media</option>
+              <option value="random_review">Spot-check 50 random files</option>
+            </optgroup>
+            <optgroup label="Everything">
+              <option value="checkup">Full library checkup</option>
+            </optgroup>
+          </select>
+          <p class="thresh-hint" id="presetHint">Find exact copies and similar versions, including resized or lightly edited media, across all folders.</p>
+        </div>
+        {% endmacro %}
+        {% macro scan_actions() %}
+        <div class="scan-meta-row scan-action-bar">
+          <span id="scanStatus" class="status muted" aria-live="polite">Ready</span>
+          <div class="actions-row">
+            <button id="btnCollapseScan" class="btn ghost" type="button" hidden>Back to results</button>
+            <button id="btnCancelScan" class="btn ghost" type="button" hidden>Cancel</button>
+            <button id="btnScan" class="btn primary" type="button" data-idle-label="{{ 'Scan Folders' if native_shell else 'Scan' }}">
+              <span class="btn-label">{{ 'Scan Folders' if native_shell else 'Scan' }}</span>
+              {% if native_shell %}<span class="mac-scan-arrow" aria-hidden="true">→</span>{% endif %}
+            </button>
+          </div>
+        </div>
+        {% endmacro %}
         {% if native_shell %}
         <div class="mac-scan-heading">
-          <h1>Find duplicate photos and videos</h1>
-          <p>Choose the folders you want Dedupe to check.</p>
+          <h1>Set up a media scan</h1>
+          <p>Choose what to scan and what Dedupe should look for.</p>
         </div>
         <div class="mac-path-picker" id="macPathPicker">
           <div class="path-chips" id="pathChips" hidden aria-label="Selected scan folders and files"></div>
@@ -120,13 +157,15 @@
           </div>
         </div>
         {{ scan_path_hints() }}
+        {{ scan_goal() }}
         <div class="mac-scan-command">
-          <details class="mac-scan-options" id="macScanOptions">
-            <summary class="btn ghost">
-              <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M4 7h6m4 0h6M4 17h10m4 0h2"/><circle cx="12" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg>
-              Scan Options
-            </summary>
-            <div class="mac-scan-option-fields">
+          <button type="button" class="btn ghost" id="btnMacScanOptions" aria-expanded="false" aria-controls="macScanOptions">
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"><path d="M4 7h6m4 0h6M4 17h10m4 0h2"/><circle cx="12" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg>
+            Scan Options
+          </button>
+          {{ scan_actions() }}
+        </div>
+        <div class="mac-scan-option-fields" id="macScanOptions" hidden>
         {% endif %}
         <div class="field-row path-row">
           <label for="paths">{{ 'Paste paths or choose files' if native_shell else 'Folders or files to scan' }}</label>
@@ -150,7 +189,14 @@
           {% if not native_shell %}
           <div class="path-chips" id="pathChips" hidden aria-label="Selected scan folders and files"></div>
           {% endif %}
+          {% if native_shell %}
+          <div class="mac-recent-paths" id="macRecentPaths" hidden>
+            <span id="macRecentPathsLabel">Recent paths</span>
+            <div class="recent-paths" id="recentPaths" role="group" aria-labelledby="macRecentPathsLabel" hidden></div>
+          </div>
+          {% else %}
           <div class="recent-paths" id="recentPaths" hidden></div>
+          {% endif %}
           {% if not native_shell %}
           {{ scan_path_hints() }}
           {% endif %}
@@ -158,36 +204,16 @@
 
         <section class="protected-setup" aria-label="Protected library">
           <div class="field-row">
-            <label for="protectedFolders">Compare against a protected library (optional, one folder per line)</label>
+            <label for="protectedFolders">{{ 'Protected library' if native_shell else 'Compare against a protected library (optional, one folder per line)' }}</label>
             <div class="textarea-pick-row">
-              <textarea id="protectedFolders" rows="2" placeholder="~/Pictures/Archive" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+              <textarea id="protectedFolders" rows="2" placeholder="~/Pictures/Archive" aria-describedby="protectedFoldersHint" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
               <button type="button" class="btn ghost path-pick-sm" id="btnPickProtected" title="Choose protected folders">Folders…</button>
             </div>
           </div>
-          <p class="thresh-hint">These folders are included in the comparison. Their files cannot be removed or moved; only the cleanup folders above can change.</p>
+          <p class="thresh-hint" id="protectedFoldersHint">{% if native_shell %}One folder per line. Dedupe compares these folders and protects their files from moves and removals.{% else %}These folders are included in the comparison. Their files cannot be removed or moved; only the cleanup folders above can change.{% endif %}</p>
         </section>
 
-        <div class="field-row">
-          <label for="scanPreset">Scan goal</label>
-          <select id="scanPreset">
-            <option value="custom">Custom settings</option>
-            <optgroup label="Duplicates">
-              <option value="cleanup" selected>Find duplicates quickly</option>
-              <option value="deep">Find duplicates and edited copies</option>
-            </optgroup>
-            <optgroup label="Review">
-              <option value="crop">Find images &amp; videos to crop</option>
-              <option value="faces">Find photos with faces</option>
-              <option value="no_humans">Find photos without people</option>
-              <option value="low_resolution">Find low-resolution media</option>
-              <option value="random_review">Spot-check 50 random files</option>
-            </optgroup>
-            <optgroup label="Everything">
-              <option value="checkup">Full library checkup</option>
-            </optgroup>
-          </select>
-          <p class="thresh-hint" id="presetHint">Find exact copies and similar versions, including resized or lightly edited media, across all folders.</p>
-        </div>
+        {% if not native_shell %}{{ scan_goal() }}{% endif %}
         <section class="saved-jobs" id="savedJobs" aria-label="Saved cleanup jobs">
           <h2 class="setup-heading">Saved cleanup jobs</h2>
           <div class="job-controls">
@@ -210,7 +236,9 @@
         </section>
         <div class="options-heading">
           <h2>Scan settings</h2>
+          {% if not native_shell %}
           <p class="thresh-hint">Every setting is shown here. Pick a goal above, or adjust anything directly — then Scan, pinned below.</p>
+          {% endif %}
         </div>
 
         <div class="options" id="optionsPanel" aria-label="Scan settings">
@@ -337,22 +365,10 @@
           <p class="thresh-hint settings-note">Each launch starts with Find duplicates quickly. Other scan preferences and recent folders are remembered in this browser only.</p>
         </div>
         {% if native_shell %}
-            </div>
-          </details>
-        {% endif %}
-
-        <div class="scan-meta-row scan-action-bar">
-          <span id="scanStatus" class="status muted" aria-live="polite">Ready</span>
-          <div class="actions-row">
-            <button id="btnCollapseScan" class="btn ghost" type="button" hidden>Back to results</button>
-            <button id="btnCancelScan" class="btn ghost" type="button" hidden>Cancel</button>
-            <button id="btnScan" class="btn primary" type="button" data-idle-label="{{ 'Scan Folders' if native_shell else 'Scan' }}">
-              <span class="btn-label">{{ 'Scan Folders' if native_shell else 'Scan' }}</span>
-              {% if native_shell %}<span class="mac-scan-arrow" aria-hidden="true">→</span>{% endif %}
-            </button>
-          </div>
         </div>
-        {% if native_shell %}</div>{% endif %}
+        {% else %}
+        {{ scan_actions() }}
+        {% endif %}
       </div>
 
       <div class="progress-wrap" id="progressWrap" hidden>
@@ -853,7 +869,9 @@
         <h2 id="historyTitle">Cleanup history</h2>
         <button type="button" class="btn ghost" id="btnCloseHistory">Close</button>
       </div>
+      {% if not native_shell %}
       <p class="muted">Restore previous cleanups or reconsider files marked as different.</p>
+      {% endif %}
       <div id="historyList"></div>
       <div id="historyStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
     </div>

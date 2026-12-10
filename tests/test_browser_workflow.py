@@ -873,8 +873,8 @@ def test_mac_review_previews_trash_and_restores_files(
         page.goto(url, wait_until="domcontentloaded")
         shell = page.locator("body.mac-app")
         expect(shell).to_have_attribute("data-mac-view", "setup")
-        expect(page.get_by_role("heading", name="Find duplicate photos and videos")).to_be_visible()
-        page.locator("#macScanOptions > summary").click()
+        expect(page.get_by_role("heading", name="Set up a media scan")).to_be_visible()
+        page.get_by_role("button", name="Scan Options").click()
         page.locator("#paths").fill(str(duplicate_images))
         page.locator("#btnScan").click()
 
@@ -883,6 +883,19 @@ def test_mac_review_previews_trash_and_restores_files(
         expect(exact).to_have_attribute("aria-selected", "true")
         expect(page.locator("#members .card")).to_have_count(2)
         expect(page.locator("#macReviewSource")).to_have_text(duplicate_images.name)
+
+        page.locator("#members .thumb-wrap").first.click()
+        expect(page.locator("#lightbox")).to_be_visible()
+        page.locator("#lbClose").click()
+
+        page.locator("#macMoreTools").click()
+        page.locator("#macHistory").click()
+        expect(page.locator("#historyTitle")).to_be_visible()
+        page.locator("#btnCloseHistory").click()
+        page.locator("#macMoreTools").click()
+        page.locator("#macShortcuts").click()
+        expect(page.locator("#helpTitle")).to_be_visible()
+        page.locator("#helpClose").click()
 
         page.locator("#macMoreTools").click()
         page.get_by_role("button", name="All Files", exact=True).click()
@@ -910,9 +923,55 @@ def test_mac_review_previews_trash_and_restores_files(
         expect(shell).to_have_attribute("data-mac-view", "review")
         page.locator("#macNewScan").click()
         expect(shell).to_have_attribute("data-mac-view", "setup")
+        page.set_viewport_size({"width": 390, "height": 592})
+        expect(page.locator("#btnScan")).to_be_in_viewport()
         page.locator("#btnCollapseScan").click()
         expect(shell).to_have_attribute("data-mac-view", "review")
         assert errors == []
+
+
+@pytest.mark.e2e
+def test_mac_scan_options_fit_with_long_recent_paths(
+    page, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DEDUPE_NATIVE_SHELL", "1")
+    long_path = "/Users/test/Library/Mobile Documents/" + "Long archive folder/" * 12 + "Photos"
+    page.add_init_script(
+        f"localStorage.setItem('dedupe.recentPaths', {json.dumps(json.dumps([long_path]))})"
+    )
+    page.emulate_media(color_scheme="dark")
+    page.set_viewport_size({"width": 390, "height": 600})
+    app = create_app(review_session_path=tmp_path / "review.json")
+
+    with _serve_app(app) as url:
+        page.goto(url, wait_until="domcontentloaded")
+        toggle = page.get_by_role("button", name="Scan Options")
+        options = page.locator("#macScanOptions")
+        panel = page.locator("#scanPanel")
+        expect(options).to_be_hidden()
+        expect(page.get_by_label("Scan goal")).to_be_visible()
+        toggle.press("Enter")
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        expect(options).to_be_visible()
+        expect(page.get_by_label("Scan goal")).to_have_css("appearance", "none")
+        expect(page.locator("#cleanupJob")).to_have_css("height", "36px")
+
+        recent = page.locator("#recentPaths .recent-chip")
+        expect(recent).to_have_attribute("title", long_path)
+        expect(recent.locator(".mac-path-name")).to_have_text("Photos")
+        recent.click()
+        expect(page.locator("#paths")).to_have_value(long_path)
+        expect(page.locator("#pathChips")).to_contain_text("Photos")
+
+        for width in (390, 640, 900):
+            page.set_viewport_size({"width": width, "height": 600})
+            assert panel.evaluate("(panel) => panel.scrollWidth === panel.clientWidth")
+            assert options.evaluate("(options) => options.scrollWidth === options.clientWidth")
+        panel.evaluate("(panel) => panel.scrollTop = panel.scrollHeight")
+        expect(page.locator("#btnScan")).to_be_in_viewport()
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        expect(options).to_be_hidden()
 
 
 @pytest.mark.e2e
@@ -1150,14 +1209,17 @@ def test_clicking_a_triage_picture_trashes_it_and_its_trash_button_enlarges(
 
 
 @pytest.mark.e2e
+@pytest.mark.parametrize("native_shell", [False, True], ids=["browser", "mac"])
 def test_crop_zone_toggles_per_card_and_for_the_whole_review(
-    page, tmp_path: Path
+    page, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_shell: bool
 ) -> None:
     """A suggested crop zone can be hidden to see the untouched picture and
     shown again, one card at a time or for every card together."""
     from dedupe.borders import BORDER_SIGNATURE
     from dedupe.grouping import build_crop_groups
 
+    if native_shell:
+        monkeypatch.setenv("DEDUPE_NATIVE_SHELL", "1")
     media = tmp_path / "media"
     media.mkdir()
     records = []
@@ -1192,7 +1254,11 @@ def test_crop_zone_toggles_per_card_and_for_the_whole_review(
     with _serve_app(app) as url:
         page.goto(url, wait_until="domcontentloaded")
         page.locator("#results").wait_for(state="visible", timeout=10_000)
-        page.locator('.tab[data-kind="crop"]').click()
+        if native_shell:
+            page.locator("#macMoreTools").click()
+            page.get_by_role("button", name="Crop Suggestions", exact=True).click()
+        else:
+            page.locator('.tab[data-kind="crop"]').click()
         page.locator(".group-item").first.click()
         cards = page.locator("#members .crop-card")
         expect(cards).to_have_count(2)
@@ -1228,6 +1294,12 @@ def test_crop_zone_toggles_per_card_and_for_the_whole_review(
         expect(cards.nth(0).locator(".crop-box")).to_be_visible()
         expect(cards.nth(1).locator(".crop-box")).to_be_visible()
         expect(page.locator("#btnToggleCropZones")).to_have_text("Hide crop zones")
+        if native_shell:
+            cards.nth(1).locator(".name").click()
+            page.keyboard.press("e")
+            expect(page.locator("#cropEditor")).to_be_visible()
+            page.locator("#ceClose").click()
+            expect(page.locator("#cropEditor")).to_be_hidden()
 
 
 @pytest.mark.e2e

@@ -168,7 +168,7 @@ export async function startScan(overrides = {}) {
     : parsePathsInput(settings.paths);
   if (!paths.length) {
     toast("Enter at least one folder path");
-    ($("macScanOptions") && !$("macScanOptions").open ? $("btnPickFolder") : $("paths")).focus();
+    ($("macScanOptions")?.hidden ? $("btnPickFolder") : $("paths")).focus();
     return;
   }
   settings.paths = paths;
