@@ -695,8 +695,9 @@ def test_selection_change_after_preview_is_rejected(tmp_path: Path) -> None:
 
 
 def test_action_endpoint_combines_exact_and_similar_with_tabulated_counts(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     records = []
     for name, contents in (
         ("exact-a.jpg", b"same"),
@@ -722,16 +723,11 @@ def test_action_endpoint_combines_exact_and_similar_with_tabulated_counts(
     app = create_app(result)
     client = app.test_client()
     scan_id = client.get("/api/status").get_json()["scan_id"]
+    headers = {"X-Dedupe-Token": app.config["DEDUPE_CSRF_TOKEN"]}
+    action = {"action": "trash", "scan_id": scan_id, "kinds": "duplicates"}
 
     response = client.post(
-        "/api/action",
-        json={
-            "action": "trash",
-            "dry_run": True,
-            "scan_id": scan_id,
-            "kinds": "duplicates",
-        },
-        headers={"X-Dedupe-Token": app.config["DEDUPE_CSRF_TOKEN"]},
+        "/api/action", json={**action, "dry_run": True}, headers=headers,
     )
 
     assert response.status_code == 200
@@ -743,6 +739,37 @@ def test_action_endpoint_combines_exact_and_similar_with_tabulated_counts(
         "no_humans": 0,
         "unique_total": 2,
     }
+    exact = next(group for group in result.groups if group.kind == GroupKind.EXACT)
+    changed = Path(exact.selected_for_removal[0])
+    before = changed.stat()
+    changed.write_bytes(b"edit")
+    os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    def move_to_test_trash(source, batch=None):
+        return source.rename(source.with_suffix(".trashed"))
+
+    monkeypatch.setattr(actions_module, "_send_to_trash", move_to_test_trash)
+    execution = client.post(
+        "/api/action",
+        json={**action, "dry_run": False, "preview_token": payload["preview_token"]},
+        headers=headers,
+    )
+    assert execution.status_code == 409
+    assert execution.get_json()["preview_stale_reason"] == "changed"
+    assert all(Path(record.path).exists() for record in records)
+
+    refreshed = client.post(
+        "/api/action", json={**action, "dry_run": True}, headers=headers,
+    ).get_json()
+    assert refreshed["success_count"] == refreshed["fail_count"] == 1
+    execution = client.post(
+        "/api/action",
+        json={**action, "dry_run": False, "preview_token": refreshed["preview_token"]},
+        headers=headers,
+    ).get_json()
+    assert execution["success_count"] == 1
+    assert execution["fail_count"] == 0
+    assert changed.read_bytes() == b"edit"
 
 
 def test_action_count_assigns_exact_similar_overlap_only_once(tmp_path: Path) -> None:

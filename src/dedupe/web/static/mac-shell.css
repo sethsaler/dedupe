@@ -180,8 +180,7 @@
 
 .mac-app > .app > :is(.topbar, #emptyState),
 .mac-app:not([data-mac-view="review"]) > .app > :is(#results, #actionBar),
-.mac-app:is([data-mac-view="setup"], [data-mac-view="progress"]) .mac-toolbar,
-.mac-app[data-mac-view="result"] #scanPanel {
+.mac-app:is([data-mac-view="setup"], [data-mac-view="progress"]) .mac-toolbar {
   display: none;
 }
 
@@ -354,6 +353,7 @@
   flex: 0 0 auto;
   min-height: 63px;
   display: flex;
+  flex-flow: row wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -367,7 +367,7 @@
   animation: none;
 }
 
-.mac-app[data-mac-view="review"] > .app > #actionBar.no-actions:not([aria-busy="true"]),
+.mac-app[data-mac-view="review"] > .app > #actionBar.no-actions:not([aria-busy="true"]):not(:has(#macActionResult:not([hidden]))),
 .mac-app #actionBar > :is(#btnTrashAllExact, #btnTrashExact, #btnTrashSimilar, #btnTrashReview, #boardKeysHint) {
   display: none;
 }
@@ -375,6 +375,7 @@
 .mac-action-summary {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 9px;
   font: 400 13px/19px var(--mac-ui);
   color: var(--mac-muted);
@@ -391,7 +392,7 @@
   margin-inline-start: auto;
 }
 
-#macPreviewTrash { order: 1; }
+#macMoveToTrash { order: 1; margin-inline-start: auto; }
 
 .mac-app[data-mac-view="setup"] #sessionStatus {
   width: min(600px, 100%);

@@ -1419,6 +1419,10 @@ function flushListSelection(id) {
   return promise;
 }
 
+function flushPendingListSelections() {
+  return Promise.all(listSelectionInFlight.values());
+}
+
 // —— Event delegation on #members (standard member & triage cards) ——
 (function wireMembersDelegation() {
   const box = $("members");
@@ -2219,6 +2223,7 @@ $("btnMediaDetails").addEventListener("click", () => {
 });
 
 export {
+  flushPendingListSelections,
   selectGroup,
   renderMembers,
   restartMemberList,

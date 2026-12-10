@@ -135,7 +135,7 @@ from .native_picker import pick_native_paths
 
 # Increment when adding/changing browser-facing API routes. The macOS launcher uses
 # this to avoid pairing static files from the working tree with a stale Flask process.
-WEB_API_VERSION = 36
+WEB_API_VERSION = 37
 PREVIEW_TOKEN_TTL_SECONDS = 600
 KEEP_WHOLE_MARKER = "keep_whole"
 
@@ -5340,7 +5340,12 @@ def create_app(
                         for group in scoped_groups
                     ]
 
-                def run_action_parts(part_dry_run: bool, *, verify_hashes: bool = True):
+                def run_action_parts(
+                    part_dry_run: bool,
+                    *,
+                    verify_hashes: bool = True,
+                    eligible_paths: set[str] | None = None,
+                ):
                     if action != "trash":
                         return [
                             apply_actions(
@@ -5359,8 +5364,11 @@ def create_app(
                         partitions.append(
                             (review_paths, "quarantine", special_quarantine)
                         )
-                    if trash_paths:
-                        partitions.append((trash_paths, "trash", None))
+                    eligible_trash = trash_paths if eligible_paths is None else (
+                        trash_paths & eligible_paths
+                    )
+                    if eligible_trash:
+                        partitions.append((eligible_trash, "trash", None))
                     return [
                         apply_actions(
                             groups_selecting(paths),
@@ -5375,7 +5383,10 @@ def create_app(
                         for paths, part_action, part_destination in partitions
                     ]
 
-                preview_results = run_action_parts(True, verify_hashes=dry_run)
+                # Recheck the entire combined batch before spending its token. An
+                # exact copy or keeper can change even if its metadata still matches.
+                combined_trash = action == "trash" and kinds_raw == "duplicates"
+                preview_results = run_action_parts(True, verify_hashes=dry_run or combined_trash)
                 preview_result = ActionResult(dry_run=True, action=action)
                 preview_result.items = [
                     item for partial in preview_results for item in partial.items
@@ -5397,7 +5408,11 @@ def create_app(
                         verdict = consume_preview_token(data.get("preview_token"), manifest)
                         if verdict != "valid":
                             return jsonify(stale_preview_payload(verdict)), 409
-                    executed_results = run_action_parts(False, verify_hashes=True)
+                    executed_results = run_action_parts(
+                        False,
+                        eligible_paths={item.path for item in preview_result.items if item.ok}
+                        if combined_trash else None,
+                    )
                     action_result = ActionResult(dry_run=False, action=action)
                     action_result.items = [
                         item for partial in executed_results for item in partial.items

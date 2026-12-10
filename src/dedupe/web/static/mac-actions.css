@@ -1,13 +1,13 @@
 /* Native file-action sheets and the cleanup result. */
 .mac-app {
-  --mac-action-danger: #a4283b;
+  --mac-action-danger: #a4223c;
   --mac-action-success-ink: #28644d;
   --mac-action-success-fill: #e9f4ed;
 }
 
 @supports (color: light-dark(#000, #fff)) {
   .mac-app {
-    --mac-action-danger: light-dark(#a4283b, #b73349);
+    --mac-action-danger: light-dark(#a4223c, #b73349);
     --mac-action-success-ink: light-dark(#28644d, #a1dcc0);
     --mac-action-success-fill: light-dark(#e9f4ed, #263e35);
   }
@@ -198,79 +198,68 @@
   outline-offset: 2px;
 }
 
+.mac-app .mac-trash-button {
+  color: #fff;
+  background: var(--mac-action-danger);
+  border-color: var(--mac-action-danger);
+}
+
+.mac-app .mac-trash-button:hover:not(:disabled) {
+  background: var(--mac-action-danger);
+  filter: brightness(0.94);
+}
+
 .mac-app .mac-action-result {
-  width: min(550px, calc(100% - 48px));
-  min-height: 0;
-  margin: 0 auto;
-  padding: clamp(32px, 10vh, 67px) 0 24px;
+  flex: 1 0 100%;
   display: flex;
-  flex-direction: column;
-  gap: 22px;
-  text-align: center;
-  color: var(--mac-ink);
-  overflow: auto;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .mac-app .mac-action-result-heading {
   display: flex;
-  flex-direction: column;
+  flex: 1 1 0;
+  flex-wrap: wrap;
+  min-width: 0;
   align-items: center;
   gap: 10px;
+  color: var(--mac-muted);
+  font: 400 13px/19px var(--mac-ui);
 }
 
 .mac-app .mac-action-result-icon {
   display: grid;
   place-items: center;
-  width: 54px;
-  height: 54px;
-  border-radius: 10px;
+  flex: 0 0 24px;
+  height: 24px;
+  border-radius: 6px;
   color: var(--mac-action-success-ink);
   background: var(--mac-action-success-fill);
 }
 
 .mac-app #macActionResultTitle {
-  margin: 0;
-  color: var(--mac-ink);
-  font: 590 31px/38px var(--mac-ui);
-  letter-spacing: -0.032em;
-}
-
-.mac-app #macActionResultTitle:focus {
-  outline: none;
-}
-
-.mac-app #macActionResultSize {
-  margin: 0;
-  color: var(--mac-muted);
-  font: 400 15px/20px var(--mac-ui);
-}
-
-.mac-app .mac-action-result-counts {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-items: baseline;
-  gap: 8px;
-  margin: 0;
-  padding: 16px 12px;
-  border: 1px solid var(--mac-line);
-  border-radius: 12px;
-  background: var(--mac-panel);
-  color: var(--mac-muted);
-  font: 590 13px/19px var(--mac-ui);
-}
-
-.mac-app .mac-action-result-counts strong {
   color: var(--mac-ink);
   font-size: 14px;
-  font-weight: 510;
+  font-weight: 590;
 }
 
-.mac-app .mac-action-result-buttons {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 10px;
+.mac-app .mac-preview-blocked {
+  display: grid;
+  gap: 5px;
+  margin: 0 0 7px;
+  padding: 0;
+  list-style: none;
+  color: var(--mac-muted);
+  font: 400 13px/18px var(--mac-ui);
+}
+
+.mac-app .mac-preview-blocked li > * { overflow-wrap: anywhere; }
+.mac-app #modalBackdrop .review-sheet .mac-preview-blocked strong {
+  text-align: end;
+  color: var(--mac-action-danger);
+  color: light-dark(#8a283c, #ffafbb);
 }
 
 /* Utility sheets use the same hierarchy as confirmations. */

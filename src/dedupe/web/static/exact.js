@@ -254,7 +254,7 @@ function syncExactSelectionState(g) {
 
 // —— Serialized selection updates per group ——
 const pendingExactSelection = new Map();
-const exactSelectionInFlight = new Set();
+const exactSelectionInFlight = new Map();
 
 function applyExactSelection(g, wanted) {
   if (state.scanning || state.actionBusy) {
@@ -281,9 +281,13 @@ function applyExactSelection(g, wanted) {
   return true;
 }
 
-async function flushExactSelection(id) {
-  if (exactSelectionInFlight.has(id)) return;
-  exactSelectionInFlight.add(id);
+function flushExactSelection(id) {
+  if (!exactSelectionInFlight.has(id)) {
+    exactSelectionInFlight.set(id, writeExactSelection(id));
+  }
+}
+
+async function writeExactSelection(id) {
   try {
     while (pendingExactSelection.has(id)) {
       const selected = pendingExactSelection.get(id);
@@ -316,6 +320,10 @@ async function flushExactSelection(id) {
   } finally {
     exactSelectionInFlight.delete(id);
   }
+}
+
+function flushPendingExactSelections() {
+  return Promise.all(exactSelectionInFlight.values());
 }
 
 function unloadVideos(container) {
@@ -489,4 +497,4 @@ function renderExactReview(g) {
   });
 }
 
-export { renderExactReview, syncCopyRow, syncExactSelectionState };
+export { flushPendingExactSelections, renderExactReview, syncCopyRow, syncExactSelectionState };
