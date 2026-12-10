@@ -695,7 +695,7 @@ async function selectGroup(id, { silent = false, preservePlayback = false } = {}
     random_review: "Random review",
     faces: "Faces",
     sets: "Set · same subject or shoot",
-    crop: "Crop · images & videos · borders & screen bars",
+    crop: NATIVE_SHELL ? "Crop suggestions" : "Crop · images & videos · borders & screen bars",
     similar: "Similar",
     all_files: `All files${g.root ? ` · ${basename(g.root)}` : ""}`,
   }[g.kind] || g.kind;

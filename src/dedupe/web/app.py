@@ -135,7 +135,7 @@ from .native_picker import pick_native_paths
 
 # Increment when adding/changing browser-facing API routes. The macOS launcher uses
 # this to avoid pairing static files from the working tree with a stale Flask process.
-WEB_API_VERSION = 35
+WEB_API_VERSION = 36
 PREVIEW_TOKEN_TTL_SECONDS = 600
 KEEP_WHOLE_MARKER = "keep_whole"
 

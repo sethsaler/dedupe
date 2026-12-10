@@ -6,6 +6,7 @@
   --mac-ink: light-dark(#172738, #eef4fb);
   --mac-muted: light-dark(#506276, #b5c4d4);
   --mac-line: light-dark(#d8e1e8, #405265);
+  --mac-control: light-dark(#78899a, #75879a);
   --mac-accent: light-dark(#205593, #a8cfff);
   --mac-wash: light-dark(#e5eff9, #303f54);
   --mac-primary: light-dark(#205593, #245e9f);
@@ -16,19 +17,28 @@
   --lt-table: var(--mac-panel);
   --lt-loupe: var(--mac-soft);
   --lt-sleeve: var(--mac-line);
-  --lt-control-border: var(--mac-line);
+  --lt-control-border: var(--mac-control);
   --lt-graphite: var(--mac-muted);
   --lt-faint: var(--mac-muted);
   --lt-ink: var(--mac-ink);
   --lt-focus: var(--mac-accent);
+  --lt-pencil: var(--mac-danger);
+  --lt-danger-fill: #a4283b;
   --bg: var(--mac-bg);
+  --bg-elev: var(--mac-panel);
   --panel: var(--mac-panel);
   --panel-2: var(--mac-soft);
-  --border: var(--mac-line);
+  --panel-hover: var(--mac-soft);
+  --media-mat: var(--mac-soft);
+  --border: var(--mac-control);
   --border-soft: var(--mac-line);
   --text: var(--mac-ink);
   --muted: var(--mac-muted);
   --faint: var(--mac-muted);
+  --accent: var(--mac-accent);
+  --accent-soft: var(--mac-wash);
+  --brand: var(--mac-primary);
+  --danger: var(--mac-danger);
   background: var(--mac-bg);
   color: var(--mac-ink);
   font-family: var(--mac-ui);
@@ -43,6 +53,7 @@
     --mac-ink: #172738;
     --mac-muted: #506276;
     --mac-line: #d8e1e8;
+    --mac-control: #78899a;
     --mac-accent: #205593;
     --mac-wash: #e5eff9;
     --mac-primary: #205593;
@@ -56,6 +67,7 @@
     --mac-ink: #eef4fb;
     --mac-muted: #b5c4d4;
     --mac-line: #405265;
+    --mac-control: #75879a;
     --mac-accent: #a8cfff;
     --mac-wash: #303f54;
     --mac-primary: #245e9f;
@@ -70,12 +82,88 @@
       --mac-ink: #eef4fb;
       --mac-muted: #b5c4d4;
       --mac-line: #405265;
+      --mac-control: #75879a;
       --mac-accent: #a8cfff;
       --mac-wash: #303f54;
       --mac-primary: #245e9f;
       --mac-danger: #db7790;
     }
   }
+}
+
+.mac-app :is(.btn, .tab, .guide-trigger, .mac-tools-group button) {
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.mac-app .btn {
+  min-height: 35px;
+  padding: 6px 11px;
+  border: 1px solid var(--mac-line);
+  border-radius: 8px;
+  background: var(--mac-panel);
+  color: var(--mac-ink);
+  box-shadow: none;
+  font: 600 13px/18px var(--mac-ui);
+  letter-spacing: normal;
+  text-transform: none;
+  transition: none;
+}
+
+.mac-app .btn:not(:disabled):hover {
+  background-color: var(--mac-soft);
+}
+
+.mac-app .btn.primary-soft,
+.mac-app .btn[aria-pressed="true"]:not(.danger) {
+  background-color: var(--mac-wash);
+  color: var(--mac-accent);
+}
+
+.mac-app .btn.primary,
+.mac-app .btn.danger {
+  border-color: transparent;
+  background: var(--mac-primary);
+  color: #fff;
+}
+
+.mac-app .btn.danger {
+  background: var(--lt-danger-fill);
+}
+
+.mac-app .btn.primary:not(:disabled):hover {
+  background-color: var(--mac-primary);
+  filter: brightness(1.12);
+}
+
+.mac-app .btn.danger:not(:disabled):hover {
+  background-color: var(--lt-danger-fill);
+  filter: brightness(1.12);
+}
+
+.mac-app select {
+  appearance: none;
+  -webkit-appearance: none;
+  min-height: 35px;
+  max-width: 100%;
+  padding: 6px 28px 6px 10px;
+  border: 1px solid var(--mac-control);
+  border-radius: 8px;
+  background-color: var(--mac-panel);
+  background-image:
+    linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: right 14px center, right 10px center;
+  background-size: 4px 4px;
+  background-repeat: no-repeat;
+  color: var(--mac-ink);
+  font: 400 13px/18px var(--mac-ui);
+  text-overflow: ellipsis;
+}
+
+.mac-app :is(.btn, select, textarea, input):focus-visible {
+  outline: 2px solid var(--mac-accent);
+  outline-offset: 2px;
 }
 
 .mac-app > .app,
@@ -131,9 +219,9 @@
 .mac-toolbar {
   display: flex;
   align-items: center;
-  gap: 20px;
-  flex: 0 0 65px;
-  padding: 0 21px;
+  flex: 0 0 58px;
+  gap: 12px;
+  padding: 0 16px;
   border-bottom: 1px solid var(--mac-line);
   background: var(--mac-panel);
 }
@@ -204,8 +292,8 @@
 
 .mac-tools-popover {
   position: fixed;
-  inset: 57px 22px auto auto;
-  max-height: calc(100dvh - 68px);
+  inset: 52px 16px auto auto;
+  max-height: calc(100dvh - 64px);
   width: 318px;
   max-width: calc(100vw - 44px);
   overflow: auto;
@@ -225,8 +313,8 @@
 
 .mac-tools-group { display: grid; }
 .mac-tools-group + .mac-tools-group {
-  margin-top: 4px;
-  padding-top: 4px;
+  margin-top: 6px;
+  padding-top: 6px;
   border-top: 1px solid var(--mac-line);
 }
 

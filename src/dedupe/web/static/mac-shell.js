@@ -2,7 +2,7 @@
 
 import { dismissMacActionResult } from "./actions.js";
 import { switchTab } from "./scan.js";
-import { expandScanPanel } from "./settings.js";
+import { expandScanPanel, setMacScanOptions } from "./settings.js";
 import { state } from "./state.js";
 import { $, basename, formatBytes, hideOverlay, isOverlayOpen, showOverlay, toast } from "./util.js";
 
@@ -85,10 +85,7 @@ function initMacShell() {
     dismissMacActionResult();
     expandScanPanel();
     syncView();
-    if (options) {
-      const scanOptions = scanPanel.querySelector(".mac-scan-options");
-      if (scanOptions) scanOptions.open = true;
-    }
+    if (options) setMacScanOptions(true);
     $(focusId)?.focus();
   }
 
