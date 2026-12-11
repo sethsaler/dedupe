@@ -1099,3 +1099,95 @@
     contain-intrinsic-size: auto 220px;
   }
 }
+
+/* Keep the common detector combinations and monitoring on the first screen. */
+.quick-checks {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.quick-checks button {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  justify-content: center;
+  min-height: 42px;
+  border: 1px solid var(--mac-line, var(--lt-sleeve));
+  border-radius: 8px;
+  background: var(--mac-panel, var(--lt-table));
+  color: var(--lt-ink);
+  font: 550 13px/18px var(--lt-ui);
+  cursor: pointer;
+}
+
+.quick-checks button[aria-pressed="true"] {
+  background: var(--mac-wash, var(--lt-ink));
+  color: var(--mac-accent, var(--lt-table));
+  border-color: currentColor;
+}
+
+.quick-checks svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+
+.quick-checks button:hover { box-shadow: inset 0 0 0 1px currentColor; }
+.quick-checks button:focus-visible { outline: 2px solid var(--lt-focus); outline-offset: 2px; }
+.quick-watch:not([hidden]) {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 3px 8px;
+  color: var(--lt-graphite);
+  font: 400 13px/18px var(--lt-ui);
+}
+.quick-watch label {
+  display: flex;
+  grid-column: 1 / -1;
+  gap: 8px;
+  align-items: center;
+  font-weight: 600;
+  color: var(--lt-ink);
+  cursor: pointer;
+}
+.quick-watch input[type="checkbox"] {
+  margin: 0;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--mac-primary, var(--lt-ink));
+}
+.quick-watch :is(span, input[type="text"]) { grid-column: 2; }
+.quick-watch input[type="text"] {
+  margin-top: 5px;
+  min-height: 36px;
+  font: inherit;
+  color: var(--lt-ink);
+  border: 1px solid var(--lt-control-border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: var(--lt-table);
+}
+
+body:not(.mac-app) #scanMain { gap: 16px; }
+body:not(.mac-app) #scanMain .field-row { gap: 7px; }
+body:not(.mac-app) #scanMain :is(.protected-setup .field-row, .saved-jobs) { padding-top: 0; }
+body:not(.mac-app) #scanMain :is(#presetHint, #protectedFoldersHint, #jobHint) { margin: 3px 0; }
+@media (min-width: 840px) {
+  body:not(.mac-app) .scan-panel .scan-goal {
+    display: grid;
+    grid-template-columns: minmax(232px, 1fr) minmax(492px, 2fr);
+    align-items: center;
+  }
+  body:not(.mac-app) .scan-goal :is(label, p) { grid-column: 1 / -1; }
+  body:not(.mac-app) .quick-checks { margin: 0; }
+}
+
+@media (max-width: 535px) {
+  .quick-checks { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .quick-checks button { min-height: 35px; }
+}

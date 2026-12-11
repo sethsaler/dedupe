@@ -11,9 +11,9 @@ import {
   updateWorkersUI,
   workersEl,
 } from "./settings.js";
-import { state } from "./state.js";
+import { NATIVE_SHELL, state } from "./state.js";
 import { syncRangeInput } from "./theme.js";
-import { $, basename, escapeHtml, formatDuration, toast } from "./util.js";
+import { $, announceToast, basename, escapeHtml, formatDuration, toast } from "./util.js";
 
 // —— Per-folder parallel scan streams ——
 function renderStreams(streams, scanning) {
@@ -328,7 +328,7 @@ async function refreshStatus(payload = null, { handleGroups = true } = {}) {
   }
 
   // Gate dependency-bound scan options (OpenCV/Photon/ffmpeg) once known.
-  if (s.capabilities && s.capabilities !== state.capabilities) {
+  if (s.capabilities && JSON.stringify(s.capabilities) !== JSON.stringify(state.capabilities)) {
     state.capabilities = s.capabilities;
     applyCapabilities(s.capabilities);
   }
@@ -490,16 +490,16 @@ async function refreshStatus(payload = null, { handleGroups = true } = {}) {
     !s.scanning
     && Boolean(s.progress?.done)
     && (scanCompleted || !Number.isFinite(version) || state.loadedGroupsVersion !== version);
-  if (handleGroups && s.has_result && (versionChanged || needsFinalLoad)) {
+  if (handleGroups && !(NATIVE_SHELL && s.scanning) && s.has_result && (versionChanged || needsFinalLoad)) {
     await loadGroups({ preserveSelection: s.scanning });
   }
   syncCollapseButtonVisibility();
   if (s.scanning || s.summary?.group_count > 0 || !$("results").hidden) {
-    if (!$("scanCollapsePaths").textContent) {
+    if (scanCompleted || !$("scanCollapsePaths").textContent) {
       const paths = (s.scan_settings?.paths || s.review_session?.roots || []).join(", ");
       if (paths) $("scanCollapsePaths").textContent = paths;
     }
-    if ($("scanCollapseGoal").hidden && s.scan_settings) {
+    if ((scanCompleted || $("scanCollapseGoal").hidden) && s.scan_settings) {
       $("scanCollapseGoal").textContent = scanGoalShortLabel(s.scan_settings);
       $("scanCollapseGoal").hidden = false;
     }
@@ -510,7 +510,10 @@ async function refreshStatus(payload = null, { handleGroups = true } = {}) {
   }
   if (scanCompleted) {
     if (s.error) toast(s.error, "error");
-    else toast(s.progress.message || "Scan complete", "ok");
+    else if (NATIVE_SHELL && s.progress.phase === "done" && s.has_result) {
+      // Counts are already visible beside the results. Keep the actions clear.
+      announceToast(s.progress.message || "Scan complete");
+    } else toast(s.progress.message || "Scan complete", "ok");
     if ((s.error || s.progress?.phase === "cancelled" || s.progress?.phase === "error") && !s?.summary?.group_count) {
       expandScanPanel();
     }
@@ -565,7 +568,7 @@ function stopStatusPolling() {
 
 function openEventStream() {
   if (typeof EventSource !== "function") return; // polling covers old browsers
-  const source = new EventSource("/api/events");
+  const source = new EventSource(NATIVE_SHELL ? "/api/events?groups=0" : "/api/events");
   state.eventSource = source;
   source.onopen = () => {
     state.eventFailures = 0;

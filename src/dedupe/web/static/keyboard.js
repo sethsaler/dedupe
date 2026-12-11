@@ -5,7 +5,10 @@ import { handleCropKey } from "./crop.js";
 import { cropEditorOpen, handleCropEditorKey } from "./cropeditor.js";
 import { openHelp } from "./help.js";
 import { closeLightbox, lightboxOpen, openLightbox, setFlicker, stepLightbox } from "./lightbox.js";
-import { focusedMemberCard, galleryCardAt, reviewCandidate, changeMemberPage, selectGroup, trashReviewCandidate } from "./members.js";
+import {
+  changeMemberPage, focusedMemberCard, galleryCardAt, reviewCandidate, selectGroup,
+  stepGallery, trashFocusedCandidate,
+} from "./members.js";
 import { currentGroup, groupNeedsAttention, isDecisionReview, isPagedIndependentReview } from "./model.js";
 import { collapseScanPanel } from "./settings.js";
 import { NATIVE_SHELL, state } from "./state.js";
@@ -88,6 +91,16 @@ document.addEventListener("keydown", async (e) => {
   }
 
   if (NATIVE_SHELL && document.body.dataset.macView !== "review") return;
+
+  // Moving to the next file is immediate. Holding one destructive shortcut
+  // must never commit a second decision, including in the lightbox.
+  if (e.repeat && !typing && !e.metaKey && !e.ctrlKey && !e.altKey
+    && isPagedIndependentReview(currentGroup())
+    && ((e.key.toLowerCase() === "d" && !e.shiftKey) || ["Delete", "Backspace", " "].includes(e.key)
+      || (e.key === "Enter" && e.target?.matches("#lbDelete, .delete-candidate")))) {
+    e.preventDefault();
+    return;
+  }
 
   if (lightboxOpen()) {
     if (e.key === "Tab") {
@@ -284,7 +297,7 @@ document.addEventListener("keydown", async (e) => {
       e.preventDefault();
       return;
     }
-    const focused = focusedMemberCard()?.querySelector(".thumb-wrap");
+    const focused = focusedMemberCard(true)?.querySelector(".thumb-wrap");
     if (!focused) return;
     const index = Number(focused?.dataset.index ?? state.memberFocus ?? 0);
     openLightbox(Number.isFinite(index) ? index : 0);
@@ -300,11 +313,8 @@ document.addEventListener("keydown", async (e) => {
     }
     const group = currentGroup();
     if (!isPagedIndependentReview(group)) return;
-    const card = focusedMemberCard(true);
-    if (card?.dataset.path) {
-      trashReviewCandidate(group, card.dataset.path);
-      e.preventDefault();
-    }
+    trashFocusedCandidate();
+    e.preventDefault();
   } else if (lower === "r" && state.currentId) {
     if (swipeActive()) {
       const reveal = document.querySelector("#members .swipe-top .reveal");
@@ -331,8 +341,7 @@ document.addEventListener("keydown", async (e) => {
         cb.dispatchEvent(new Event("change"));
       } else if (card.querySelector(".thumb-wrap")?.dataset.clickTrash && card.dataset.path) {
         // Space runs a triage picture's click (Trash); Enter still enlarges.
-        const group = currentGroup();
-        if (group) trashReviewCandidate(group, card.dataset.path);
+        trashFocusedCandidate();
       }
     }
     e.preventDefault();
@@ -349,8 +358,10 @@ document.addEventListener("keydown", async (e) => {
       e.preventDefault();
       return;
     }
-    if (isPagedIndependentReview(current) && state.reviewView === "focus") {
-      changeMemberPage(e.key === "ArrowLeft" ? -1 : 1);
+    if (isPagedIndependentReview(current)) {
+      const delta = e.key === "ArrowLeft" ? -1 : 1;
+      if (state.reviewView === "focus") changeMemberPage(delta);
+      else stepGallery(delta);
       e.preventDefault();
       return;
     }

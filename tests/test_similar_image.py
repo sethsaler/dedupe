@@ -1170,6 +1170,73 @@ def test_border_crop_virtual_secondary_hash_groups_bordered_screenshot(tmp_path:
     assert {r.path for r in groups[0]} == {str(base_path), str(shot_path)}
 
 
+def test_virtual_crop_still_rejects_local_changes(tmp_path: Path) -> None:
+    source = tmp_path / "original.png"
+    shot = tmp_path / "screenshot.png"
+    with Image.open(ASTRONAUT) as image:
+        image.save(source)
+        edited = image.convert("RGB")
+    ImageDraw.Draw(edited).arc((215, 225, 265, 255), 10, 170, fill=(210, 130, 110), width=2)
+    canvas = Image.new("RGB", (512, 768))
+    canvas.paste(edited, (0, 128))
+    canvas.save(shot)
+    records = [_rec_for(source), _rec_for(shot)]
+    records[1].border_crop = "0,128,512,640,512,768,,black_bar"
+    assert find_similar_image_groups(records, workers=1) == []
+
+
+@pytest.mark.parametrize("count", [1, 4])
+def test_failed_arrival_hash_drops_baseline_decodes(tmp_path, count):
+    import dedupe.similar_image as module
+    from dedupe.scanner import inventory
+
+    for i in range(count):
+        Image.new("RGB", (64, 64), "blue").save(tmp_path / f"old{i}.png")
+    failed = tmp_path / "broken.png"
+    failed.write_bytes(b"invalid")
+    records = inventory([tmp_path])
+    assert find_similar_image_groups(records, workers=1, arrival_paths={str(failed)}) == []
+    assert not module._PREDECODED_VERIFICATION_FRAMES
+    assert not module._CAPTURE_METADATA_CACHE
+
+
+def test_incremental_image_lookup_checks_both_directions_without_old_pairs(monkeypatch) -> None:
+    import dedupe.similar_image as module
+
+    def image(name, upright, turn="f"):
+        return FileRecord(
+            path=name, extension=".jpg", size=10, mtime=0, media_type=MediaType.IMAGE,
+            capture_metadata=False, width=64, height=64, phash=upright * 16, dhash="0" * 16,
+            tile_phashes=module.encode_tile_phashes(("0" * 16,) * 5),
+            orientation_phashes=module.encode_orientation_phashes(
+                (turn * 16,) + ("f" * 16,) * 6
+            ),
+        )
+
+    a, b = image("a", "1"), image("b", "1")
+    c, d = image("c", "2", "1"), image("d", "3")
+    arrival = image("new", "1", "3")
+    arrival.keeper_preference = 1
+    seen = set()
+
+    def verify(left, right, *, orientation_a, **_kwargs):
+        seen.add((left, right, orientation_a))
+        return True
+
+    monkeypatch.setattr(module, "is_near_identical", verify)
+    monkeypatch.setattr(module, "is_dense_match", lambda *_a, **_kw: True)
+    groups = find_similar_image_groups(
+        [a, b, c, d, arrival], workers=1, arrival_paths={arrival.path}
+    )
+    assert len(groups) == 1
+    assert groups[0][0] is arrival
+    assert {m.path for m in groups[0]} == {"a", "b", "c", "d", "new"}
+    assert seen == {
+        ("a", "new", None), ("b", "new", None),
+        ("c", "new", "ROTATE_90"), ("d", "new", "ROTATE_270"),
+    }
+
+
 def test_hamming_index_mih_indexed_up_to_radius_11_and_high_chunk_65535() -> None:
     """4x16-bit MIH stays indexed through r=11, drops buckets, handles 0xFFFF chunks."""
     import dedupe.similar_image as module

@@ -228,7 +228,7 @@ def focus_new_arrivals(result: ScanResult, baseline: dict) -> int:
 
 def _default_keep_one_selection(group) -> set[str]:
     """The automatic selection a freshly built exact/similar group would have."""
-    if group.match_basis in ("semantic", "video_version"):
+    if group.requires_manual_review:
         return set()
     keep = group.suggested_keep or group.anchor_path
     if keep is None and group.members:
@@ -326,6 +326,12 @@ def _merge_cluster_components(entries: list[tuple[object, bool]], records: dict[
         member_paths = {member.path for member in ordered_members}
         merged = copy.deepcopy(component[0][0])
         merged.members = ordered_members
+        # An arrival matched on its full frame may extend a saved group
+        # whose other members were only compared inside virtual crops.
+        if any(g.match_basis == "reference_removed" for g, _ in component):
+            merged.match_basis = "reference_removed"
+        elif any(g.match_basis == "virtual_crop" for g, _ in component):
+            merged.match_basis = "virtual_crop"
         saved_deselections = set()
         for group, is_new in component:
             if is_new:
@@ -347,9 +353,11 @@ def _merge_cluster_components(entries: list[tuple[object, bool]], records: dict[
         saved_selections = set()
         saved_reviewed = set()
         for group, is_new in component:
-            for path in group.selected_for_removal:
-                if is_new or path not in arrivals:
-                    saved_selections.add(path)
+            automatic = is_new or set(group.selected_for_removal) == _default_keep_one_selection(group)
+            if merged.match_basis not in ("virtual_crop", "reference_removed") or not automatic:
+                for path in group.selected_for_removal:
+                    if is_new or path not in arrivals:
+                        saved_selections.add(path)
             for path in group.reviewed_paths:
                 if is_new or path not in arrivals:
                     saved_reviewed.add(path)

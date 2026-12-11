@@ -50,12 +50,16 @@ import {
 
 const MEMBER_PAGE_SIZE = 50;
 let gallery = null;
+let galleryMembers = null;
+let focusSequence = null;
 function galleryCardAt(index) { return gallery?.cardAt(index); }
 function focusedMemberCard(liveOnly = false) {
+  const focused = $("members").querySelector(".card.focused");
+  // Never use a position in the shorter list of live tiles as an absolute
+  // index. After Trash, or after recycling a batch, it can be another file.
+  if (focused) return liveOnly && focused.classList.contains("deleted") ? null : focused;
+  if (gallery || isPagedIndependentReview(currentGroup())) return null;
   const selector = liveOnly ? ".card:not(.deleted)" : ".card";
-  const focused = $("members").querySelector(`${selector}.focused`);
-  // Never let a window-relative index act on a different file after recycling.
-  if (focused || gallery) return focused;
   const cards = $("members").querySelectorAll(selector);
   return cards[state.memberFocus] || cards[0];
 }
@@ -447,6 +451,7 @@ function syncScanningLock(g) {
     "btnMarkRemainingHuman",
     "btnCropAll",
     "btnCropImages",
+    "btnReviewCrops",
     "cropLevelAll",
     "btnSkipAllCrops",
   ]) {
@@ -456,13 +461,14 @@ function syncScanningLock(g) {
   syncMarkReviewedButton(g);
 }
 
-function prefetchThumbnails(members) {
+function prefetchThumbnails(members, variant = "grid") {
   for (const member of (members || []).slice(0, 8)) {
-    if (!member?.path) continue;
+    if (!member?.path || (variant === "preview" && member.media_type === "gif")) continue;
     const image = new Image();
     image.decoding = "async";
+    image.fetchPriority = "low";
     image.src = withMediaVersion(
-      `/api/thumbnail?path=${encodeURIComponent(member.path)}&variant=grid`,
+      `/api/thumbnail?path=${encodeURIComponent(member.path)}&variant=${variant}`,
       member.path,
       member.media_version,
     );
@@ -540,7 +546,7 @@ function updateDetailMeta(g) {
     const reviewed = new Set(g.reviewed_paths || []);
     const deleted = (g.deleted_paths || []).length;
     $("detailMeta").textContent =
-      `${reviewed.size} of ${g.member_count} reviewed · ${deleted} in Trash · click a picture to Trash it · Enlarge opens it · deletions are undoable`;
+      `${reviewed.size} of ${g.member_count} reviewed · ${deleted} in Trash · Click a picture or press d to Trash · Enter to enlarge · ${NATIVE_SHELL ? "⌘Z" : "Ctrl/⌘Z"} to undo`;
     return;
   }
   if (g.kind === "no_humans") {
@@ -566,6 +572,14 @@ function updateDetailMeta(g) {
     return;
   }
 
+  if (g.match_basis === "reference_removed") {
+    $("detailMeta").textContent = "The original reference was removed. Compare the remaining files before marking any.";
+    return;
+  }
+  if (g.match_basis === "virtual_crop") {
+    $("detailMeta").textContent = "Check outside the suggested crops before marking a file.";
+    return;
+  }
   if (NATIVE_SHELL && g.kind === "similar") {
     $("detailMeta").textContent = g.match_basis === "video_version"
       ? "Matching video sections · Review audio and edits"
@@ -620,7 +634,7 @@ function restartMemberList() {
   $("main").scrollTop = 0;
 }
 
-async function selectGroup(id, { silent = false, preservePlayback = false } = {}) {
+async function selectGroup(id, { silent = false, preservePlayback = false, snapshot = null } = {}) {
   if (state.currentId !== id) memberObserver.disconnect();
   const myToken = ++state.selectToken;
   if (!silent) state.pendingGroupFocus = { id, from: document.activeElement };
@@ -631,7 +645,9 @@ async function selectGroup(id, { silent = false, preservePlayback = false } = {}
   if (!preserveMemberFocus) restartMemberList();
   ensureGroupVisible(id);
   markGroupListActive(id);
-  const rawGroup = await api(`/api/groups/${id}`);
+  // The list and detail APIs return the same payload. A just-completed list
+  // fetch can supply this directly, even for a folder with thousands of files.
+  const rawGroup = snapshot?.id === id ? snapshot : await api(`/api/groups/${id}`);
   // A newer selection (or a cleared one) supersedes this fetch: bail out
   // rather than paint a stale group into the detail pane.
   if (state.selectToken !== myToken || rawGroup.id !== state.currentId) return;
@@ -884,10 +900,7 @@ function cardOptionsFor(g, m, { selected, reviewedPaths, deletedPaths, singleRev
   };
 }
 
-function currentLightboxSource(g) {
-  const deletedPaths = new Set(g.deleted_paths || []);
-  const focusReview = isPagedIndependentReview(g) && state.reviewView === "focus";
-  const singleReview = isDecisionReview(g) || focusReview;
+function orderedMembers(g, deletedPaths, focusReview) {
   let allMembers = NATIVE_SHELL && (g.kind === "exact" || g.kind === "similar")
     ? comparisonMembers(g) : g.members || [];
   const memberSort = memberSortFor(g.kind);
@@ -920,21 +933,24 @@ function currentLightboxSource(g) {
       (member) => !deletedPaths.has(member.path) || (!focusReview && state.trashedInPlace.has(member.path)),
     );
   }
+  const totalBeforeSidebarFilter = allMembers.length;
   const sidebarFilters = isIndependentReview(g) ? activeMemberFilters() : null;
   if (sidebarFilters?.anyActive) {
     allMembers = allMembers.filter((member) => memberMatchesSidebarFilters(member, sidebarFilters));
   }
-  const gridPaged = isGridPagedGroup(g);
-  const members = singleReview
-    ? allMembers.slice(state.memberFocus, state.memberFocus + 1)
-    : gridPaged
-      ? allMembers.slice(0, (state.memberPage + 1) * MEMBER_PAGE_SIZE)
-      : allMembers;
-  return (gridPaged ? allMembers : members).filter((member) => !deletedPaths.has(member.path));
+  return { allMembers, totalBeforeSidebarFilter, sidebarFilters };
 }
 
-function syncLightboxItemsAndIndices(g) {
-  state.lightboxItems = currentLightboxSource(g).map((member) => lightboxItemFor(member, g));
+function syncLightboxItemsAndIndices(g, removedPath) {
+  if (removedPath) {
+    // A Trash placeholder keeps its slot. The remaining lightbox entries
+    // keep their sort order, so no need to sort and recreate every object.
+    state.lightboxItems = state.lightboxItems.filter((item) => item.path !== removedPath);
+  } else {
+    const deleted = new Set(g.deleted_paths || []);
+    const { allMembers } = orderedMembers(g, deleted, false);
+    state.lightboxItems = allMembers.filter((m) => !deleted.has(m.path)).map((m) => lightboxItemFor(m, g));
+  }
   const indexByPath = new Map(state.lightboxItems.map((item, idx) => [item.path, idx]));
   $("members").querySelectorAll(".card[data-path]").forEach((card) => {
     const idx = indexByPath.get(card.dataset.path);
@@ -952,7 +968,7 @@ function patchTriageCardDeleted(card, g, path, isDeleted) {
   const focusReview = isPagedIndependentReview(g) && state.reviewView === "focus";
   if (focusReview) return false;
   const hadFocus = card.contains(document.activeElement);
-  const indexByPath = syncLightboxItemsAndIndices(g);
+  const indexByPath = syncLightboxItemsAndIndices(g, isDeleted ? path : null);
   const lightboxIndex = indexByPath.get(path) ?? -1;
   const selected = new Set(g.selected_for_removal || []);
   const reviewedPaths = new Set(g.reviewed_paths || []);
@@ -1005,7 +1021,9 @@ function patchTriageCardDeleted(card, g, path, isDeleted) {
   return true;
 }
 
-function renderMembers(g, { append = false } = {}) {
+function renderMembers(g, { append = false, anchorPath = null } = {}) {
+  focusSequence = null;
+  galleryMembers = null;
   memberObserver.disconnect();
   gallery?.disconnect();
   gallery = null;
@@ -1071,52 +1089,20 @@ function renderMembers(g, { append = false } = {}) {
   const selected = new Set(g.selected_for_removal || []);
   const reviewedPaths = new Set(g.reviewed_paths || []);
   const deletedPaths = new Set(g.deleted_paths || []);
-  let allMembers = NATIVE_SHELL && g.kind === "similar" ? comparisonMembers(g) : g.members || [];
+  const triage = isPagedIndependentReview(g);
+  box.classList.toggle("triage-grid", triage);
   const memberSort = memberSortFor(g.kind);
   const peopleMax = peopleFilterFor(g.kind);
   if (peopleMetricsFor(g.kind).length) ensurePeopleScores(g);
-  if (peopleMax != null) {
-    allMembers = allMembers.filter((m) => m.people_score != null && m.people_score <= peopleMax);
-  }
-  if (memberSort === COVERAGE_SORT) {
-    allMembers = [...allMembers].sort(byNonPersonCoverage);
-  } else if (memberSort === PEOPLE_SORT) {
-    allMembers = [...allMembers].sort(byPeopleScore);
-  } else if (g.kind === "faces" && memberSort !== "faces-desc") {
-    allMembers = [...allMembers].sort(
-      memberSort === "newest"
-        ? (a, b) => (b.mtime || 0) - (a.mtime || 0)
-        : (a, b) => (a.face_count || 0) - (b.face_count || 0),
-    );
-  } else if (g.kind === "all_files" && memberSort !== "path") {
-    const byPath = (a, b) => a.path.localeCompare(b.path);
-    allMembers = [...allMembers].sort(
-      memberSort === "largest"
-        ? (a, b) => (b.size || 0) - (a.size || 0) || byPath(a, b)
-        : memberSort === "oldest"
-          ? (a, b) => (a.mtime || 0) - (b.mtime || 0) || byPath(a, b)
-          : (a, b) => (b.mtime || 0) - (a.mtime || 0) || byPath(a, b),
-    );
-  }
-  // The Files tab's modified-time filter narrows the cards (and the
-  // lightbox order, which follows this same list) before paging.
-  if (g.kind === "all_files") {
-    allMembers = applyModifiedFilter(allMembers);
-  }
-  const triage = isPagedIndependentReview(g);
-  box.classList.toggle("triage-grid", triage);
-  if (triage && !state.showDeleted) {
-    allMembers = allMembers.filter(
-      (member) => !deletedPaths.has(member.path) || (!focusReview && state.trashedInPlace.has(member.path)),
-    );
-  }
-  const totalBeforeSidebarFilter = allMembers.length;
-  const sidebarFilters = isIndependentReview(g) ? activeMemberFilters() : null;
-  if (sidebarFilters?.anyActive) {
-    allMembers = allMembers.filter((member) => memberMatchesSidebarFilters(member, sidebarFilters));
-    updateMemberFilterNote(true, allMembers.length, totalBeforeSidebarFilter);
-  } else {
-    updateMemberFilterNote(false, 0, 0);
+  const { allMembers, totalBeforeSidebarFilter, sidebarFilters } = orderedMembers(g, deletedPaths, focusReview);
+  updateMemberFilterNote(sidebarFilters?.anyActive, allMembers.length, totalBeforeSidebarFilter);
+  if (triage && !focusReview) galleryMembers = allMembers;
+  if (anchorPath) {
+    const anchored = allMembers.findIndex((member) => member.path === anchorPath);
+    if (anchored >= 0) {
+      state.memberFocus = anchored;
+      state.memberPage = singleReview ? anchored : Math.floor(anchored / MEMBER_PAGE_SIZE);
+    }
   }
   syncDeletedToggle(g);
   const decisionReview = isDecisionReview(g);
@@ -1197,7 +1183,7 @@ function renderMembers(g, { append = false } = {}) {
         : "any";
     }
   }
-  if (gridPaged) {
+  if (gridPaged && !focusReview) {
     prefetchThumbnails(allMembers.slice(pageStart + members.length, pageStart + members.length + 8));
   }
   // The lightbox includes the whole group, even cards not yet loaded.
@@ -1236,6 +1222,12 @@ function renderMembers(g, { append = false } = {}) {
     : null;
   let context = { g, keeperMember, selected, reviewedPaths, deletedPaths, lightboxIndexByPath,
     triage, singleReview, decisionReview, memberSort };
+  if (focusReview) {
+    // Navigation can reuse the sorted, filtered order and lightbox lookup.
+    // A scan, filter, sort or review edit renders a fresh sequence instead.
+    focusSequence = { allMembers, context };
+    prefetchFocusNeighbors();
+  }
   if (windowed) {
     // In-place Trash/Undo and selection patches may replace the group while
     // a batch is offscreen. Rebuild its lookup tables once per model change.
@@ -1264,6 +1256,33 @@ function renderMembers(g, { append = false } = {}) {
   if (singleReview) requestAnimationFrame(fitReviewStage);
 }
 
+function prefetchFocusNeighbors() {
+  const { allMembers, context } = focusSequence;
+  const neighbors = [1, 2, -1]
+    .map((delta) => allMembers[state.memberFocus + delta])
+    .filter((m) => m && !context.deletedPaths.has(m.path));
+  prefetchThumbnails(neighbors, "preview");
+}
+
+function showFocusAt(index) {
+  const group = currentGroup();
+  if (!group || !focusSequence || focusSequence.context.g !== group
+    || memberFilterSignature() !== renderedMemberFilterSig) return false;
+  const { allMembers, context } = focusSequence;
+  const total = allMembers.length;
+  if (index < 0 || index >= total || state.memberFocus === index) return true;
+  state.memberPage = state.memberFocus = index;
+  syncMemberPagination(total, peopleScoringSummary(peopleJob?.status, group) ?? `${index + 1} of ${total}`, true);
+  $("memberPaginationBottom").hidden = true;
+  setListPosition("members", total, index, 1, (i) => changeMemberPage(i - state.memberFocus));
+  const box = $("members");
+  unloadCardVideos(box);
+  box.replaceChildren(memberCards([allMembers[index]], index, context));
+  prefetchFocusNeighbors();
+  requestAnimationFrame(fitReviewStage);
+  return true;
+}
+
 function memberCards(members, offset, { g, keeperMember, selected, reviewedPaths, deletedPaths,
   lightboxIndexByPath, triage, singleReview, decisionReview, memberSort }) {
   const rendered = document.createElement("template");
@@ -1284,7 +1303,11 @@ function memberCards(members, offset, { g, keeperMember, selected, reviewedPaths
       const similarity = m.similarity_percent == null ? null : Number(m.similarity_percent);
       // A rotated or mirrored copy is named so the turned thumbnail reads as intended.
       const turnedEvidence = m.orientation_label ? ` · ${m.orientation_label} copy` : "";
-      const similarityEvidence = g.match_basis === "video_version"
+      const similarityEvidence = g.match_basis === "reference_removed"
+        ? "Compare manually"
+        : g.match_basis === "virtual_crop"
+        ? "Crop suggestion present · check the edges for differences"
+        : g.match_basis === "video_version"
         ? "Matching video section; review the time ranges and audio before removing a version"
         : m.match_label
           ? `${m.match_label} of suggested keeper · EmbeddingGemma meaning match, not a pixel match`
@@ -1340,7 +1363,7 @@ function memberCards(members, offset, { g, keeperMember, selected, reviewedPaths
               ${m.people_score != null ? `<span class="face-count people-score" title="How likely this shows a person (YOLOX person detector). Advice for ordering only.">People ${m.people_score < 0.01 ? "<1" : Math.round(m.people_score * 100)}%</span>` : ""}
               ${(m.male_face_count || 0) > 0 ? `<span class="face-count multi" title="Male faces estimated by InsightFace genderage (heuristic)">${m.male_face_count} male${m.male_face_count === 1 ? "" : "s"}</span>` : ""}
             </div>
-            <div class="evidence">${escapeHtml(evidence)}</div>
+            ${nativeCompare && g.match_basis === "virtual_crop" ? "" : `<div class="evidence">${escapeHtml(evidence)}</div>`}
             ${similarExtras}
             ${m.non_person_coverage != null || memberSort === COVERAGE_SORT ? `<div class="non-person-coverage" title="${COVERAGE_HINT}">Non-person coverage: ${m.non_person_coverage == null ? "Unknown" : `${coveragePercent.format(m.non_person_coverage)}%`}</div>` : ""}
             <div class="card-actions">
@@ -1423,17 +1446,72 @@ function flushPendingListSelections() {
   return Promise.all(listSelectionInFlight.values());
 }
 
+function focusTriageCard(card) {
+  state.memberFocus = Number(card.dataset.index);
+  const previous = $("members").querySelector(".card.focused");
+  if (previous !== card) {
+    previous?.classList.remove("focused");
+    card.classList.add("focused");
+  }
+}
+
+function stepGallery(delta, { afterTrash = false } = {}) {
+  const group = currentGroup();
+  if (!galleryMembers || renderedGroupId !== group?.id) return;
+  const origin = focusedMemberCard();
+  let index = origin ? Number(origin.dataset.index) + delta : state.memberFocus;
+  if (afterTrash) {
+    // Advance in display order, across both 50-card pages and recycled
+    // batches. Stop at the end instead of wrapping to a previous decision.
+    const deleted = new Set(group.deleted_paths);
+    while (galleryMembers[index] && deleted.has(galleryMembers[index].path)) index++;
+  }
+  if (!galleryMembers[index]) return;
+  if (!gallery && index >= (state.memberPage + 1) * MEMBER_PAGE_SIZE) {
+    state.memberPage = Math.floor(index / MEMBER_PAGE_SIZE);
+    renderMembers(group, { append: true });
+  }
+  const card = galleryCardAt(index) || $("members").querySelector(`.card[data-index="${index}"]`);
+  if (!card) return;
+  focusTriageCard(card);
+  card.scrollIntoView({ block: "nearest" });
+  card.querySelector("button.thumb-wrap, .undo-delete")?.focus({ preventScroll: true });
+}
+
+function trashFocusedCandidate() {
+  const group = currentGroup();
+  const card = focusedMemberCard(true);
+  if (!isPagedIndependentReview(group) || group.id !== renderedGroupId || !card) return;
+  if (!card.querySelector("[data-click-trash], .delete-candidate")) return;
+  // A scroll can leave keyboard focus on a tile outside the viewport.
+  // Bring it back into view before accepting a destructive keystroke.
+  const rect = card.querySelector(".thumb-wrap").getBoundingClientRect();
+  const pane = $("main").getBoundingClientRect();
+  if (rect.bottom <= Math.max(0, pane.top) || rect.top >= Math.min(innerHeight, pane.bottom)) {
+    card.scrollIntoView({ block: "nearest" });
+    return;
+  }
+  trashReviewCandidate(group, card.dataset.path);
+  if (galleryMembers && card.classList.contains("deleted")) stepGallery(1, { afterTrash: true });
+}
+
 // —— Event delegation on #members (standard member & triage cards) ——
 (function wireMembersDelegation() {
   const box = $("members");
   if (!box || box.dataset.membersDelegated === "1") return;
   box.dataset.membersDelegated = "1";
 
+  box.addEventListener("focusin", (event) => {
+    const card = event.target.closest(".triage-card");
+    if (card) focusTriageCard(card);
+  });
+
   box.addEventListener("click", async (event) => {
     const card = event.target.closest("#members .card:not(.copy-row):not(.crop-card)");
     if (!card) return;
     const g = currentGroup();
     if (!g) return;
+    if (card.classList.contains("triage-card")) focusTriageCard(card);
 
     const candDelete = event.target.closest(".candidate-delete");
     if (candDelete) {
@@ -1716,22 +1794,16 @@ let reviewCandidateDraining = false;
 const pendingUndoBusy = new Set();
 
 function syncDeleteBusyFromQueue() {
-  const next = new Set();
-  if (activeReviewCandidateOp?.type === "delete") next.add(activeReviewCandidateOp.path);
-  for (const op of reviewCandidateQueue) {
-    if (op.type === "delete") next.add(op.path);
-  }
   state.deleteBusy.clear();
-  for (const path of next) state.deleteBusy.add(path);
+  for (const op of [activeReviewCandidateOp, ...reviewCandidateQueue]) {
+    if (op?.type === "delete" && op.scanId === state.scanId) state.deleteBusy.add(op.path);
+  }
 }
 
 function applyPendingReviewOps(group) {
   if (!group) return group;
-  const pendingDeletes = new Set();
-  if (activeReviewCandidateOp?.type === "delete") pendingDeletes.add(activeReviewCandidateOp.path);
-  for (const op of reviewCandidateQueue) {
-    if (op.type === "delete") pendingDeletes.add(op.path);
-  }
+  syncDeleteBusyFromQueue();
+  const pendingDeletes = state.deleteBusy;
   if (!pendingDeletes.size) return group;
   const memberPaths = new Set((group.members || []).map((m) => m.path));
   const extraDeletes = [...pendingDeletes].filter((item) => memberPaths.has(item));
@@ -1784,51 +1856,65 @@ function refreshSidebarAndFooter(updated) {
   scheduleRender({ selection: true });
 }
 
-function syncOpenGroupMetadata(merged, { forceRender = false } = {}) {
-  if (currentGroup()?.id !== merged.id) return;
-  if (!forceRender && groupRenderSignature(merged) === renderedGroupSnapshot) {
-    updateDetailMeta(merged);
-    updateGroupSelectionText(merged);
-    syncDeletedToggle(merged);
-    syncLightboxItemsAndIndices(merged);
-    renderedGroupSnapshot = groupRenderSignature(merged);
-    return;
+// The optimistic UI has usually applied this exact update already. Server
+// deletion order follows the inventory, while the user may trash in any order.
+function matchesCandidateUpdate(group, updated) {
+  if (group.reviewed !== updated.reviewed || group.suggested_keep !== updated.suggested_keep
+    || group.reclaimable_bytes !== updated.reclaimable_bytes) return false;
+  return ["deleted_paths", "selected_for_removal", "reviewed_paths"].every((key) => {
+    const paths = new Set(group[key]);
+    return paths.size === updated[key].length && updated[key].every((path) => paths.has(path));
+  });
+}
+
+function reconcileCandidateUpdate(updated, duplicates) {
+  const read = state.pendingGroupRead;
+  if (read && read.scanId === state.scanId) {
+    read.changes.set(updated.id, updated);
+    for (const group of duplicates || []) read.changes.set(group.id, group);
   }
-  renderMembers(merged);
+  for (const group of duplicates || []) {
+    patchGroup(group);
+    if (state.currentId === group.id && !boardActive()) {
+      selectGroup(group.id, { silent: true, preservePlayback: true, snapshot: group })
+        .catch((error) => toast(error.message, "error"));
+    }
+    if (boardActive() && group.kind === "similar") refreshBoardRow(group);
+    refreshSidebarAndFooter(group);
+  }
 }
 
 async function executeQueuedDelete(op) {
-  const { groupId, fallbackGroup, path, wasSelected, wasReviewed, inPlace, fromLightbox } = op;
+  const { groupId, fallbackGroup, path, wasSelected, wasReviewed, fromLightbox, scanId } = op;
   const box = $("members");
   try {
-    const updated = await requestWithLockRetry("/api/review-candidate/delete", {
+    const { duplicate_updates, ...reply } = await requestWithLockRetry("/api/review-candidate/delete", {
       group_id: groupId,
       path,
-      scan_id: state.scanId,
+      scan_id: scanId,
+      candidate_groups_version: op.groupsVersion,
       dry_run: false,
     });
+    if (state.scanId !== scanId) return;
     activeReviewCandidateOp = null;
     syncDeleteBusyFromQueue();
+    const latest = state.allGroups.find((item) => item.id === groupId) || fallbackGroup;
+    const updated = reply.candidate_update ? { ...latest, ...reply.candidate_update } : reply;
+    reconcileCandidateUpdate(updated, duplicate_updates);
     const merged = applyPendingReviewOps(updated);
-    patchGroup(merged);
-    if (currentGroup()?.id === merged.id) {
-      const card = box.querySelector(`.card[data-path="${CSS.escape(path)}"]`);
-      if (inPlace && card) {
-        updateDetailMeta(merged);
-        updateGroupSelectionText(merged);
-        syncDeletedToggle(merged);
-        syncLightboxItemsAndIndices(merged);
-        renderedGroupSnapshot = groupRenderSignature(merged);
-      } else {
-        syncOpenGroupMetadata(merged);
+    if (!reply.candidate_update || !matchesCandidateUpdate(latest, merged)) {
+      patchGroup(merged);
+      if (currentGroup()?.id === merged.id && groupRenderSignature(merged) !== renderedGroupSnapshot) {
+        renderMembers(merged);
       }
+      refreshSidebarAndFooter(merged);
     }
-    refreshSidebarAndFooter(merged);
     toast(`Moved ${basename(path)} to Trash`, "ok", {
       actionLabel: "Undo",
-      onAction: () => undoReviewCandidate(merged, path, { fromLightbox }),
+      onAction: () => state.scanId === scanId && undoReviewCandidate(merged, path, { fromLightbox }),
     });
   } catch (error) {
+    if (state.scanId !== scanId) return;
     activeReviewCandidateOp = null;
     syncDeleteBusyFromQueue();
     state.trashedInPlace.delete(path);
@@ -1849,14 +1935,10 @@ async function executeQueuedDelete(op) {
       }
     }
     refreshSidebarAndFooter(reverted);
-    if (fromLightbox && lightboxOpen()) {
-      const failedMember = (reverted.members || []).find((member) => member.path === path);
-      state.lightboxItems = [
-        failedMember
-          ? lightboxItemFor(failedMember, reverted)
-          : { path, mediaType: undefined, keeper: reverted.suggested_keep, kind: reverted.kind },
-        ...state.lightboxItems,
-      ];
+    if (fromLightbox && lightboxOpen() && currentGroup()?.id === groupId) {
+      // Both rollback paths already restored the entry at its sorted index.
+      const index = state.lightboxItems.findIndex((item) => item.path === path);
+      if (index >= 0) state.lightboxIndex = index;
       updateLightbox();
     }
     toast(error.message || "Could not move that file to Trash", "error");
@@ -1865,16 +1947,17 @@ async function executeQueuedDelete(op) {
 
 async function executeQueuedUndo(op) {
   const { groupId, path, fromLightbox } = op;
-  const latest = state.allGroups.find((item) => item.id === groupId) || op.fallbackGroup;
   try {
-    if (latest && !(latest.deleted_paths || []).includes(path)) {
-      return;
-    }
-    const updated = await requestWithLockRetry("/api/review-candidate/undo", {
+    // A paginated refresh can temporarily omit the deletion. The server
+    // validates the original scan, membership and recoverable Trash record.
+    const { duplicate_updates, ...updated } = await requestWithLockRetry("/api/review-candidate/undo", {
       group_id: groupId,
       path,
-      scan_id: state.scanId,
+      scan_id: op.scanId,
+      candidate_groups_version: op.groupsVersion,
     });
+    if (state.scanId !== op.scanId) return;
+    reconcileCandidateUpdate(updated, duplicate_updates);
     const merged = applyPendingReviewOps(updated);
     patchGroup(merged);
     state.trashedInPlace.delete(path);
@@ -1900,7 +1983,7 @@ async function executeQueuedUndo(op) {
         updateLightbox();
       }
     }
-    toast("Image restored", "ok");
+    toast(`${basename(path)} restored`, "ok");
   } catch (error) {
     toast(error.message, "error");
   } finally {
@@ -1914,6 +1997,10 @@ async function drainReviewCandidateQueue() {
   try {
     while (reviewCandidateQueue.length) {
       const op = reviewCandidateQueue.shift();
+      if (op.scanId !== state.scanId) {
+        if (op.type === "undo") pendingUndoBusy.delete(op.path);
+        continue;
+      }
       activeReviewCandidateOp = op;
       syncDeleteBusyFromQueue();
       if (op.type === "delete") {
@@ -1932,7 +2019,7 @@ async function drainReviewCandidateQueue() {
 }
 
 function enqueueReviewCandidateOp(op) {
-  reviewCandidateQueue.push(op);
+  reviewCandidateQueue.push({ ...op, scanId: state.scanId, groupsVersion: state.loadedGroupsVersion });
   syncDeleteBusyFromQueue();
   return drainReviewCandidateQueue();
 }
@@ -1942,6 +2029,8 @@ async function trashReviewCandidate(group, path, { fromLightbox = false } = {}) 
   if (!liveGroup || !path || (liveGroup.deleted_paths || []).includes(path) || state.deleteBusy.has(path)) {
     return;
   }
+  const member = liveGroup.members?.find((item) => item.path === path);
+  if (!member || member.protected || liveGroup.id !== renderedGroupId) return;
   if (state.scanning) {
     toast("Selections unlock when the scan finishes", "error");
     return;
@@ -1984,7 +2073,6 @@ async function trashReviewCandidate(group, path, { fromLightbox = false } = {}) 
     path,
     wasSelected,
     wasReviewed,
-    inPlace: Boolean(inPlace),
     fromLightbox,
   });
 }
@@ -1997,11 +2085,9 @@ async function undoReviewCandidate(group, path, { fromLightbox = false } = {}) {
   }
   if (pendingUndoBusy.has(path)) return;
   pendingUndoBusy.add(path);
-  const live = currentGroup()?.id === group.id ? currentGroup() : group;
   await enqueueReviewCandidateOp({
     type: "undo",
-    groupId: live.id,
-    fallbackGroup: live,
+    groupId: group.id,
     path,
     fromLightbox,
   });
@@ -2059,6 +2145,7 @@ function changeMemberPage(delta) {
       state.memberFocus + delta,
     );
     if (nextIndex === state.memberFocus) return;
+    if (showFocusAt(nextIndex)) return;
     state.memberFocus = nextIndex;
     state.memberPage = nextIndex;
     // renderMembers clamps to the filtered list and preserves page scroll.
@@ -2205,11 +2292,17 @@ try {
 
 for (const [id, view] of [["btnGalleryView", "gallery"], ["btnFocusView", "focus"]]) {
   $(id).addEventListener("click", () => {
+    if (state.reviewView === view) return;
+    const anchorPath = focusedMemberCard()?.dataset.path;
     state.reviewView = view;
     try { localStorage.setItem(REVIEW_VIEW_KEY, view); } catch { /* ignore */ }
     state.memberPage = view === "gallery" ? Math.floor(state.memberFocus / MEMBER_PAGE_SIZE) : state.memberFocus;
     const group = currentGroup();
-    if (group) renderMembers(group);
+    if (group) {
+      renderMembers(group, { anchorPath });
+      galleryCardAt(state.memberFocus);
+      focusedMemberCard()?.scrollIntoView({ block: "nearest" });
+    }
   });
 }
 $("previewSize").addEventListener("input", (event) => {
@@ -2235,4 +2328,6 @@ export {
   getRenderedMemberFilterSignature,
   galleryCardAt,
   focusedMemberCard,
+  stepGallery,
+  trashFocusedCandidate,
 };

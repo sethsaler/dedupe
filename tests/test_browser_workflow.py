@@ -2872,7 +2872,7 @@ def test_random_review_decision_mechanics(
 
 @pytest.mark.e2e
 def test_scan_streams_groups_and_cancel_restores_previous(
-    page, live_dedupe_server: str, duplicate_images: Path, tmp_path: Path
+    page, live_dedupe_server: str, duplicate_images: Path, tmp_path: Path, monkeypatch
 ) -> None:
     import os
     import time
@@ -2897,6 +2897,21 @@ def test_scan_streams_groups_and_cancel_restores_previous(
         image_path = big / f"noise-{index:03d}-a.png"
         Image.frombytes("RGB", (96, 96), os.urandom(96 * 96 * 3)).save(image_path)
         shutil.copyfile(image_path, big / f"noise-{index:03d}-b.png")
+
+    # Hold the similarity stage until the actual Cancel request arrives.
+    # A fast machine can otherwise finish all 125 pairs between the browser
+    # observing the first row and Playwright clicking the two controls.
+    from dedupe import engine
+
+    real_find = engine.find_similar_image_groups
+
+    def wait_for_cancel(*args, **kwargs):
+        deadline = time.monotonic() + 15
+        while not kwargs["cancelled"]() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return real_find(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "find_similar_image_groups", wait_for_cancel)
 
     # Start the second scan from the collapsed setup bar.
     page.locator("#scanCollapse").click()

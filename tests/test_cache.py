@@ -41,6 +41,35 @@ def test_cache_rejects_replaced_inode(tmp_path: Path) -> None:
     cache.close()
 
 
+def test_crop_hash_upgrade_and_invalidation(tmp_path: Path) -> None:
+    db = tmp_path / "hashes.sqlite3"
+    record = _record(tmp_path / "shot.jpg", inode=10)
+    record.ctime_ns = 10
+    record.border_crop = "0,10,80,90,80,100,,black_bar"
+    with closing(HashCache(db)) as cache:
+        cache.store_all([record])
+        cache._conn.execute("DROP TABLE crop_hashes")
+        cache._conn.execute("PRAGMA user_version = 6")
+        cache.commit()
+    hashes = (0, (1 << 64) - 1)
+    with closing(HashCache(db)) as cache:
+        assert cache.get(record)["phash"] == record.phash
+        batch = cache.load_crop_hashes([record.path])
+        assert batch.get(record, "v1", 2) is None
+        batch.put(record, "v1", hashes)
+        cache.store_crop_hashes(batch)
+    with closing(HashCache(db)) as cache:
+        batch = cache.load_crop_hashes([record.path])
+    assert batch.get(record, "v1", 2) == hashes
+    assert batch.get(record, "v2", 2) is None
+    assert batch.get(record, "v1", 1) is None
+    record.ctime_ns = 11
+    assert batch.get(record, "v1", 2) is None
+    record.ctime_ns = 10
+    record.border_crop = "0,12,80,90,80,100,,black_bar"
+    assert batch.get(record, "v1", 2) is None
+
+
 def test_cache_rejects_changed_ctime_on_same_path_but_allows_posix_rename(tmp_path: Path) -> None:
     cache = HashCache(tmp_path / "hashes.sqlite3")
     original = _record(tmp_path / "photo.jpg", inode=10)
@@ -1089,6 +1118,10 @@ def test_image_pair_verdicts_and_pixel_digests_round_trip(tmp_path: Path) -> Non
         try:
             verdicts = reopened.load_image_pair_verdicts(["/a.jpg", "/b.jpg"])
             assert verdicts == {("/a.jpg", "/b.jpg"): ("sig-a", "sig-b", "params-v1", True)}
+            paths = ["/a.jpg", "/b.jpg", "/c.jpg"]
+            assert reopened.load_image_pair_verdicts(paths, arrivals={"/b.jpg"}) == verdicts
+            assert reopened.load_image_pair_verdicts(paths, arrivals={"/a.jpg"}) == verdicts
+            assert reopened.load_image_pair_verdicts(paths, arrivals={"/c.jpg"}) == {}
             digests = reopened.load_file_pixel_digests(["/a.jpg"])
             assert digests == {"/a.jpg": ("sig-a", "bs-hash", "px-hash")}
         finally:

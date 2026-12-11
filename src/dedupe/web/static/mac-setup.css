@@ -48,6 +48,7 @@
 }
 
 .mac-app .mac-path-picker {
+  flex-shrink: 0;
   overflow: hidden;
   border: 1px solid var(--mac-line);
   border-radius: 12px;
@@ -589,4 +590,43 @@
   .mac-app .mac-recent-paths .mac-path-location {
     grid-column: 2;
   }
+}
+
+.mac-app .mac-path-actions {
+  justify-content: flex-start;
+  gap: 8px;
+}
+.mac-app .mac-path-actions p { margin-left: auto; }
+.mac-app #macRecentPaths .recent-paths {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  max-height: 135px;
+  overflow-y: auto;
+  gap: 0;
+}
+.mac-app #macRecentPaths .recent-chip { width: 100%; text-align: left; }
+.mac-app #macRecentPathsLabel, .mac-app #monitorHeading {
+  color: var(--mac-muted);
+  font: 600 13px/18px var(--mac-ui);
+  text-transform: none;
+  letter-spacing: normal;
+}
+.mac-app #monitoredJobs { margin: 0; }
+.mac-app #monitoredJobs p { margin: 4px 0; overflow-wrap: anywhere; }
+.mac-app #macMonitoring:not([hidden]) {
+  display: block;
+  max-width: 35%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--mac-accent);
+  background: var(--mac-wash);
+}
+
+@media (max-width: 560px) {
+  .mac-app #macMonitoring:not([hidden]) { max-width: 100px; padding-inline: 6px; }
+  .mac-app #macReviewGroups, .mac-app .mac-source svg { display: none; }
+  .mac-app .mac-toolbar { gap: 5px; padding-inline: 8px; }
+  .mac-app .mac-toolbar button { padding-inline: 7px; }
+  .mac-app .mac-path-actions p { display: none; }
+  .mac-app .mac-path-actions .path-pick { padding-inline: 7px; font-size: 12px; }
 }

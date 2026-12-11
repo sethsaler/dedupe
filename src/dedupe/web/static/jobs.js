@@ -47,9 +47,15 @@ function areJobSettingsDirty(savedSettings) {
 
 function chosenJob() { return jobs.find((job) => job.id === $("cleanupJob").value); }
 
+$("watchAfterScan").addEventListener("change", () => {
+  $("watchName").hidden = !$("watchAfterScan").checked;
+});
+
 function syncJobButtons(busy = state.scanning || state.acting) {
   const job = chosenJob();
   busy ||= openingReview;
+  $("quickWatch").hidden = Boolean(job);
+  $("watchAfterScan").disabled = busy;
   $("btnSaveJob").disabled = busy;
   $("btnResumeJob").disabled = busy || !job?.last_scan_at;
   $("btnNewArrivals").disabled = busy || !job?.last_scan_at;
@@ -57,7 +63,7 @@ function syncJobButtons(busy = state.scanning || state.acting) {
     || (!job.monitor && (busy || !job.last_scan_at));
   $("btnMonitorJob").textContent = job?.monitor ? "Stop monitoring" : "Monitor folders";
   $("btnDeleteJob").disabled = busy || !job;
-  for (const button of $("monitorJobsList").querySelectorAll('[data-action="review-crops"]')) {
+  for (const button of $("monitorJobsList").querySelectorAll('[data-action^="review-"]')) {
     button.disabled = busy;
   }
 }
@@ -86,6 +92,7 @@ function renderMonitors() {
       row.dataset.jobId = job.id;
       row.innerHTML = '<div><strong></strong><p class="thresh-hint"></p></div>'
         + '<div class="monitor-actions">'
+        + '<button type="button" class="btn primary-soft" data-action="review-duplicates"></button>'
         + '<button type="button" class="btn primary-soft" data-action="review-crops"></button>'
         + '<button type="button" class="btn ghost" data-action="stop">Stop</button></div>';
       list.append(row);
@@ -100,6 +107,13 @@ function renderMonitors() {
       status += ` · Last checked ${new Date(job.monitor_last_scan_at).toLocaleString()}`;
     }
     row.querySelector("p").textContent = status;
+    const matches = row.querySelector('[data-action="review-duplicates"]');
+    const duplicates = job.duplicate_count;
+    matches.hidden = duplicates === 0;
+    matches.disabled = state.scanning || state.acting || openingReview;
+    matches.textContent = duplicates == null ? "Check matches"
+      : `Review ${duplicates} duplicate group${duplicates === 1 ? "" : "s"}`;
+    matches.setAttribute("aria-label", `${matches.textContent} for ${job.name}`);
     const review = row.querySelector('[data-action="review-crops"]');
     const count = job.pending_crop_count || 0;
     review.hidden = count === 0;
@@ -168,6 +182,8 @@ $("cleanupJob").addEventListener("change", () => {
   const job = chosenJob();
   state.selectedJobId = job?.id || null;
   $("cleanupJobName").value = job?.name || "";
+  $("watchAfterScan").checked = false;
+  $("watchName").hidden = true;
   if (job) restoreSettings(job.settings);
   else updateJobHint();
   syncJobButtons();
@@ -193,18 +209,18 @@ $("btnSaveJob").addEventListener("click", async () => {
   } catch (error) { toast(error.message, "error"); }
 });
 
-async function openJobReview(job, { crops = false } = {}) {
+async function openJobReview(job, { targetKind = null } = {}) {
   if (!job || openingReview || state.scanning || state.acting) return;
   openingReview = true;
   syncJobButtons();
   const resume = $("btnResumeJob");
   const originalLabel = resume.textContent;
-  if (!crops) {
+  if (!targetKind) {
     resume.setAttribute("aria-busy", "true");
     resume.textContent = "Resuming…";
   }
   try {
-    let status = crops ? await refreshStatus() : null;
+    let status = targetKind ? await refreshStatus() : null;
     if (status?.scanning || status?.acting) throw new Error("Wait for the current work to finish.");
     if (status?.result_job_id !== job.id) {
       const resumed = await api("/api/review-session/resume", {
@@ -214,13 +230,13 @@ async function openJobReview(job, { crops = false } = {}) {
       state.scanId = resumed.scan_id || state.scanId;
       status = await refreshStatus();
     }
-    if (crops && (status.scanning || status.acting || status.result_job_id !== job.id)) {
-      throw new Error("The active review changed. Open the crop suggestions again.");
+    if (targetKind && (status.scanning || status.acting || status.result_job_id !== job.id)) {
+      throw new Error("The active review changed. Open the review again.");
     }
-    const settings = !crops && status?.scan_settings && Object.keys(status.scan_settings).length
+    const settings = !targetKind && status?.scan_settings && Object.keys(status.scan_settings).length
       ? status.scan_settings
       : job.settings;
-    if (!crops) {
+    if (!targetKind) {
       applySettingsToForm(settings);
       updateJobHint();
     }
@@ -231,9 +247,19 @@ async function openJobReview(job, { crops = false } = {}) {
     if (state.allGroups.length > 0 || status?.summary?.group_count > 0) {
       $("emptyState").hidden = true;
       $("results").hidden = false;
-      if (crops) {
+      if (targetKind) {
         if (state.loadedGroupsVersion !== status.groups_version) await loadGroups();
         $("btnClearFilters").click();
+        if (state.scanId !== status.scan_id || state.scanning) {
+          throw new Error("A new scan started while opening the review.");
+        }
+        if (targetKind === "duplicates") {
+          const kind = ["exact", "similar"].find((k) => state.allGroups.some((g) => g.kind === k));
+          if (!kind) return toast(`No duplicate groups remain in ${job.name}.`);
+          await switchTab(kind);
+          document.querySelector(`.tab[data-kind="${kind}"]`).focus();
+          return;
+        }
         await switchTab("crop");
         const target = state.groups.find((group) => pendingMembers(group).length);
         if (target && (target.id !== state.currentId || $("members").dataset.cropGroup !== target.id)) {
@@ -248,8 +274,8 @@ async function openJobReview(job, { crops = false } = {}) {
       } else if (state.groups.length === 0 && state.allGroups.length > 0) {
         await switchTab("all");
       }
-    } else if (crops) {
-      toast(`No crops are waiting for review in ${job.name}.`);
+    } else if (targetKind) {
+      toast(`No results remain in ${job.name}.`);
     }
   } catch (error) {
     toast(error.message, "error");
@@ -310,7 +336,8 @@ $("monitorJobsList").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-action]");
   if (!button) return;
   const job = jobs.find((job) => job.id === button.closest("li").dataset.jobId);
-  if (button.dataset.action === "review-crops") openJobReview(job, { crops: true });
+  if (button.dataset.action === "review-crops") openJobReview(job, { targetKind: "crop" });
+  else if (button.dataset.action === "review-duplicates") openJobReview(job, { targetKind: "duplicates" });
   else if (button.dataset.action === "stop") setMonitor(job, false);
 });
 
@@ -352,6 +379,7 @@ window.addEventListener("dedupe:work-state", (event) => {
       monitor_error: runtime?.error || null,
       monitor_last_scan_at: runtime?.last_scan_at || null,
       pending_crop_count: runtime?.pending_crop_count || 0,
+      duplicate_count: runtime?.duplicate_count ?? null,
     };
     for (const [key, value] of Object.entries(fields)) {
       if (job[key] === value) continue;

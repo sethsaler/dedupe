@@ -93,13 +93,10 @@ def _format_quality_tier(rec: FileRecord) -> int:
 
 def _border_stats(rec: FileRecord) -> tuple[bool, bool, float]:
     """Higher is cleaner: (no_chrome, under_5pct_removed, -removed_fraction)."""
-    crop = rec.border_crop
-    if not crop or crop == "dismissed":
+    box = rec.comparison_crop
+    if box is None:
         return (True, True, 0.0)
-    parts = crop.split(",")
-    if len(parts) not in (6, 7):
-        return (True, True, 0.0)
-    has_chrome = len(parts) == 7 and bool(parts[6])
+    has_chrome = bool(box.chrome)
     raw = rec.pixels
     eff = rec.effective_pixels
     if raw <= 0 or eff >= raw:
@@ -352,6 +349,13 @@ def build_one_group(
     keep = pick_suggested_keep(
         members, skip_capture_metadata=(kind is GroupKind.EXACT)
     )
+    # A match inside a virtual crop says nothing about captions, borders
+    # or other content outside it. Require review for the whole group until
+    # the engine independently proves full-frame pixel identity.
+    if kind == GroupKind.SIMILAR and match_basis is None and any(
+        m.comparison_crop is not None for m in members
+    ):
+        match_basis = "virtual_crop"
     g = DuplicateGroup(
         id=make_group_id(kind, members),
         kind=kind,
@@ -362,12 +366,8 @@ def build_one_group(
         match_basis=match_basis,
         match_scores=dict(match_scores or {}),
     )
-    apply_smart_select(g, SmartRule.AUTOMATIC)
-    if match_basis in ("semantic", "video_version"):
-        # Meaning matches include distinct shots of one subject (burst
-        # frames, slides from one deck), so nothing is preselected for
-        # removal: the reviewer opts each file in.
-        apply_smart_select(g, SmartRule.DESELECT_ALL)
+    if not g.requires_manual_review:
+        apply_smart_select(g, SmartRule.AUTOMATIC)
     return g
 
 
@@ -812,6 +812,9 @@ def apply_smart_select(group: DuplicateGroup, rule: SmartRule) -> None:
         group.selected_for_removal = []
         return
 
+    if group.match_basis == "reference_removed":
+        return
+
     if group.policy == ReviewPolicy.INDEPENDENT_CANDIDATES:
         group.suggested_keep = None
         if rule == SmartRule.SELECT_CANDIDATES:
@@ -886,7 +889,7 @@ def apply_smart_select(group: DuplicateGroup, rule: SmartRule) -> None:
 
 def apply_smart_select_all(groups: list[DuplicateGroup], rule: SmartRule) -> None:
     for g in groups:
-        if g.match_basis in ("semantic", "video_version") and rule != SmartRule.DESELECT_ALL:
+        if g.requires_manual_review and rule != SmartRule.DESELECT_ALL:
             # Bulk rules never select look-alikes; see build_one_group.
             continue
         apply_smart_select(g, rule)

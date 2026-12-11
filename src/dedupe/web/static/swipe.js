@@ -134,6 +134,8 @@ function similarityChip(member, g, anchor) {
   if (anchor !== g.suggested_keep) {
     return '<span class="swipe-sim" title="Fingerprint scores measure against the suggested keeper, not your chosen reference">vs your reference</span>';
   }
+  if (g.match_basis === "reference_removed") return '<span class="swipe-sim">Compare manually</span>';
+  if (g.match_basis === "virtual_crop") return '<span class="swipe-sim">Check cropped edges</span>';
   if (g.match_basis === "video_version") return `<span class="swipe-sim">${escapeHtml(member.match_label || "Matching video section")}</span>`;
   if (member.match_label) {
     return `<span class="swipe-sim" title="EmbeddingGemma cosine similarity with the reference: same subject, not necessarily the same shot">${escapeHtml(member.match_label)}</span>`;

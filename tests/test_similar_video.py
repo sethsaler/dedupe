@@ -1135,9 +1135,11 @@ def test_blank_static_and_hue_shifted_clips_stay_separate_while_bw_matches(
     assert [{Path(r.path).name for r in g} for g in bw_groups] == [{"orig.mp4", "bw.mp4"}]
 
 
-def test_cropped_border_roi_and_horizontally_flipped_videos_match(tmp_path: Path) -> None:
+def test_cropped_border_roi_and_horizontally_flipped_videos_match(tmp_path: Path, monkeypatch) -> None:
     if not ffmpeg_available():
         pytest.skip("ffmpeg/ffprobe not available")
+    from dedupe import similar_video
+    from dedupe.cache import HashCache
     from dedupe.scanner import inventory
 
     orig = tmp_path / "orig.mp4"
@@ -1157,6 +1159,27 @@ def test_cropped_border_roi_and_horizontally_flipped_videos_match(tmp_path: Path
     assert [{Path(r.path).name for r in g} for g in crop_groups] == [
         {"orig.mp4", "letterboxed.mp4"}
     ]
+
+    # Current detector boxes carry provenance. On a rescan, reuse the
+    # cropped frame hashes and still run the regular match verification.
+    record = box_records[1]
+    record.border_crop += ",,black_bar"
+    cache = HashCache(tmp_path / "videos.sqlite3")
+    try:
+        batch = cache.load_crop_hashes([])
+        assert find_similar_video_groups(box_records, workers=1, crop_hashes=batch) == crop_groups
+        cache.store_crop_hashes(batch)
+        warm = cache.load_crop_hashes([record.path])
+    finally:
+        cache.close()
+
+    def unexpected_decode(*_args, **_kwargs):
+        raise AssertionError("unexpected second decode of cropped video fingerprint")
+
+    monkeypatch.setattr(similar_video, "_extract_cropped_roi_features", unexpected_decode)
+    assert find_similar_video_groups(box_records, workers=1, crop_hashes=warm) == crop_groups
+    record.border_signature = "black-borders-v11"
+    assert similar_video._crop_vf_prefix(record) is None
 
     flip_records = inventory([orig, flipped])
     flip_groups = find_similar_video_groups(flip_records, workers=1)

@@ -78,6 +78,16 @@ function copyChipsHtml(g, member, isSelected, isSurvivor, keeper) {
 function copyRowHtml(g, member, index, selected, deleted, survivors, keeper, lightboxIndex) {
   const isSelected = selected.has(member.path);
   const isDeleted = deleted.has(member.path);
+  if (isDeleted) {
+    const path = escapeHtml(member.path);
+    return `<article class="card copy-row deleted ${index === state.memberFocus ? "focused" : ""}" data-path="${path}" data-index="${index}">
+      <div class="copy-thumb deleted-preview"><div class="thumb-fallback">In Trash</div></div>
+      <div class="copy-info">
+        <div class="name" title="${path}">${escapeHtml(basename(member.path))}</div>
+        <div class="path" title="${path}">${escapeHtml(reviewFolderLabel(member.path))}</div>
+      </div>
+    </article>`;
+  }
   const isSurvivor = !isSelected && !isDeleted;
   const soleSurvivor = isSurvivor && survivors.size === 1;
   const dims = Number.isFinite(member.width) && Number.isFinite(member.height)
@@ -185,7 +195,7 @@ function syncExactLightboxItems(g) {
 }
 
 function syncCopyRow(row, g, path, survivors = null, keeper = null) {
-  if (!row || !g) return;
+  if (!row || !g || row.classList.contains("deleted")) return;
   const members = g.members || [];
   const member = members.find((item) => item.path === path);
   if (!member) return;

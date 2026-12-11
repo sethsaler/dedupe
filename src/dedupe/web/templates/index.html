@@ -38,6 +38,7 @@
         <strong id="macReviewSource">Review</strong>
         <span id="macReviewGroups"></span>
       </div>
+      <button type="button" class="mac-button" id="macMonitoring" aria-controls="monitoredJobs" hidden></button>
       <button type="button" class="mac-button" id="macMoreTools" popovertarget="macToolsPopover"
               aria-controls="macToolsPopover" aria-expanded="false">
         More Tools <span aria-hidden="true">⌄</span>
@@ -112,9 +113,12 @@
         <div class="field-row scan-goal">
           <label for="scanPreset">Scan goal</label>
           <select id="scanPreset" aria-describedby="presetHint">
+            <option value="browse">Browse files only</option>
             <option value="custom">Custom settings</option>
             <optgroup label="Duplicates">
               <option value="cleanup" selected>Find duplicates quickly</option>
+              <option value="essentials">Find duplicates and crops</option>
+              <option value="exact">Find exact copies only</option>
               <option value="deep">Find duplicates and edited copies</option>
             </optgroup>
             <optgroup label="Review">
@@ -128,7 +132,30 @@
               <option value="checkup">Full library checkup</option>
             </optgroup>
           </select>
+          <div class="quick-checks" role="group" aria-label="Quick scan settings">
+            <button type="button" data-check="optExact" aria-pressed="true">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M5 16a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2"/></svg>
+              Exact
+            </button>
+            <button type="button" data-check="optSimilar" aria-pressed="true">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="12" r="7"/><circle cx="15" cy="12" r="7"/></svg>
+              Similar
+            </button>
+            <button type="button" data-check="optBlackBorders" aria-pressed="false">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14"/></svg>
+              Crops
+            </button>
+            <button type="button" data-preset="browse" aria-pressed="false" title="Skip analysis and open All files">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+              Browse only
+            </button>
+          </div>
           <p class="thresh-hint" id="presetHint">Find exact copies and similar versions, including resized or lightly edited media, across all folders.</p>
+        </div>
+        <div id="quickWatch" class="quick-watch">
+          <label><input type="checkbox" id="watchAfterScan" aria-describedby="watchDescription" /> Monitor folders after scanning</label>
+          <span id="watchDescription">Save this scan as a job and check new arrivals while Dedupe is open.</span>
+          <input type="text" id="watchName" maxlength="100" aria-label="Monitoring job name" placeholder="Job name (defaults to folder name)" hidden />
         </div>
         {% endmacro %}
         {% macro scan_actions() %}
@@ -147,13 +174,15 @@
         {% if native_shell %}
         <div class="mac-scan-heading">
           <h1>Set up a media scan</h1>
-          <p>Choose what to scan and what Dedupe should look for.</p>
+          <p>Find copies, trim borders or browse your library. Scanning leaves files in place.</p>
         </div>
         <div class="mac-path-picker" id="macPathPicker">
           <div class="path-chips" id="pathChips" hidden aria-label="Selected scan folders and files"></div>
           <div class="mac-path-actions">
             <button type="button" class="btn ghost path-pick mac-add-folder" id="btnPickFolder" title="Choose folders">Add Folder…</button>
-            <p>You can also drag folders here.</p>
+            <button type="button" class="btn ghost path-pick" id="btnPickFiles" title="Choose files">Add Files…</button>
+            <button type="button" class="btn ghost path-pick" id="editPaths" aria-controls="paths">Paste Paths…</button>
+            <p>or drop folders here</p>
           </div>
         </div>
         {{ scan_path_hints() }}
@@ -165,10 +194,23 @@
           </button>
           {{ scan_actions() }}
         </div>
+          <div class="mac-recent-paths" id="macRecentPaths" hidden>
+            <span id="macRecentPathsLabel">Recent paths</span>
+            <div class="recent-paths" id="recentPaths" role="group" aria-labelledby="macRecentPathsLabel" hidden></div>
+          </div>
+        {% endif %}
+          <section id="monitoredJobs" aria-labelledby="monitorHeading" hidden>
+            <h3 class="setup-heading" id="monitorHeading" tabindex="-1">Folder monitoring</h3>
+            <ul class="monitor-jobs-list" id="monitorJobsList"></ul>
+            {% if native_shell %}
+            <p class="thresh-hint">Monitoring continues when you close the Dedupe window. Click Dedupe in the Dock to return. Quit Dedupe to stop until the next launch.</p>
+            {% endif %}
+          </section>
+        {% if native_shell %}
         <div class="mac-scan-option-fields" id="macScanOptions" hidden>
         {% endif %}
         <div class="field-row path-row">
-          <label for="paths">{{ 'Paste paths or choose files' if native_shell else 'Folders or files to scan' }}</label>
+          <label for="paths">{{ 'Folders and files to scan' if native_shell else 'Folders or files to scan' }}</label>
           <div class="path-input-wrap">
             <input
               id="paths"
@@ -181,26 +223,18 @@
             />
             {% if not native_shell %}
             <button type="button" class="btn ghost path-pick" id="btnPickFolder" title="Choose folders">Folders…</button>
+            <button type="button" class="btn ghost path-pick" id="btnPickFiles" title="Choose files">Files…</button>
             {% endif %}
-            <button type="button" class="btn ghost path-pick" id="btnPickFiles" title="Choose files">
-              {{ 'Add Files…' if native_shell else 'Files…' }}
-            </button>
           </div>
           {% if not native_shell %}
           <div class="path-chips" id="pathChips" hidden aria-label="Selected scan folders and files"></div>
-          {% endif %}
-          {% if native_shell %}
-          <div class="mac-recent-paths" id="macRecentPaths" hidden>
-            <span id="macRecentPathsLabel">Recent paths</span>
-            <div class="recent-paths" id="recentPaths" role="group" aria-labelledby="macRecentPathsLabel" hidden></div>
-          </div>
-          {% else %}
           <div class="recent-paths" id="recentPaths" hidden></div>
           {% endif %}
           {% if not native_shell %}
           {{ scan_path_hints() }}
           {% endif %}
         </div>
+        {% if not native_shell %}{{ scan_goal() }}{% endif %}
 
         <section class="protected-setup" aria-label="Protected library">
           <div class="field-row">
@@ -213,7 +247,6 @@
           <p class="thresh-hint" id="protectedFoldersHint">{% if native_shell %}One folder per line. Dedupe compares these folders and protects their files from moves and removals.{% else %}These folders are included in the comparison. Their files cannot be removed or moved; only the cleanup folders above can change.{% endif %}</p>
         </section>
 
-        {% if not native_shell %}{{ scan_goal() }}{% endif %}
         <section class="saved-jobs" id="savedJobs" aria-label="Saved cleanup jobs">
           <h2 class="setup-heading">Saved cleanup jobs</h2>
           <div class="job-controls">
@@ -226,13 +259,6 @@
             <button class="btn ghost" type="button" id="btnDeleteJob" disabled>Delete job</button>
           </div>
           <p class="thresh-hint" id="jobHint">Save folders and settings together. Each job keeps its own review progress.</p>
-          <section id="monitoredJobs" aria-labelledby="monitorHeading" hidden>
-            <h3 class="setup-heading" id="monitorHeading" tabindex="-1">Folder monitoring</h3>
-            <ul class="monitor-jobs-list" id="monitorJobsList"></ul>
-            {% if native_shell %}
-            <p class="thresh-hint">Monitoring continues when you close the Dedupe window. Click Dedupe in the Dock to return. Quit Dedupe to stop until the next launch.</p>
-            {% endif %}
-          </section>
         </section>
         <div class="options-heading">
           <h2>Scan settings</h2>
@@ -595,7 +621,9 @@
       <main class="detail" id="main" tabindex="-1">
         <div class="detail-empty" id="detailEmpty">
           {% if native_shell %}
-          <p>Choose a group from the sidebar to compare its files.</p>
+          <h2 id="macEmptyTitle">Choose a group</h2>
+          <p id="macEmptyHint">Select a group in the sidebar to compare files.</p>
+          <button class="btn primary" id="macEmptyNext" type="button" hidden></button>
           {% else %}
           <p>Select a group from the left to compare files.</p>
           <p class="muted small">Suggested keeps are outlined; files marked for removal are outlined in red. Files are revalidated against the scan before they move.</p>
@@ -716,6 +744,7 @@
             <label class="preview-size" id="previewSizeWrap" for="previewSize">Preview size
               <input id="previewSize" type="range" min="240" max="520" step="40" value="360" />
             </label>
+            <button class="btn primary-soft" id="btnReviewCrops" type="button" hidden title="Review pending crops one at a time in the large editor">Review crops</button>
           </div>
           <nav class="member-pagination" id="memberPagination" aria-label="Review results" hidden>
             <button class="btn ghost member-prev" type="button">Previous</button>
@@ -1068,6 +1097,7 @@
       <header class="ce-head">
         <div class="ce-name" id="ceName"></div>
         <div class="ce-count" id="ceCount"></div>
+        <button class="btn ghost ce-close" id="ceClose" type="button">Done</button>
       </header>
       <p class="ce-summary" id="ceSummary" role="status"></p>
       <div class="ce-aspect" id="ceAspect" hidden></div>
@@ -1111,7 +1141,6 @@
         <kbd>←↑↓→</kbd> move one source pixel (two for video); hold <kbd>⇧</kbd> to move the bottom or right edge, or <kbd>Alt</kbd> for the top or left.
         <kbd>c</kbd> crop · <kbd>x</kbd> skip · <kbd>r</kbd> reset · <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> level · <kbd>[</kbd> <kbd>]</kbd> previous / next · <kbd>Esc</kbd> done
       </p>
-      <button class="btn ghost ce-close" id="ceClose" type="button">Done</button>
     </aside>
   </dialog>
 

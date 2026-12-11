@@ -27,7 +27,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TypeVar
 
-from .cache import DistinctReviews
+from .cache import CropHashBatch, DistinctReviews
 from .exact import PARTIAL_SIZE, file_partial_hash, file_sha256
 from .grouping import cluster_around_best, rank_keep_candidate, verified_keeper_edges
 from .models import FileRecord, MediaType
@@ -2318,34 +2318,14 @@ def _safe_sha256(path: str) -> tuple[str, str | None]:
         return path, None
 
 
-def _parse_border_crop(value: str | None) -> tuple[int, int, int, int, int, int] | None:
-    """Parse ``CropBox`` wire format ``left,top,right,bottom,width,height[,chrome]``."""
-    if not value or value == "dismissed":
+def _crop_vf_prefix(record: FileRecord) -> str | None:
+    """Scale the detector's display-oriented crop to ffmpeg's frame dimensions."""
+    box = record.comparison_crop
+    if box is None:
         return None
-    parts = value.split(",")
-    if len(parts) == 7:
-        parts = parts[:6]
-    if len(parts) != 6:
-        return None
-    try:
-        left, top, right, bottom, width, height = (int(part) for part in parts)
-    except ValueError:
-        return None
-    if (
-        0 <= left < right <= width
-        and 0 <= top < bottom <= height
-        and (left, top, right, bottom) != (0, 0, width, height)
-    ):
-        return left, top, right, bottom, width, height
-    return None
-
-
-def _crop_vf_prefix(box: tuple[int, int, int, int, int, int]) -> str:
-    left, top, right, bottom, bw, bh = box
-    cw, ch = right - left, bottom - top
     return (
-        f"crop=iw*{cw / bw:.8f}:ih*{ch / bh:.8f}:"
-        f"iw*{left / bw:.8f}:ih*{top / bh:.8f}"
+        f"crop=iw*{box.crop_width / box.width:.8f}:ih*{box.crop_height / box.height:.8f}:"
+        f"iw*{box.left / box.width:.8f}:ih*{box.top / box.height:.8f}"
     )
 
 
@@ -3329,6 +3309,7 @@ def find_similar_video_groups(
     workers: int | None = None,
     cancelled: Callable[[], bool] | None = None,
     exact_done: threading.Event | None = None,
+    crop_hashes: CropHashBatch | None = None,
 ) -> list[list[FileRecord]]:
     """Cluster near-identical videos by fingerprint Hamming distance."""
     distinct = distinct or DistinctReviews.empty()
@@ -3637,14 +3618,29 @@ def find_similar_video_groups(
                     informative=inf,
                     chroma=chroma,
                 )
-        box = _parse_border_crop(rec.border_crop)
-        if box is not None and rec.duration and rec.duration > 0 and Path(rec.path).is_file():
-            crop_jobs.append((idx, rec, _crop_vf_prefix(box)))
+        crop_vf = _crop_vf_prefix(rec)
+        if crop_vf and rec.duration and rec.duration > 0 and Path(rec.path).is_file():
+            crop_jobs.append((idx, rec, crop_vf))
         features.append(feat)
 
     if crop_jobs:
+        def cropped_features(item):
+            _, rec, crop_vf = item
+            if crop_hashes is None:
+                return _extract_cropped_roi_features(rec, crop_vf, cancelled)
+            count = len(_sample_timestamps(rec.duration))
+            version = f"video-v1:{rec.duration}:{HASH_FRAME_SIZE}:{MAX_FRAMES}"
+            hit = crop_hashes.get(rec, version, 2 * count + 1)
+            if hit is not None and hit[-1] in (0, 1):
+                return hit[:count], hit[count:-1], bool(hit[-1])
+            result = _extract_cropped_roi_features(rec, crop_vf, cancelled)
+            if result is not None:
+                hashes, flipped, informative = result
+                crop_hashes.put(rec, version, (*hashes, *flipped, int(informative)))
+            return result
+
         crop_results = _run_on_video_lanes(
-            lambda item: _extract_cropped_roi_features(item[1], item[2], cancelled),
+            cropped_features,
             crop_jobs,
             workers=workers,
             cancelled=cancelled,

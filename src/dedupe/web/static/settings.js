@@ -17,6 +17,12 @@ function setMacScanOptions(open) {
   macScanOptionsButton.setAttribute("aria-expanded", String(open));
 }
 
+$("editPaths")?.addEventListener("click", () => {
+  setMacScanOptions(true);
+  $("paths").focus();
+  $("paths").scrollIntoView({ block: "center" });
+});
+
 macScanOptionsButton?.addEventListener("click", () => setMacScanOptions(macScanOptions.hidden));
 
 /** Parse scan paths without splitting single folder names that contain commas. */
@@ -274,7 +280,7 @@ const GOAL_DETECTORS = [
   "optParallel",
 ];
 const DUPLICATES_HINT =
-  "Find exact copies and similar versions, including resized or lightly edited media, across all folders.";
+  "Compare exact copies and visually similar files across folders.";
 const DETECTOR_LABELS = {
   optExact: "Exact",
   optSimilar: "Similar",
@@ -289,6 +295,18 @@ const DETECTOR_LABELS = {
 };
 const SCAN_PRESETS = {
   cleanup: { on: ["optExact", "optSimilar"], tab: "all", badge: "Duplicates", hint: DUPLICATES_HINT },
+  essentials: {
+    on: ["optExact", "optSimilar", "optBlackBorders"], tab: "all", badge: "Duplicates & crops",
+    hint: "Compare exact and similar files, then review suggested crops for borders and screenshot controls.",
+  },
+  exact: {
+    on: ["optExact"], tab: "exact", badge: "Exact",
+    hint: "Find byte-for-byte copies without comparing visual similarity.",
+  },
+  browse: {
+    on: [], tab: "all_files", badge: "Browse",
+    hint: "Open All files without running detectors. Use Gallery or Focus to review and trash files.",
+  },
   deep: {
     on: ["optExact", "optSimilar", "optSemantic", "optVideoVersions"],
     optional: ["optSemantic", "optVideoVersions"],
@@ -415,8 +433,30 @@ function presetResultsTab() {
   return SCAN_PRESETS[$("scanPreset").value]?.tab || null;
 }
 
+// The shortcut buttons use the same inputs as advanced settings so toggling
+// one detector leaves the other checks, thresholds and folder mode intact.
+const shortcuts = document.querySelectorAll(".quick-checks button");
+function syncShortcuts() {
+  for (const button of shortcuts) {
+    const input = $(button.dataset.check);
+    const selected = input ? input.checked : $("scanPreset").value === button.dataset.preset;
+    button.setAttribute("aria-pressed", String(selected));
+    button.disabled = Boolean(input?.disabled);
+  }
+}
+for (const button of shortcuts) {
+  button.addEventListener("click", () => {
+    if (button.dataset.check) $(button.dataset.check).click();
+    else {
+      $("scanPreset").value = button.dataset.preset;
+      $("scanPreset").dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  });
+}
+
 function applyScanPreset(preset) {
   if (preset === "custom") {
+    syncShortcuts();
     syncCustomPresetHint();
     return;
   }
@@ -429,6 +469,7 @@ function applyScanPreset(preset) {
   }
   const on = new Set(spec.on);
   for (const id of GOAL_DETECTORS) $(id).checked = on.has(id) && !$(id).disabled;
+  syncShortcuts();
   if (preset === "deep") { $("semanticDuplicateThreshold").value = "94"; syncSemanticLabels(); }
   const skipped = (spec.optional || []).filter((id) => $(id).disabled);
   $("presetHint").textContent = preset === "deep" && $("optSemantic").disabled
@@ -470,6 +511,7 @@ for (const id of GOAL_DETECTORS) {
   $(id).addEventListener("change", () => {
     const inferred = inferScanPreset(currentDetectorSettings());
     $("scanPreset").value = inferred;
+    syncShortcuts();
     if (inferred === "custom") syncCustomPresetHint();
     else $("presetHint").textContent = SCAN_PRESETS[inferred]?.hint || "";
   });
@@ -488,7 +530,8 @@ function saveRecent(path) {
   if (!path) return;
   const list = loadRecent().filter((p) => p !== path);
   list.unshift(path);
-  localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 6)));
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 6))); }
+  catch { return; }
   renderRecent();
 }
 
@@ -895,6 +938,7 @@ function applyCapabilities(caps) {
     }
   }
   syncPresetAvailability();
+  syncShortcuts();
   const hint = $("depHint");
   if (hint) {
     const missing = [];
@@ -1035,6 +1079,7 @@ function applySettingsToForm(settings) {
   syncSetupConflictHint();
   const inferredPreset = inferScanPreset(settings);
   $("scanPreset").value = inferredPreset;
+  syncShortcuts();
   if (inferredPreset === "custom") syncCustomPresetHint();
   else $("presetHint").textContent = SCAN_PRESETS[inferredPreset]?.hint || "";
 }

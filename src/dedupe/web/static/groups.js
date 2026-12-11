@@ -18,13 +18,13 @@ import {
   selectGroup,
 } from "./members.js";
 import { GROUP_RENDER_CHUNK, NATIVE_SHELL, state } from "./state.js";
-import { $, basename, escapeHtml, formatBytes, toast } from "./util.js";
+import { $, basename, escapeHtml, formatBytes, toast, withMediaVersion } from "./util.js";
 
 const GROUP_FETCH_PAGE = 250;
 // At most this many sidebar rows live in the DOM; scrolling slides the window.
 const GROUP_WINDOW_MAX = GROUP_RENDER_CHUNK * 5;
 
-async function fetchAllGroups(token) {
+async function fetchAllGroups(token, read) {
   // Pages are only consistent within one groups_version; mid-scan the list
   // keeps growing (append-only), so restart when the version moves under us.
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -35,7 +35,7 @@ async function fetchAllGroups(token) {
     let stale = false;
     for (;;) {
       const page = await api(`/api/groups?kind=all&offset=${offset}&limit=${GROUP_FETCH_PAGE}`);
-      if (token !== state.groupsLoadToken) return null;
+      if (token !== state.groupsLoadToken || state.scanId !== read.scanId) return null;
       if (version === null) version = page.groups_version;
       else if (page.groups_version !== version) {
         stale = true;
@@ -48,7 +48,7 @@ async function fetchAllGroups(token) {
       if (collected.length === batch.length && collected.length < total) {
         // Paint the first page immediately so streamed groups appear without delay.
         // Live events may update the visible page while pagination continues.
-        state.allGroups = collected.slice();
+        state.allGroups = collected.map((group) => read.changes.get(group.id) || group);
         renderGroupList();
       }
       if (!batch.length || collected.length >= total) break;
@@ -106,11 +106,11 @@ function choosePopulatedNativeCategory() {
   state.chooseNativeResultCategory = false;
   const categories = new Set(state.allGroups.map((group) => group.kind));
   if (categories.has(state.kind)) return;
-  // All Files is available as an explicit choice because it also contains
-  // media from scans that found no duplicates or other candidates.
+  // Prefer discoveries. Leave the full gallery one click away when there are none.
   const category = ["exact", "similar", "crop", "sets", "low_resolution", "random_review",
     "no_humans", "faces"].find((kind) => categories.has(kind));
   if (category) setResultCategory(category);
+
 }
 
 // The focused group survives a page reload: remembered in sessionStorage and
@@ -135,13 +135,24 @@ function rememberFocusedGroup(id) {
 
 async function loadGroups({ preserveSelection = false } = {}) {
   const token = ++state.groupsLoadToken;
-  const loaded = await fetchAllGroups(token);
-  if (loaded === null) return;
+  // Trash leaves groups_version unchanged. Keep the newer replies for this
+  // read only, including duplicate groups whose pages haven't arrived yet.
+  const read = { scanId: state.scanId, changes: new Map() };
+  state.pendingGroupRead = read;
+  let loaded;
+  try {
+    loaded = await fetchAllGroups(token, read);
+  } finally {
+    if (state.pendingGroupRead === read) state.pendingGroupRead = null;
+  }
+  if (!loaded || token !== state.groupsLoadToken || state.scanId !== read.scanId) return;
   const loadedVersion = Number(loaded.version);
   if (Number.isFinite(loadedVersion)) {
     state.loadedGroupsVersion = loadedVersion;
   }
-  state.allGroups = loaded.groups;
+  state.allGroups = read.changes.size
+    ? loaded.groups.map((group) => read.changes.get(group.id) || group)
+    : loaded.groups;
   choosePopulatedNativeCategory();
   applyResultControls({ fromRender: true });
   renderTabCounts();
@@ -153,7 +164,7 @@ async function loadGroups({ preserveSelection = false } = {}) {
       // Mid-scan: keep list fresh but don't thrash an open detail view
       // (member set for a group is fixed once published).
       if (!preserveSelection) {
-        await selectGroup(state.currentId, { silent: true, preservePlayback: true });
+        await selectGroup(state.currentId, { silent: true, preservePlayback: true, snapshot: still });
       }
     } else {
       // Empty categories leave the old DOM hidden rather than replacing it.
@@ -174,7 +185,8 @@ async function loadGroups({ preserveSelection = false } = {}) {
         focusRestorePending = null;
         if (state.groups.some((g) => g.id === wanted)) targetId = wanted;
       }
-      await selectGroup(targetId, { silent: true });
+      const snapshot = state.groups.find((group) => group.id === targetId);
+      await selectGroup(targetId, { silent: true, snapshot });
     }
   }
 }
@@ -324,7 +336,7 @@ function groupMatchesSidebarFilters(g) {
 }
 
 function applyResultControls({ fromRender = false } = {}) {
-  const previousOrder = state.groups.map((g) => g.id);
+  const previous = state.groups;
   const filters = activeMemberFilters();
   const selection = $("selectionFilter").value;
   const issuesOnly = $("issuesOnly").checked;
@@ -365,9 +377,8 @@ function applyResultControls({ fromRender = false } = {}) {
   $("btnClearFilters").hidden = !(filters.anyActive || selection !== "all"
     || issuesOnly || hideCompleted);
 
-  const orderChanged = previousOrder.length !== groups.length
-    || groups.some((g, index) => g.id !== previousOrder[index]);
-  if (!fromRender && orderChanged) {
+  if (!fromRender && (previous.length !== groups.length
+    || groups.some((g, index) => g.id !== previous[index].id))) {
     scheduleRender({ groupList: true });
   }
 }
@@ -408,8 +419,16 @@ function groupItemHtml(g) {
     const selectionLabel = sel ? `, ${sel} marked for Trash` : "";
     const current = active ? "true" : "false";
     const glyph = sel ? "✓" : attention ? "•" : "";
+    const cover = g.members.find((member) => member.path === g.suggested_keep) || g.members[0];
+    let preview = "";
+    // Avoid launching video decoders for groups that have not been opened.
+    if (cover && cover.media_type !== "video" && !cover.error && !g.deleted_paths?.includes(cover.path)) {
+      const url = withMediaVersion(`/api/thumbnail?path=${encodeURIComponent(cover.path)}&variant=grid`,
+        cover.path, cover.media_version);
+      preview = `<img loading="lazy" decoding="async" fetchpriority="low" width="40" height="40" alt="" src="${escapeHtml(url)}">`;
+    }
     return `<button class="group-item mac-group-item ${active}" data-id="${g.id}" id="gopt-${g.id}" type="button" aria-current="${current}" aria-label="${escapeHtml(`${name}, ${summary} reclaimable, ${stateLabel}${selectionLabel}`)}">
-      <span class="mac-group-text"><span class="g-name">${escapeHtml(name)}</span><span class="mac-group-summary">${summary}</span></span>
+      ${preview}<span class="mac-group-text"><span class="g-name">${escapeHtml(name)}</span><span class="mac-group-summary">${summary}</span></span>
       <span class="mac-group-state" aria-hidden="true">${glyph}</span>
     </button>`;
   }
@@ -538,8 +557,38 @@ function shrinkGroupListWindow() {
   shiftGroupListWindow(state.groupListStart - GROUP_RENDER_CHUNK);
 }
 
+// Gallery clicks immediately move a file to Trash. A scan with no matches
+// should explain the result and offer the gallery, never silently switch to it.
+function updateEmptyDetail() {
+  const next = $("macEmptyNext");
+  if (!next) return;
+  const available = new Set(state.allGroups.map((group) => group.kind));
+  const labels = { exact: "exact copies", similar: "similar files", crop: "crop suggestions" };
+  const label = labels[state.kind];
+  const empty = !state.groups.length && !state.scanning && !available.has(state.kind);
+  const settings = state.lastScanSettings;
+  const disabled = settings && {
+    exact: settings.exact === false,
+    similar: settings.similar === false && !settings.semantic && !settings.video_versions,
+    crop: settings.find_black_borders === false && !settings.new_only,
+  }[state.kind];
+  const target = empty && ["exact", "similar", "crop", "all_files"].find((key) => available.has(key));
+  $("macEmptyTitle").textContent = !empty ? "Choose a group"
+    : disabled ? "Check disabled" : label ? `No ${label} to review` : "No results in this category";
+  $("macEmptyHint").textContent = !empty ? "Select a group in the sidebar to compare files."
+    : disabled ? `Enable the check for ${label} in a new scan.`
+    : target === "all_files" ? "In All files, click a picture to move it to Trash or use Enlarge to inspect it."
+    : target ? "Continue with the other matches from this scan." : "Try another category or start a new scan.";
+  next.hidden = !target;
+  if (target) {
+    next.textContent = target === "all_files" ? "Browse all files" : `Review ${labels[target]}`;
+    next.dataset.target = target;
+  }
+}
+
 function renderGroupList() {
   applyResultControls({ fromRender: true });
+  if (NATIVE_SHELL) updateEmptyDetail();
   // On the Similar tab the board stands in for this list (board.js).
   renderBoard();
   const list = wireGroupList();

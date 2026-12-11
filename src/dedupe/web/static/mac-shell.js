@@ -128,6 +128,10 @@ function initMacShell() {
       switchTab(button.dataset.macKind).catch((error) => toast(error.message, "error"));
     }
   }, { capture: true });
+  $("macMonitoring").addEventListener("click", () => {
+    openSetup({ focusId: "monitorHeading" });
+    $("monitorHeading").scrollIntoView({ block: "center" });
+  });
   $("macMonitor").addEventListener("click", () => {
     openSetup({
       options: true,
@@ -151,7 +155,10 @@ function initMacShell() {
   function syncToolStatus() {
     const monitoring = $("btnMonitorStatus");
     const toolStatus = $("macMonitorStatus");
-    toolStatus.hidden = monitoring.hidden;
+    const shortcut = $("macMonitoring");
+    shortcut.hidden = toolStatus.hidden = monitoring.hidden;
+    shortcut.textContent = monitoring.textContent;
+    shortcut.title = monitoring.textContent;
     toolStatus.textContent = monitoring.hidden ? "" : monitoring.textContent;
     $("macThemeChoice").textContent = $("themeLabel").textContent;
   }

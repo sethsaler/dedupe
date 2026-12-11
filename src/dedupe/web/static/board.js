@@ -176,6 +176,10 @@ function tileHtml(g, member, index, selected, rowFocused, liveMembers, keeperMem
   const turned = member.orientation_label ? ` · ${escapeHtml(member.orientation_label)}` : "";
   const chip = member.path === g.suggested_keep
     ? `<span class="board-chip keeper" title="${escapeHtml(g.cleanup?.keeper_reason || "Ranked by resolution, size, date, and path")}">Suggested keeper</span>`
+    : g.match_basis === "reference_removed"
+      ? '<span class="board-chip uncertain">Compare manually</span>'
+    : g.match_basis === "virtual_crop"
+      ? '<span class="board-chip uncertain" title="Compare the full originals before choosing a copy">Check cropped edges</span>'
     : g.match_basis === "video_version"
       ? `<span class="board-chip uncertain">${escapeHtml(member.match_label || "Matching video section")}</span>`
     : member.match_label
@@ -837,10 +841,10 @@ $("btnBoardUseSuggested")?.addEventListener("click", async () => {
   const shown = liveEntries().map((entry) => entry.group);
   if (!shown.length) return toast("No shown groups to update");
   const eligible = shown.filter(
-    (g) => g.match_basis !== "semantic" && g.match_basis !== "video_version",
+    (g) => !["semantic", "video_version", "virtual_crop", "reference_removed"].includes(g.match_basis),
   );
   if (!eligible.length) {
-    return toast("Look-alike and video-version groups require manual review");
+    return toast("These matches require manual review");
   }
   const btn = $("btnBoardUseSuggested");
   btn.disabled = true;

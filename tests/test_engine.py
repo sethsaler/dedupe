@@ -91,6 +91,109 @@ def test_exact_and_similar_membership_is_stable_across_cached_scans(
         assert result.diagnostics.cache_hits == (5 if cached else 0)
 
 
+def test_rescans_reuse_virtual_crops_with_provenance(tmp_path: Path, monkeypatch) -> None:
+    from dedupe import borders, similar_image
+    from dedupe.cache import HashCache
+    from dedupe.jobs import file_identity
+
+    source = tmp_path / "original.png"
+    shot = tmp_path / "bordered.png"
+    with Image.open(Path(__file__).parent / "fixtures" / "astronaut.png") as image:
+        image.save(source)
+        canvas = Image.new("RGB", (512, 768))
+        canvas.paste(image, (0, 128))
+        canvas.save(shot)
+    cache_path = tmp_path / "cache.sqlite3"
+    options = {
+        "find_black_borders": True,
+        "workers": 2,
+        "cache_path": cache_path,
+        "find_low_resolution": False,
+        "random_review_count": 0,
+    }
+    first = run_scan([tmp_path], **options)
+    cropped = next(r for r in first.files if r.path == str(shot))
+    assert borders.CropBox.decode(cropped.border_crop).provenance
+    assert cropped.effective_pixels == 512 * 512
+    baseline = {cropped.path: file_identity(cropped)}
+
+    def unexpected_decode(*_args, **_kwargs):
+        raise AssertionError("an unchanged crop should not decode the photo again")
+
+    monkeypatch.setattr(similar_image, "_cropped_roi_hashes", unexpected_decode)
+    for result in (
+        first,
+        run_scan([tmp_path], **options),
+        run_scan([tmp_path], baseline=baseline, **options),
+    ):
+        assert result.exact_groups == 0
+        assert result.similar_groups == 1
+        group = next(g for g in result.groups if g.kind == GroupKind.SIMILAR)
+        assert group.suggested_keep == str(source)
+        assert {m.path for m in group.members} == {str(shot), str(source)}
+        assert group.match_basis == "virtual_crop"
+        assert group.selected_for_removal == []
+
+    cache = HashCache(cache_path)
+    try:
+        cache.mark_distinct(first.files)
+    finally:
+        cache.close()
+    assert run_scan([tmp_path], baseline=baseline, **options).similar_groups == 0
+
+
+def test_no_preselection_for_different_captions_and_stale_crops_ignored(tmp_path: Path) -> None:
+    from contextlib import closing
+
+    from dedupe.borders import BORDER_SIGNATURE
+    from dedupe.cache import HashCache
+    from dedupe.grouping import apply_smart_select_all
+    from dedupe.jobs import file_identity
+    from dedupe.models import SmartRule, effective_selected_paths
+    from dedupe.scanner import inventory
+
+    with Image.open(Path(__file__).parent / "fixtures" / "astronaut.png") as image:
+        for name, color in (("dark.png", "black"), ("light.png", "white")):
+            canvas = Image.new("RGB", (512, 768), color)
+            canvas.paste(image, (0, 128))
+            canvas.save(tmp_path / name)
+    records = inventory([tmp_path])
+    db = tmp_path / "cache.sqlite3"
+    options = {"find_low_resolution": False, "random_review_count": 0, "cache_path": db}
+    baseline = {records[0].path: file_identity(records[0])}
+    for signature in (BORDER_SIGNATURE, "black-borders-v11"):
+        for record in records:
+            record.border_crop = "0,128,512,640,512,768,top+bottom,chrome"
+            record.border_signature = signature
+        with closing(HashCache(db)) as cache:
+            cache.store_all(records)
+        for previous in (None, baseline):
+            result = run_scan([tmp_path], baseline=previous, **options)
+            assert result.similar_groups == int(signature == BORDER_SIGNATURE)
+            if result.similar_groups:
+                assert result.groups[0].match_basis == "virtual_crop"
+                for rule in SmartRule:
+                    apply_smart_select_all(result.groups, rule)
+                    assert effective_selected_paths(result.groups) == []
+
+
+def test_video_arrival_does_not_run_image_similarity_on_baseline(tmp_path, monkeypatch):
+    from dedupe.jobs import file_identity
+    from dedupe.scanner import inventory
+
+    for i in range(4):
+        _save(tmp_path / f"image{i}.jpg", (30, 60, 90))
+    baseline = {r.path: file_identity(r) for r in inventory([tmp_path])}
+    (tmp_path / "new.mp4").write_bytes(b"video")
+
+    def unexpected_stage(*_args, **_kwargs):
+        raise AssertionError("image baseline was hashed on a video-only arrival")
+
+    monkeypatch.setattr("dedupe.engine.find_similar_image_groups", unexpected_stage)
+    result = run_scan([tmp_path], baseline=baseline, find_low_resolution=False)
+    assert not result.similar_groups
+
+
 def test_run_scan_cancel_midway_raises_promptly(tmp_path: Path) -> None:
     """Cancelling while stages overlap must not deadlock the stage pool.
 
