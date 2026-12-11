@@ -482,6 +482,7 @@
 
 .crop-filters[hidden],
 #cropFilters[hidden],
+#btnReviewCrops[hidden],
 #btnSkipAllCrops[hidden] {
   display: none !important;
 }
@@ -510,6 +511,10 @@
   border-color: var(--lt-ink);
   color: var(--lt-table);
   font-weight: 600;
+}
+
+#reviewToolbar #btnReviewCrops {
+  margin-left: auto;
 }
 
 #cropFilters #btnSkipAllCrops {
@@ -832,6 +837,12 @@
   font-size: 13px;
 }
 
+.crop-editor .ce-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 12px;
+}
+
 .crop-editor .ce-name {
   font-family: var(--lt-mono);
   font-size: 13px;
@@ -989,8 +1000,26 @@
 }
 
 .crop-editor .ce-close {
-  margin-top: auto;
-  align-self: flex-start;
+  grid-row: 1 / span 2;
+  grid-column: 2;
+  align-self: center;
+}
+
+@media (max-height: 720px) {
+  .crop-editor .ce-panel {
+    gap: 9px;
+    padding: 14px 16px;
+  }
+
+  .crop-editor .ce-sides,
+  .crop-editor .ce-actions {
+    gap: 5px;
+  }
+
+  .crop-editor .ce-summary {
+    min-height: 0;
+    flex-shrink: 0;
+  }
 }
 
 @media (max-width: 820px) {
@@ -1010,4 +1039,51 @@
     border-top: 1px solid var(--lt-sleeve);
   }
 }
+}
+
+/* Leave room for the pictures and their controls on smaller app windows. */
+#detailBody #cropFilters {
+  gap: 6px;
+  margin: 0 0 6px;
+}
+
+#detailBody #cropFilters .btn {
+  min-block-size: 26px;
+  padding: 2px 8px;
+  font-size: 12px;
+  border-radius: 999px;
+}
+
+.mac-app #detailBody[data-kind="crop"] .detail-header {
+  gap: 8px;
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+}
+
+.mac-app #detailBody[data-kind="crop"] #btnMediaDetails {
+  margin-left: 0;
+}
+
+.mac-app #detailBody[data-kind="crop"] #reviewToolbar {
+  flex-direction: row;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.mac-app #detailBody[data-kind="crop"] :is(.detail-header, #reviewToolbar) :is(.btn, select),
+#cropEditor .ce-actions .btn {
+  min-width: 0;
+  padding: 4px 8px;
+  min-height: 30px;
+  font-size: 12px;
+}
+
+@media (max-width: 980px) {
+  .mac-app #detailBody[data-kind="crop"] .detail-header {
+    gap: 6px;
+  }
+
+  .mac-app #detailBody[data-kind="crop"] :is(.detail-header, #reviewToolbar) .btn {
+    padding-inline: 6px;
+  }
 }

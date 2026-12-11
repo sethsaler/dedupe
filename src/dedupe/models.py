@@ -6,9 +6,12 @@ from collections.abc import Collection
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .human_policy import may_enter_no_person_review
+
+if TYPE_CHECKING:
+    from .borders import CropBox
 
 
 class MediaType(str, Enum):
@@ -170,29 +173,30 @@ class FileRecord:
         return 0
 
     @property
+    def comparison_crop(self) -> CropBox | None:
+        """Ignore obsolete detector results when ranking or comparing files.
+
+        A legacy caller can supply an unsigned box directly. A versioned
+        result must match the current detector, even with crop finding off.
+        """
+        if not self.border_crop:
+            return None
+        from .borders import BORDER_SIGNATURE, CropBox
+
+        if self.border_signature not in (None, BORDER_SIGNATURE):
+            return None
+        return CropBox.decode(self.border_crop)
+
+    @property
     def effective_pixels(self) -> int:
         """Usable content pixels excluding detected black borders or UI chrome."""
         raw_pixels = self.pixels
-        crop = self.border_crop
-        if not crop or crop == "dismissed":
+        box = self.comparison_crop
+        if box is None:
             return raw_pixels
-        parts = crop.split(",")
-        if len(parts) not in (6, 7):
-            return raw_pixels
-        try:
-            left, top, right, bottom, box_w, box_h = (int(part) for part in parts[:6])
-        except ValueError:
-            return raw_pixels
-        if not (
-            0 <= left < right <= box_w
-            and 0 <= top < bottom <= box_h
-            and box_w > 0
-            and box_h > 0
-        ):
-            return raw_pixels
-        cropped = (right - left) * (bottom - top)
-        if raw_pixels > 0 and (box_w != self.width or box_h != self.height):
-            return max(1, round(cropped * (raw_pixels / (box_w * box_h))))
+        cropped = box.crop_width * box.crop_height
+        if raw_pixels > 0 and (box.width != self.width or box.height != self.height):
+            return max(1, round(cropped * (raw_pixels / (box.width * box.height))))
         return cropped
 
     @property
@@ -325,6 +329,11 @@ class ReviewGroup:
     anchor_path: str | None = None
     reviewed: bool = False
     match_explanations: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def requires_manual_review(self) -> bool:
+        """These matches may differ outside the compared area, time or subject."""
+        return self.match_basis in ("semantic", "video_version", "virtual_crop", "reference_removed")
 
     @property
     def policy(self) -> ReviewPolicy:

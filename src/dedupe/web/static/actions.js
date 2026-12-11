@@ -29,9 +29,7 @@ function scopeLabelFor(scope) {
   return "Low-res + Random review files";
 }
 
-function effectiveSelection(scope) {
-  const kinds = scopeKinds(scope);
-  const source = state.allGroups.length ? state.allGroups : state.groups;
+function protectedSelectionPaths(source) {
   const protectedPaths = new Set();
   for (const g of source) {
     for (const member of g.members || []) if (member.protected) protectedPaths.add(member.path);
@@ -41,6 +39,13 @@ function effectiveSelection(scope) {
       if (!selectedPaths.has(path)) protectedPaths.add(path);
     }
   }
+  return protectedPaths;
+}
+
+function effectiveSelection(scope, vetoes) {
+  const kinds = scopeKinds(scope);
+  const source = state.allGroups.length ? state.allGroups : state.groups;
+  const protectedPaths = vetoes || protectedSelectionPaths(source);
   const selected = new Map();
   for (const g of source) {
     if (!kinds.includes(g.kind)) continue;
@@ -92,11 +97,14 @@ function updateSelectionSummary() {
       : BULK_ACTIONABLE_KINDS.has(state.kind);
     bulkPanel.hidden = !actionable;
   }
-  const exact = effectiveSelection("exact");
+  // All four counts use the same protection and Keep decisions. Walk large
+  // Files folders once per refresh, with no cached decisions across mutations.
+  const vetoes = protectedSelectionPaths(source);
+  const exact = effectiveSelection("exact", vetoes);
   const exactBytes = exact.reduce((sum, member) => sum + (member.size || 0), 0);
-  const similar = effectiveSelection("similar");
+  const similar = effectiveSelection("similar", vetoes);
   const similarBytes = similar.reduce((sum, member) => sum + (member.size || 0), 0);
-  const review = effectiveSelection("review_suggestions");
+  const review = effectiveSelection("review_suggestions", vetoes);
   const reviewBytes = review.reduce((sum, member) => sum + (member.size || 0), 0);
   $("btnTrashExact").textContent = exact.length
     ? `Delete ${exact.length} exact ${plural(exact.length, "copy", "copies")} · ${formatBytes(exactBytes)}`
@@ -144,7 +152,7 @@ function updateSelectionSummary() {
     ? `Trash every exact duplicate, keeping one copy per group (${exactGroups} group${exactGroups === 1 ? "" : "s"})`
     : "No exact duplicate groups";
   if (document.body.classList.contains("mac-app")) {
-    const marked = effectiveSelection("duplicates");
+    const marked = effectiveSelection("duplicates", vetoes);
     const exactPaths = new Set(exact.map((member) => member.path));
     const markedExact = marked.filter((member) => exactPaths.has(member.path)).length;
     window.dispatchEvent(new CustomEvent("dedupe:selection-summary", { detail: {

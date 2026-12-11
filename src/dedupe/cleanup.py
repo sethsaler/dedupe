@@ -54,6 +54,10 @@ def cleanup_opportunity(group, agreements: list[float] | None = None) -> dict:
         weight, label, reason = 0.25, "Inspect edits", "Visual look-alike; confirm the same shot"
     elif group.match_basis == "video_version":
         weight, label, reason = 0.25, "Review video versions", "Inspect matching sections and audio"
+    elif group.match_basis == "virtual_crop":
+        weight, label, reason = 0.25, "Compare full frames", "Check for differences outside the crop"
+    elif group.match_basis == "reference_removed":
+        weight, label, reason = 0.25, "Compare manually", "The original reference was removed"
     elif agreements:
         conf = max(0.0, min(100.0, float(minimum))) / 100.0
         weight = 0.40 + 0.55 * (conf * conf)

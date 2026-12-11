@@ -27,7 +27,7 @@ import {
 } from "./settings.js";
 import { NATIVE_SHELL, state } from "./state.js";
 import { refreshStatus, renderMacScanProgress, renderSession, startStatusPolling } from "./status.js";
-import { $, toast } from "./util.js";
+import { $, basename, toast } from "./util.js";
 
 // —— Scan ——
 $("btnScan").addEventListener("click", startScan);
@@ -160,6 +160,7 @@ function targetTabForScan(settings, explicitOverrides = false) {
 }
 
 export async function startScan(overrides = {}) {
+  if (state.scanning || state.pendingScanStart || state.acting || state.actionBusy) return;
   if (overrides instanceof Event) overrides = {};
   const hasOverrides = Object.keys(overrides).length > 0;
   const settings = { ...collectScanSettings(), job_id: state.selectedJobId || null, ...overrides };
@@ -186,6 +187,9 @@ export async function startScan(overrides = {}) {
     toast(`Set a positive megapixel bound for ${invalidLowResolutionBound[2]}`);
     return;
   }
+  const watch = !hasOverrides && !settings.job_id && $("watchAfterScan").checked;
+  const firstRoot = paths[0].replace(/\/+$/, "");
+  const watchName = $("watchName").value.trim() || (basename(firstRoot) || "Media").slice(0, 100);
   const scanBtn = $("btnScan");
   scanBtn.disabled = true;
   const tabBeforeScan = state.kind;
@@ -271,8 +275,14 @@ export async function startScan(overrides = {}) {
       method: "POST",
       body: JSON.stringify({
         ...settings,
+        ...(watch ? { monitor_as: watchName } : {}),
       }),
     });
+    if (watch) {
+      $("watchAfterScan").checked = false;
+      $("watchName").hidden = true;
+      $("watchName").value = "";
+    }
     paths.forEach(saveRecent);
     state.lastScanSettings = settings;
     const startedScanId = started.scan_id || null;
@@ -339,6 +349,12 @@ export async function startScan(overrides = {}) {
 }
 
 const tabButtons = [...document.querySelectorAll(".tab")];
+const lastGroupByKind = new Map();
+$("macEmptyNext")?.addEventListener("click", (event) => {
+  const tab = tabButtons.find((item) => item.dataset.kind === event.currentTarget.dataset.target);
+  tab?.click();
+  tab?.focus();
+});
 
 export function switchTab(kind) {
   const tab = tabButtons.find((item) => item.dataset.kind === kind);
@@ -347,7 +363,10 @@ export function switchTab(kind) {
 }
 
 async function activateTab(tab, { automatic = false } = {}) {
-  if (!automatic) state.chooseNativeResultCategory = false;
+  if (!automatic) {
+    state.chooseNativeResultCategory = false;
+    if (state.currentId) lastGroupByKind.set(state.kind, { scan: state.scanId, id: state.currentId });
+  }
   setResultCategory(tab.dataset.kind);
   resetGroupListWindow();
   // Switch layouts now (the Similar board or the sidebar) rather than after
@@ -359,6 +378,7 @@ async function activateTab(tab, { automatic = false } = {}) {
   } catch {
     tab.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
+  if (NATIVE_SHELL && state.scanning) return;
   if (state.allGroups.length > 0 && state.groupsVersion >= 0) {
     if (state.currentId && !state.groups.some((g) => g.id === state.currentId)) {
       $("members").querySelectorAll("video").forEach((video) => video.pause());
@@ -368,7 +388,11 @@ async function activateTab(tab, { automatic = false } = {}) {
     }
     if (!state.currentId && state.groups.length && !$("results").hidden && !$("detailEmpty").hidden) {
       try {
-        await selectGroup(state.groups[0].id, { silent: true });
+        const remembered = lastGroupByKind.get(state.kind);
+        const target = remembered?.scan === state.scanId
+          && state.groups.find((g) => g.id === remembered.id);
+        await selectGroup((target || state.groups[0]).id, { silent: true });
+        if (target) $(`gopt-${target.id}`)?.scrollIntoView({ block: "nearest" });
       } catch (e) {
         toast(e.message || String(e), "error");
       }

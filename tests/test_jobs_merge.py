@@ -141,6 +141,27 @@ def test_merge_preserves_unmarked_manual_deselection() -> None:
     assert merged.selected_for_removal == [arrival.path]
 
 
+def test_new_full_frame_match_keeps_prior_crop_group_manual() -> None:
+    a, b, c = [_record(f"/{i}.jpg", i) for i in range(3)]
+    previous = ScanResult(
+        roots=["/"], files=[a, b], groups=[
+            _group(
+                GroupKind.SIMILAR, [a, b], match_basis="virtual_crop",
+                suggested_keep=a.path, selected_for_removal=[b.path],
+            )
+        ],
+    )
+    result = ScanResult(
+        roots=["/"], files=[a, b, c], groups=[
+            _group(GroupKind.SIMILAR, [a, c], suggested_keep=a.path, selected_for_removal=[c.path])
+        ],
+    )
+    merge_new_arrival_review(result, previous, _baseline(a, b))
+    (merged,) = result.groups
+    assert merged.match_basis == "virtual_crop"
+    assert merged.selected_for_removal == [b.path]
+
+
 def test_replacement_does_not_inherit_crop_decision_or_adjustment() -> None:
     old = _record("/photo.jpg", 1, mtime=1000, width=1200)
     replacement = _record("/photo.jpg", 9, mtime=2000)

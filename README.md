@@ -98,12 +98,11 @@ dedupe ui
 That starts the local server, opens your browser, and keeps a Terminal window for logs / Ctrl+C.
 
 1. Paste a folder path (e.g. `~/Pictures`) or choose **Folders…** / **Files…**. To clean an inbox against an archive, put the inbox here and add the archive under **Compare against a protected library**.
-2. Configure optional exclusion globs, then hit **Scan** — review groups stream into the sidebar
-   With Exact detection enabled (the default), byte-identical copies appear on the **Exact** tab for review; nothing moves until you confirm. **Delete All Exact Duplicates** marks every copy except each group's keeper and opens the confirmation sheet; **Delete All Selected Exact Matches** (`a`) trashes only what you marked.
-3. Choose a category across the top. **Similar** opens on the **Similar board**: every similar group as one row, with the suggested keeper first. Standard similar copies start marked Remove; semantic look-alikes and video-version suggestions require manual selection. Click a photo (or press `Space`) to keep it, press `n` on a row that isn't really a duplicate (undo from the row), then move every marked copy to Trash with one confirmed batch that a single Undo restores. **Compare ↗** opens any group in the side-by-side swipe review — **Same · Trash copy**, **Different · Keep both**, Skip, and Undo, with videos playing and scrubbing in either pane — and **▦ Board** comes back.
-4. In **Non-Human**, **Faces**, and **All files**, switch between a resizable **Gallery** and single-file **Focus**. `←` / `→` navigate Focus without making a decision; Trash is immediate and undoable. Layout and preview size are remembered. **File details** reveals full paths, dates, and detection evidence.
+2. Choose **Exact**, **Similar**, or **Crops** in any combination, then start the scan. Exact and Similar are on by default. **Browse only** skips analysis and opens **All files**. The browser shows groups as they appear. The Mac app shows progress until review is ready.
+3. **Exact** groups byte-identical images, GIFs and videos. **Similar** lets you compare visually similar files. Standard duplicate groups start with extra copies marked for Trash. Crop-based matches, semantic look-alikes and video versions require manual selection. Check the full originals before choosing what to keep. Review the selected files and confirm the batch to move them to Trash. A single Undo restores the batch. For a faster comparison, use the Similar board or swipe review.
+4. In **Non-Human**, **Faces**, and **All files**, switch between **Gallery** and single-file **Focus**. Use the arrow keys to browse or `Enter` to enlarge. **Clicking a picture or pressing `d` moves the file to Trash immediately** and advances the review. Undo with `⌘Z` or `Ctrl+Z`. **File details** reveals full paths, dates, and detection evidence.
 5. Review **Low-res** and **Random** one item at a time with `←` Delete and `→` Keep, including in the expanded lightbox. These decisions only stage removals; confirm with the Low-res + Random action to move selected files to `_Dedupe Quarantine`.
-6. Use **Filter & organize** above the group list for advanced filters (size, dimensions, path, faces) and bulk selection — every filter is visible, nothing to expand. A group matches when any of its files match. Bulk selection applies only to the groups currently shown.
+6. Use **Search & filters** on Mac or **Filter & organize** in the browser for advanced filters and bulk selection. A group matches when any of its files match. Bulk selection applies only to the groups currently shown.
 
 Click an image or **Expand ↗** for the full-screen lightbox. Images support full-resolution
 zoom and panning, videos have native playback controls, and GIFs retain their animation.
@@ -125,7 +124,10 @@ action. The resumed-session banner reports how many files were pruned and why (n
 disk, changed since the scan, outside the scanned folders, became a symbolic link, could not
 be read), with a "What was dropped?" list of up to 20 example files.
 
-For recurring work, use **Saved cleanup jobs** in Scan setup: enter a name, and **Save job**.
+For recurring work, check **Monitor folders after scanning**. Dedupe saves the
+completed scan as a job and begins watching from that baseline. The job name
+defaults to the first folder. You can also save a job without monitoring from
+**Saved cleanup jobs**.
 Selecting a job restores its folders and settings; **Resume review** restores its
 own saved progress. **Check new arrivals** compares against all current files but
 shows duplicate groups involving new or changed files and new independent review
@@ -135,9 +137,8 @@ protected folders are debounced with a bounded batch delay, overlapping folders
 share recursive watchers, and changes that arrive during a scan or file action
 wait for it to finish. Monitoring also checks new or changed images and videos
 for removable borders, even for jobs saved with **Find duplicates quickly**.
-The **Monitoring** button shows how many crops are waiting. Open it and choose
-the job’s crop count (for example, **Review 3 crops**) to inspect the suggestions
-before applying them.
+Open **Monitoring** and choose a job’s duplicate group count or crop count
+to review those results.
 In the Mac app, you can close the window while a monitor
 is enabled and reopen it from the Dock. Quitting stops monitoring until you
 launch Dedupe again. Changed job settings require another full scan before
@@ -165,7 +166,7 @@ Keyboard:
 | `Space` | Toggle remove on the focused card; in the lightbox, toggle removal for exact/similar files |
 | `Enter` | Open the lightbox |
 | `←` / `→` | Delete / Keep in Low-res and Random 50 review; otherwise focus previous / next card or navigate the lightbox |
-| `d` | Trash the focused Non-Human/Faces file; in an exact/similar lightbox, toggle removal |
+| `d` | Trash the focused All files, Non-Human or Faces file. In an exact/similar lightbox, toggle removal |
 | `z` | Full-resolution zoom in the lightbox (drag pans) |
 | `Esc` | Close the lightbox, help, or overlay |
 | `?` | Shortcut help (or the **Shortcuts** button in the top bar) |
@@ -329,6 +330,10 @@ Scroll normally, or drag the **Files** or **Groups** percentage bar to jump
 through the current results. Its range follows the active filters, not just
 the batch on screen. With the bar focused, arrow keys adjust the position
 and Home/End jump to the beginning or end.
+
+Choose **Review in editor** to step through pending crop suggestions in the large editor.
+Batch cropping and skipping apply to pending files that match the active filter
+across all pages. Review the count before confirming.
 
 For a precise crop, open **Adjust** and enter the pixels to remove from each
 side, or use the arrows to move the zone one source pixel at a time. Hold

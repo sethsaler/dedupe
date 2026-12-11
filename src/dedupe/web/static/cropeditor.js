@@ -9,8 +9,9 @@
 
 import {
   CROP_HANDLES, CROP_LEVELS, applyCrop, bindZone, chooseCropLevel, coversFrame,
-  cropWarnings, deriveBox, evidenceFor, formatAspectRatio, levelSwitchHtml, nudgedBox,
-  placeInFrame, queueZone, renderCropReview, resetCropZone, sameEdges, skipCrop, snapEdges,
+  cropWarnings, deriveBox, evidenceFor, filteredPendingMembers, formatAspectRatio, levelSwitchHtml,
+  nudgedBox, placeInFrame, queueZone, renderCropReview, resetCropZone, revealCropPath,
+  sameEdges, skipCrop, snapEdges,
   syncCardZone, trashCropMember, zoneBox,
 } from "./crop.js";
 import { currentGroup } from "./model.js";
@@ -38,6 +39,7 @@ let previousFocus = null;
 let previewMode = "mask";
 let pendingSampleFrac = null;
 let activeSampleFrac = VIDEO_SAMPLE_FRACTIONS[0];
+let nextPreview = null;
 
 const editor = () => $("cropEditor");
 const fieldFor = (side) => $(`ce${side[0].toUpperCase()}${side.slice(1)}`);
@@ -58,7 +60,7 @@ function editable(member, g = currentGroup()) {
 }
 
 function reviewable(g) {
-  return (g?.members || []).filter((member) => editable(member, g));
+  return filteredPendingMembers(g).filter((member) => zoneBox(member));
 }
 
 function previewUrl(path, version) {
@@ -71,6 +73,20 @@ function previewUrl(path, version) {
 
 function mediaUrl(path, version) {
   return withMediaVersion(`/api/media?path=${encodeURIComponent(path)}`, path, version);
+}
+
+// Warm just the next large still, without starting a second video stream.
+function preloadNext(member) {
+  if (!member || member.media_type === "video") {
+    nextPreview = null;
+    return;
+  }
+  const url = previewUrl(member.path, member.media_version);
+  if (nextPreview?.getAttribute("src") === url) return;
+  nextPreview = new Image();
+  nextPreview.fetchPriority = "low";
+  nextPreview.decoding = "async";
+  nextPreview.src = url;
 }
 
 // Pixels the zone removes from each side of the picture.
@@ -269,7 +285,7 @@ function paint(member, box) {
   $("ceReset").disabled = working || (suggested ? sameEdges(box, suggested) : whole);
 }
 
-function draw() {
+function draw(order = null) {
   const g = currentGroup();
   const member = editorMember(g);
   if (!member) return;
@@ -277,7 +293,7 @@ function draw() {
   const name = basename(member.path);
   $("ceName").textContent = name;
   $("ceName").title = member.path;
-  const order = reviewable(g);
+  order ??= reviewable(g);
   const at = order.indexOf(member);
   $("ceCount").textContent = `${at + 1} of ${order.length} to review`;
   $("cePrev").disabled = working || at <= 0;
@@ -318,6 +334,7 @@ function draw() {
     }
   }
 
+  preloadNext(order[at + 1]);
   $("ceBox").setAttribute(
     "aria-label",
     `Crop zone for ${name}. Drag to move it, drag an edge or corner to resize it. Arrow keys move `
@@ -576,6 +593,7 @@ function openCropEditor(path) {
 function closeCropEditor() {
   if (!cropEditorOpen()) return;
   const path = editorPath;
+  const returnToCard = editable(editorMember());
   hideOverlay(editor());
   syncAppInert();
   editorPath = null;
@@ -583,8 +601,10 @@ function closeCropEditor() {
   applyPreviewMode();
   drawGuides(null, null);
   $("ceImage").removeAttribute("src");
+  nextPreview = null;
   stopEditorVideo();
-  // Back to the zone that was being edited, where the page still shows it.
+  // The editor may have stepped beyond the page where review began.
+  if (returnToCard) revealCropPath(path);
   const zone = path
     ? document.querySelector(`.crop-card[data-path="${CSS.escape(path)}"] .crop-box.editable`)
     : null;
@@ -603,18 +623,17 @@ function syncCropEditor(g) {
   }
   const members = g.members || [];
   const at = members.findIndex((member) => member.path === editorPath);
-  if (at < 0 || !editable(members[at], g)) {
-    const next = at < 0
-      ? null
-      : members.slice(at + 1).find((m) => editable(m, g))
-        || members.slice(0, at).reverse().find((m) => editable(m, g));
+  const order = reviewable(g);
+  if (at < 0 || !order.includes(members[at])) {
+    const pending = new Set(order);
+    const next = at < 0 ? null : members.find((m, i) => i > at && pending.has(m)) || order.at(-1);
     if (!next) {
       closeCropEditor();
       return;
     }
     editorPath = next.path;
   }
-  draw();
+  draw(order);
 }
 
 // Keys while the editor is open; the page's own key map stands aside.
@@ -653,6 +672,10 @@ function handleCropEditorKey(event) {
   }
   if (event.altKey) return true;
   const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  if (event.repeat && (key === "c" || key === "x")) {
+    event.preventDefault();
+    return true;
+  }
   if (key === "c") decide(true);
   else if (key === "x") decide(false);
   else if (key === "r") {

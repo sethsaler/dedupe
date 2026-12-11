@@ -57,7 +57,7 @@ function promoteToastTopLayer() {
   showOverlay(el);
 }
 
-function announceToast(msg, kind = "") {
+export function announceToast(msg, kind = "") {
   if (typeof document.ariaNotify === "function") {
     document.ariaNotify(msg);
     return;

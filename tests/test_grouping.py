@@ -711,6 +711,10 @@ def test_rank_keep_candidate_uses_effective_pixels_and_quality_tiers() -> None:
     clean_same = _rec("/photo.jpg", size=4000, mtime=1, w=1000, h=1000)
     clean_same.capture_metadata = False
     assert pick_suggested_keep([bordered, clean_same]) == clean_same.path
+    bordered.border_crop += ",top,chrome"
+    bordered.border_signature = "black-borders-v11"
+    assert bordered.effective_pixels == bordered.pixels
+    assert pick_suggested_keep([bordered, clean_same]) == bordered.path
 
     # HEIC does not lose to bloated JPEG on raw byte size at equal resolution.
     heic = _rec("/shot.heic", size=1_500_000, mtime=1, w=4000, h=3000)

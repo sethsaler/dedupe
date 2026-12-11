@@ -169,7 +169,14 @@ def _probe_video_details(path: Path) -> dict:
         _find_tag_ci(fmt.get("tags"), "creation_time")
         or _find_tag_ci(vstream.get("tags"), "creation_time")
     )
+    rotation = _parse_rotation(vstream) if video else 0
+    width = _parse_positive_int(vstream.get("width"))
+    height = _parse_positive_int(vstream.get("height"))
+    if rotation in (90, 270):
+        width, height = height, width
     return {
+        "width": width,
+        "height": height,
         "audio": audio,
         "duration": duration,
         "video_codec": vstream.get("codec_name") or None,
@@ -177,7 +184,7 @@ def _probe_video_details(path: Path) -> dict:
         "fps": _parse_fps(vstream) if video else None,
         "pix_fmt": vstream.get("pix_fmt") or None,
         "hdr": _is_hdr_stream(vstream) if video else False,
-        "rotation": _parse_rotation(vstream) if video else 0,
+        "rotation": rotation,
         "creation_time": creation_time,
     }
 
@@ -202,7 +209,12 @@ def _comparison_details_cached(
         capture = exif.get(36867)
         if not capture and exif.get(34665):
             capture = exif.get_ifd(34665).get(36867)
+        width, height = image.size
+        if exif.get(274) in (5, 6, 7, 8):
+            width, height = height, width
         return {
+            "width": width,
+            "height": height,
             "format": image.format,
             "capture_date": str(capture) if capture else None,
             "camera": " ".join(str(exif.get(tag, "")) for tag in (271, 272)).strip(),

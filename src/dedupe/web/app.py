@@ -80,6 +80,7 @@ from ..grouping import (
     apply_smart_select_all,
     build_one_group,
     ensure_all_files_groups,
+    pick_suggested_keep,
     refresh_crop_groups,
 )
 from ..human_detection import DEFAULT_PHOTON_MODEL, HUMAN_BACKENDS
@@ -135,7 +136,7 @@ from .native_picker import pick_native_paths
 
 # Increment when adding/changing browser-facing API routes. The macOS launcher uses
 # this to avoid pairing static files from the working tree with a stale Flask process.
-WEB_API_VERSION = 37
+WEB_API_VERSION = 38
 PREVIEW_TOKEN_TTL_SECONDS = 600
 KEEP_WHOLE_MARKER = "keep_whole"
 
@@ -412,7 +413,7 @@ def bulk_selection_picks(group, operation: str, criteria: dict) -> list[str]:
     """Return the selection a bulk operation produces, with keep-one and protection enforced.
 
     Duplicate groups never have their suggested keeper or protected copies selected,
-    so at least one member always survives. Semantic and video-version look-alike
+    so at least one member always survives. Semantic, crop-based and video-version
     groups are manual-only (matching ``apply_smart_select_all``), except
     ``select_none`` which safely clears selections.
     """
@@ -422,7 +423,7 @@ def bulk_selection_picks(group, operation: str, criteria: dict) -> list[str]:
         return list(group.selected_for_removal)
     if operation == "select_none":
         return []
-    if group.match_basis in ("semantic", "video_version"):
+    if group.requires_manual_review:
         return list(group.selected_for_removal)
     keep_one = group.policy == ReviewPolicy.KEEP_ONE
     keeper = None
@@ -1112,7 +1113,12 @@ def create_app(
                     if result is not None and result.job_id == job_id
                     else saved.pending_crop_count or 0
                 )
-                _set_monitor_runtime(job_id, pending_crop_count=count)
+                duplicates = (
+                    result.exact_groups + result.similar_groups
+                    if result is not None and result.job_id == job_id
+                    else saved.duplicate_count
+                )
+                _set_monitor_runtime(job_id, pending_crop_count=count, duplicate_count=duplicates)
             watched = monitor_service.start(job_id, _monitor_roots(job), job.get("settings") or {})
             _set_monitor_runtime(job_id, active=True, pending=True, error=None, watched=watched)
             # Watchers only see future events. One incremental pass catches files
@@ -1408,6 +1414,23 @@ def create_app(
             match_explanations=dict(group.match_explanations),
         )
 
+    def live_duplicate(group, deleted):
+        """Project a duplicate group onto the files still on disk, preserving Undo."""
+        if not deleted or group.policy != ReviewPolicy.KEEP_ONE:
+            return group
+        live = [member for member in group.members if member.path not in deleted]
+        if len(live) == len(group.members):
+            return group
+        selected = [path for path in group.selected_for_removal if path not in deleted]
+        marked = set(selected)
+        retained = [member for member in live if member.path not in marked]
+        keeper = group.suggested_keep
+        if not any(m.path == keeper for m in live):
+            keeper = pick_suggested_keep(retained or live) if live else None
+        if live and not retained:
+            selected = [path for path in selected if path != keeper]
+        return replace(group, members=live, suggested_keep=keeper, selected_for_removal=selected)
+
     def group_payload(
         group,
         *,
@@ -1417,7 +1440,14 @@ def create_app(
         # Compact members drop null-valued nullable fields (device, inode,
         # timestamps, unset hashes/dimensions): session readers and the
         # frontend both treat missing as None, and payloads shrink notably.
+        deleted = state["deleted_files"] if deleted_files is None else deleted_files
+        live = live_duplicate(group, deleted)
         payload = group.to_dict(compact=True)
+        # Keep the original slots for Trash placeholders and swipe progress.
+        if live is not group:
+            payload["suggested_keep"] = live.suggested_keep
+            payload["selected_for_removal"] = live.selected_for_removal
+            payload["reclaimable_bytes"] = live.reclaimable_bytes
         if dup_map is None:
             dup_map = dup_groups_by_path_locked()
         for member, member_payload in zip(group.members, payload["members"], strict=True):
@@ -1440,7 +1470,7 @@ def create_app(
                 )
         if group.kind == GroupKind.SIMILAR:
             keeper = next(
-                (member for member in group.members if member.path == group.suggested_keep),
+                (member for member in live.members if member.path == live.suggested_keep),
                 None,
             )
             if keeper is not None:
@@ -1454,6 +1484,14 @@ def create_app(
                             else "Same footage · review audio"
                         )
                         member_payload["orientation_label"] = None
+                        continue
+                    if group.match_basis in ("virtual_crop", "reference_removed"):
+                        member_payload["similarity_percent"] = None
+                        member_payload["orientation_label"] = None
+                        member_payload["match_label"] = (
+                            "Compare manually" if group.match_basis == "reference_removed"
+                            else "Check cropped edges"
+                        )
                         continue
                     if group.match_basis == "semantic":
                         # Cosine of embeddings is not fingerprint agreement:
@@ -1522,9 +1560,8 @@ def create_app(
             ]
         agreements = [m["similarity_percent"] for m in payload["members"]
                       if m.get("similarity_percent") is not None
-                      and m["path"] != group.suggested_keep]
-        payload["cleanup"] = cleanup_opportunity(group, agreements)
-        deleted = state["deleted_files"] if deleted_files is None else deleted_files
+                      and m["path"] != live.suggested_keep and m["path"] not in deleted]
+        payload["cleanup"] = cleanup_opportunity(live, agreements)
         payload["deleted_paths"] = [
             member.path for member in group.members if member.path in deleted
         ]
@@ -1604,10 +1641,14 @@ def create_app(
             state["sets_groups"] = sum(
                 1 for group in result.groups if group.kind == GroupKind.SETS
             )
-            state["selected_count"] = len(effective_selected_paths(result.groups))
+            state["selected_count"] = len(effective_selected_paths([
+                live_duplicate(group, state["deleted_files"]) for group in result.groups
+            ]))
             if result.job_id in state["monitors"]:
                 _set_monitor_runtime(
-                    result.job_id, pending_crop_count=result.pending_crop_count(state["deleted_files"])
+                    result.job_id,
+                    pending_crop_count=result.pending_crop_count(state["deleted_files"]),
+                    duplicate_count=result.exact_groups + result.similar_groups,
                 )
         else:
             state["sets_groups"] = 0
@@ -1687,7 +1728,9 @@ def create_app(
         data = response.get_data()
         if len(data) < 1024:
             return response
-        compressed = gzip.compress(data, compresslevel=6)
+        # Loopback JSON is generated per request. Prefer low CPU latency for
+        # large inventories, while keeping the higher ratio for static assets.
+        compressed = gzip.compress(data, compresslevel=1 if mimetype == "application/json" else 6)
         response.set_data(compressed)
         response.headers["Content-Encoding"] = "gzip"
         vary = response.headers.get("Vary", "")
@@ -1769,6 +1812,7 @@ def create_app(
             job["monitor_last_event_at"] = runtime.get("last_event_at")
             job["monitor_last_scan_at"] = runtime.get("last_scan_at")
             job["pending_crop_count"] = runtime.get("pending_crop_count", 0)
+            job["duplicate_count"] = runtime.get("duplicate_count")
         return jsonify({"jobs": saved_jobs})
 
     @app.post("/api/jobs")
@@ -1790,25 +1834,30 @@ def create_app(
             _stop_job_monitor(saved["id"])
         return jsonify(saved)
 
+    def _change_monitor(job_id: str, enabled: bool) -> dict:
+        with monitor_control_lock:
+            with jobs_io_lock:
+                job = jobs.set_monitor(job_id, enabled)
+            if enabled:
+                try:
+                    _start_job_monitor(job)
+                except (OSError, ValueError, TypeError):
+                    try:
+                        with jobs_io_lock:
+                            jobs.set_monitor(job_id, False)
+                    finally:
+                        _stop_job_monitor(job_id)
+                    raise
+            else:
+                _stop_job_monitor(job_id)
+            return job
+
     @app.post("/api/jobs/monitor")
     def api_monitor_job():
         data = request.get_json(silent=True) or {}
-        job_id = data.get("id")
-        enabled = bool(data.get("enabled"))
         with monitor_control_lock:
             try:
-                with jobs_io_lock:
-                    job = jobs.set_monitor(job_id, enabled)
-                if enabled:
-                    try:
-                        _start_job_monitor(job)
-                    except (OSError, ValueError) as exc:
-                        with jobs_io_lock:
-                            jobs.set_monitor(job_id, False)
-                        _stop_job_monitor(job_id)
-                        return jsonify({"error": str(exc)}), 400
-                else:
-                    _stop_job_monitor(job_id)
+                job = _change_monitor(data.get("id"), bool(data.get("enabled")))
             except (OSError, ValueError, TypeError) as exc:
                 return jsonify({"error": str(exc)}), 400
             with lock:
@@ -1994,6 +2043,10 @@ def create_app(
         """
         import json as _json
 
+        # The Mac progress screen shows totals, not interactive rows. Avoid
+        # serializing every match twice for clients requesting only progress.
+        stream_groups = request.args.get("groups") != "0"
+
         def stream():
             result_token = None
             sent_groups = 0
@@ -2036,7 +2089,8 @@ def create_app(
                             # While scanning, leave the seen version stale: groups
                             # appended since the replacement stream as deltas below.
                         if (
-                            result is not None
+                            stream_groups
+                            and result is not None
                             and state["scanning"]
                             and state["groups_version"] != seen_groups_version
                         ):
@@ -2061,11 +2115,11 @@ def create_app(
                             state["acting"],
                             prog.phase,
                             prog.done,
-                            prog.groups_found,
+                            prog.groups_found if stream_groups else None,
                             state["last_error"],
-                            state["groups_version"],
+                            state["groups_version"] if stream_groups or not state["scanning"] else None,
                             monitors_version,
-                            state["selected_count"],
+                            state["selected_count"] if stream_groups or not state["scanning"] else None,
                             len(state["deleted_files"]),
                             people_running,
                             scoring["group_id"],
@@ -2528,6 +2582,13 @@ def create_app(
     def api_scan(*, monitor_roots=None, monitor_activation=None):
         data = request.get_json(silent=True) or {}
         preserve_review = bool(data.pop("_preserve_review", False))
+        # One-shot intent, never part of saved settings, retries or arrival checks.
+        monitor_as = data.pop("monitor_as", None)
+        if monitor_as is not None and (
+            not isinstance(monitor_as, str) or not 1 <= len(monitor_as.strip()) <= 100
+            or data.get("job_id") is not None or data.get("new_only")
+        ):
+            return jsonify({"error": "Give the new monitoring job a name of 1–100 characters"}), 400
         job = None
         if data.get("job_id") is not None:
             try:
@@ -2542,6 +2603,9 @@ def create_app(
         paths = [p for p in paths if p and str(p).strip()]
         if not paths:
             return jsonify({"error": "paths required"}), 400
+        if monitor_as:
+            # Saved monitors need a list even when a client passed a single path.
+            data["paths"] = paths
 
         protected_folders = data.get("protected_folders") or []
         if (not isinstance(protected_folders, list)
@@ -2897,6 +2961,19 @@ def create_app(
                             jobs.finish_scan(result)
                     except OSError:
                         pass
+                monitor_error = None
+                if monitor_as:
+                    # Use the scan that just finished as the baseline. Cancelled
+                    # and failed scans never create a job or start a watcher.
+                    try:
+                        with jobs_io_lock:
+                            saved = jobs.save(monitor_as, result.scan_settings)
+                            result.job_id = saved["id"]
+                            result.scan_settings["job_id"] = result.job_id
+                            jobs.finish_scan(result)
+                        _change_monitor(result.job_id, True)
+                    except (OSError, ValueError, TypeError) as exc:
+                        monitor_error = f"Scan complete. Could not start monitoring: {exc}"
                 file_count = max(
                     len(result.files), sum(len(group.members) for group in result.groups)
                 )
@@ -2908,6 +2985,11 @@ def create_app(
                     if state["scan_id"] != scan_id:
                         return
                     state["result"] = result
+                    if monitor_as:
+                        state["last_error"] = monitor_error
+                        if result.job_id:
+                            state["last_scan_settings"] = dict(result.scan_settings)
+                            state["last_job_name"] = monitor_as.strip()
                     state["groups_version"] = state.get("groups_version", 0) + 1
                     state["paths_version"] += 1
                     state["dup_groups_version"] += 1
@@ -3346,7 +3428,7 @@ def create_app(
             original_selected = list(group.selected_for_removal)
             original_reviewed = list(group.reviewed_paths)
             action_group = replace(
-                group,
+                live_duplicate(group, state["deleted_files"]),
                 selected_for_removal=[path],
                 reviewed_paths=[path],
             )
@@ -3359,7 +3441,7 @@ def create_app(
                 action_group,
                 *[
                     replace(
-                        candidate,
+                        live_duplicate(candidate, state["deleted_files"]),
                         selected_for_removal=list(candidate.selected_for_removal),
                         reviewed_paths=list(candidate.reviewed_paths),
                     )
@@ -3417,6 +3499,17 @@ def create_app(
                     selected for selected in original_selected if selected != path
                 ]
                 group.reviewed_paths = list(dict.fromkeys([*original_reviewed, path]))
+                # Similarity is not transitive. Removing the common reference
+                # invalidates marks based on it, including from another tab.
+                for candidate in [group, *overlapping]:
+                    if (candidate.kind == GroupKind.SIMILAR
+                            and (candidate.anchor_path or candidate.suggested_keep) == path
+                            and candidate.match_basis not in ("pixel_exact", "reference_removed")):
+                        candidate.anchor_path = path
+                        candidate.match_details["prior_basis"] = candidate.match_basis
+                        candidate.match_basis = "reference_removed"
+                        candidate.selected_for_removal = []
+                        candidate.reviewed = False
                 # The swipe deck can re-anchor and trash the suggested keeper;
                 # re-pick so keeper protection never guards a trashed file.
                 if group.suggested_keep == path:
@@ -3426,8 +3519,6 @@ def create_app(
                         if member.path not in state["deleted_files"]
                     ]
                     if live:
-                        from ..grouping import pick_suggested_keep
-
                         group.suggested_keep = pick_suggested_keep(live)
                 if result is not None:
                     result.recompute_stats()
@@ -3439,7 +3530,32 @@ def create_app(
                 state["acting"] = False
                 acting_held = False
                 state["events"].notify_all()
-                payload = group_payload(group)
+                # Independent reviews retain their members (including Undo
+                # placeholders). Send just the changed review state when the
+                # client has the same inventory. A stale client, the swipe
+                # deck and older callers still receive the complete group.
+                if (
+                    group.policy == ReviewPolicy.INDEPENDENT_CANDIDATES
+                    and data.get("candidate_groups_version") == state["groups_version"]
+                ):
+                    payload = {"candidate_update": {
+                        "id": group.id,
+                        "suggested_keep": group.suggested_keep,
+                        "selected_for_removal": list(group.selected_for_removal),
+                        "reviewed_paths": list(group.reviewed_paths),
+                        "reviewed": group.reviewed,
+                        "reclaimable_bytes": group.reclaimable_bytes,
+                        "deleted_paths": [
+                            m.path for m in group.members if m.path in state["deleted_files"]
+                        ],
+                    }}
+                else:
+                    payload = group_payload(group)
+                if "candidate_groups_version" in data:
+                    payload["duplicate_updates"] = [
+                        group_payload(candidate) for candidate in overlapping
+                        if candidate.policy == ReviewPolicy.KEEP_ONE
+                    ]
         finally:
             if acting_held:
                 with lock:
@@ -3475,6 +3591,8 @@ def create_app(
                 (member for member in group.members if member.path == path),
                 None,
             )
+            if current is None:
+                return jsonify({"error": "review candidate not found"}), 404
             state["acting"] = True
 
         acting_held = True
@@ -3492,24 +3610,24 @@ def create_app(
                     "error": "the file is no longer in the Trash; restore it manually from Finder (macOS Trash)"
                 }), 404
             trash_stat = recoverable.lstat()
-            if current is not None:
-                if trash_stat.st_size != current.size:
-                    return jsonify({
-                        "error": "the file in the Trash no longer matches the deleted candidate; restore it manually"
-                    }), 409
-                if current.partial_hash and file_partial_hash(recoverable) != current.partial_hash:
-                    return jsonify({
-                        "error": "the file in the Trash no longer matches the deleted candidate; restore it manually"
-                    }), 409
-                if current.sha256 and file_sha256(recoverable) != current.sha256:
-                    return jsonify({
-                        "error": "the file in the Trash no longer matches the deleted candidate; restore it manually"
-                    }), 409
+            if (
+                trash_stat.st_size != current.size
+                or (current.partial_hash and file_partial_hash(recoverable) != current.partial_hash)
+                or (current.sha256 and file_sha256(recoverable) != current.sha256)
+            ):
+                return jsonify({
+                    "error": "the file in the Trash no longer matches the deleted candidate; restore it manually"
+                }), 409
             original.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(recoverable), str(original))
             restored = original.stat()
             with lock:
                 state["deleted_files"].pop(path, None)
+                for candidate in result.groups:
+                    if candidate.anchor_path == path and candidate.match_basis == "reference_removed":
+                        # Undo restores the comparison. Leave fresh manual
+                        # choices alone rather than silently marking files.
+                        candidate.match_basis = candidate.match_details.pop("prior_basis", None)
                 update_records_locked(path, {
                     "size": int(restored.st_size),
                     "mtime": restored.st_mtime,
@@ -3535,6 +3653,12 @@ def create_app(
                 acting_held = False
                 state["events"].notify_all()
                 payload = group_payload(group)
+                if result is not None and "candidate_groups_version" in data:
+                    duplicate_ids = dup_groups_by_path_locked().get(path, ())
+                    payload["duplicate_updates"] = [
+                        group_payload(candidate) for candidate in result.groups
+                        if candidate.id in duplicate_ids and candidate.id != group_id
+                    ]
         except OSError as exc:
             return jsonify({"error": str(exc)}), 400
         finally:
@@ -4012,9 +4136,39 @@ def create_app(
                 state["cropping_paths"].discard(member_snap.path)
                 state["acting"] = False
 
+    def crop_batch_members(group, data, *, apply: bool):
+        """Narrow the server's eligible files to the exact set confirmed in the UI."""
+        requested = None
+        if "paths" in data or not apply or request.path == "/api/crop/apply-filtered":
+            paths = data.get("paths")
+            if not isinstance(paths, list) or not paths or not all(
+                isinstance(p, str) and p for p in paths
+            ):
+                return None, (jsonify({"error": "expected a nonempty list of paths"}), 400)
+            requested = set(paths)
+            if len(requested) != len(paths):
+                return None, (jsonify({"error": "duplicate paths in crop batch"}), 400)
+        decided = set(group.reviewed_paths) | set(group.match_details.get("cropped") or {})
+        members = [
+            m for m in group.members
+            if (requested is None or m.path in requested)
+            and m.path not in decided
+            and m.path not in state["deleted_files"]
+            and m.path not in state["cropping_paths"]
+            and not m.protected
+            and (not apply or (
+                (data.get("media_filter") != "images" or m.media_type != MediaType.VIDEO)
+                and effective_crop(group, m) is not None
+            ))
+        ]
+        if requested is not None and {m.path for m in members} != requested:
+            return None, (jsonify({"error": "Crop candidates changed. Refresh and retry."}), 409)
+        return members, None
+
+    @app.post("/api/crop/apply-filtered")
     @app.post("/api/crop/apply-all")
     def api_crop_apply_all():
-        """Crop every file in the review that has no decision yet, recording each incrementally.
+        """Crop pending files in the confirmed scope, recording each incrementally.
 
         ``media_filter: "images"`` leaves the videos undecided: a still is
         rewritten in a moment, while every video is re-encoded.
@@ -4027,14 +4181,10 @@ def create_app(
             group, refusal = begin_crop_work(data, allow_while_acting=False)
             if refusal:
                 return refusal
-            decided = set(group.reviewed_paths) | set(group.match_details.get("cropped") or {})
-            pending_members = [
-                replace(m) for m in group.members
-                if m.path not in decided
-                and not m.protected
-                and effective_crop(group, m) is not None
-                and (media_filter is None or m.media_type != MediaType.VIDEO)
-            ]
+            members, refusal = crop_batch_members(group, data, apply=True)
+            if refusal:
+                return refusal
+            pending_members = [replace(m) for m in members]
             state["acting"] = True
             roots = list(state["result"].roots)
             scan_id = state["scan_id"]
@@ -4250,6 +4400,39 @@ def create_app(
                 if current_path is not None:
                     state["cropping_paths"].discard(current_path)
                 state["acting"] = False
+
+    @app.post("/api/crop/skip-all")
+    def api_crop_skip_all():
+        """Skip a confirmed subset in one review update, cache write and response."""
+        data = request.get_json(silent=True) or {}
+        with lock:
+            group, refusal = begin_crop_work(data)
+            if refusal:
+                return refusal
+            members, refusal = crop_batch_members(group, data, apply=False)
+            if refusal:
+                return refusal
+            scan_id = state["scan_id"]
+            decisions = []
+            for member in members:
+                level = chosen_crop_level(group, member)
+                box = suggested_crop(member, level) or _frame_suggestion(group, member)
+                decisions.append((replace(member), level, box, effective_crop(group, member)))
+            group.reviewed_paths.extend(m.path for m in members)
+            payload = finish_crop_locked(group)
+        schedule_persist()
+        log_decisions([
+            build_crop_event(
+                "skipped", member, box, group_id=group.id, scan_id=scan_id, source="bulk",
+                adjusted_box=adjusted, level=level,
+            )
+            for member, level, box, adjusted in decisions
+        ])
+        store_cache_records([
+            replace(member, border_crop=BORDER_DISMISSED, border_signature=BORDER_SIGNATURE)
+            for member, _, box, _ in decisions if box is not None
+        ])
+        return jsonify(payload)
 
     @app.post("/api/crop/skip")
     def api_crop_skip():
@@ -5242,6 +5425,8 @@ def create_app(
                 )
                 for g in result.groups
             ]
+            if state["deleted_files"]:
+                groups = [live_duplicate(g, state["deleted_files"]) for g in groups]
             roots = list(result.roots)
 
         special_quarantine = None

@@ -61,8 +61,8 @@
   font-weight: 590;
 }
 
-.mac-app .results .tab:not([data-kind="exact"], [data-kind="similar"]) { display: none; }
-.mac-app .results .tab.active:not([data-kind="exact"], [data-kind="similar"]) {
+.mac-app .results .tab:not([data-kind="exact"], [data-kind="similar"], [data-kind="crop"], [data-kind="all_files"]) { display: none; }
+.mac-app .results .tab.active:not([data-kind="exact"], [data-kind="similar"], [data-kind="crop"], [data-kind="all_files"]) {
   display: flex;
   grid-column: 1 / -1;
 }
@@ -166,7 +166,15 @@
   outline-offset: -2px;
 }
 
+.mac-app .mac-group-item img {
+  border-radius: 5px;
+  flex: 0 0 auto;
+  object-fit: cover;
+  background: var(--mac-soft);
+}
+
 .mac-app .mac-group-text {
+  flex: 1;
   min-width: 0;
   display: grid;
   gap: 2px;
@@ -210,7 +218,24 @@
   background: var(--mac-panel);
 }
 
-.mac-app .results .detail-empty { min-height: 0; }
+.mac-app .results .detail-empty { min-height: 0; gap: 12px; }
+.mac-app #macEmptyTitle { margin: 0; color: var(--mac-ink); font-size: 21px; }
+.mac-app #macEmptyHint { max-width: 365px; font-size: 14px; }
+.mac-app .results #detailBody:is([data-kind="similar"], [data-kind="exact"]):not(:has(.card:nth-child(5))) #membersPosition {
+  display: none;
+}
+.mac-app .results #detailBody[data-kind="similar"] #memberPagination:not(:has(button:not([hidden]), select:not([hidden]))) {
+  display: none;
+}
+.mac-app .results #detailBody[data-kind="similar"] .detail-heading {
+  min-width: 165px;
+  flex: 1 1 calc(100% - 230px);
+}
+.mac-app .results #detailBody[data-kind="similar"] .detail-header {
+  gap: 8px;
+  justify-content: flex-start;
+}
+.mac-app .results #detailBody[data-kind="similar"] .detail-header > button { margin: 0; }
 
 .mac-app .results .detail-header {
   gap: 8px 12px;
@@ -230,6 +255,25 @@
 
 .mac-app #detailBody:not([data-kind="exact"], [data-kind="similar"]) .detail-heading {
   flex: 1 1 100%;
+}
+
+@media (min-width: 861px) {
+  .mac-app #detailBody[data-kind="all_files"] .detail-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 4px 8px;
+    padding-bottom: 8px;
+    margin-bottom: 8px;
+  }
+  .mac-app #detailBody[data-kind="all_files"] .detail-heading { display: contents; }
+  .mac-app #detailBody[data-kind="all_files"] #detailMeta { grid-column: 1 / -1; grid-row: 2; }
+  .mac-app #detailBody[data-kind="all_files"] #reviewViewSwitch { flex: 0 0 auto; width: auto; }
+  .mac-app #detailBody[data-kind="all_files"] #reviewToolbar {
+    flex-direction: row;
+    align-items: center;
+    margin-bottom: 6px;
+  }
+  .mac-app #detailBody[data-kind="all_files"] #memberPagination { margin: 0 0 5px; padding: 4px 6px; }
 }
 
 .mac-app .results #detailTitle {
@@ -272,7 +316,7 @@
 .mac-app :is([data-kind="exact"], [data-kind="similar"]):not(.mac-show-review-options)
   > :is(.selection-toolbar, .review-toolbar),
 .mac-app :is([data-kind="exact"], [data-kind="similar"]):not(.mac-show-review-options)
-  > .detail-header > :is(#btnMediaDetails, #btnSimilarBoard, #btnSimilarView, #btnMarkGroupReviewed),
+  > .detail-header > :is(#btnMediaDetails, #btnMarkGroupReviewed),
 .mac-app [data-kind="exact"]:not(.mac-show-review-options) .copy-keep {
   display: none;
 }
@@ -291,8 +335,8 @@
 }
 
 .mac-app .results.board-mode .filter-tabs {
-  width: min(230px, 100%);
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: min(470px, 100%);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .mac-app .results.board-mode :is(.mac-group-toolbar, .mac-result-filters, #groupList, .group-more-slot, #groupListPosition) { display: none; }
@@ -439,6 +483,20 @@
   outline-offset: -3px;
 }
 
+/* Leave room for both copies' actions in short windows. The preview slider
+   takes precedence while the review options are open. */
+@media (min-width: 861px) {
+  .mac-app #detailBody:not(.mac-show-review-options) .copy-list .thumb-wrap {
+    height: clamp(132px, 100dvh - 396px, 320px);
+  }
+  .mac-app #detailBody:not(.mac-show-review-options) .mac-similar-cards .thumb-wrap {
+    height: clamp(118px, 100dvh - 464px, 300px);
+  }
+}
+.mac-app #detailBody:not(.mac-show-review-options) .mac-similar-cards .keeper-reason {
+  display: none;
+}
+
 .mac-app .results :is(.copy-list, .mac-similar-cards) .thumb-wrap :is(img, video) { object-fit: contain; }
 .mac-app .results .mac-similar-cards .thumb-badge { display: none; }
 
@@ -550,6 +608,16 @@
 .mac-app .mac-mark-control:focus-within { outline: 2px solid var(--mac-accent); outline-offset: 2px; }
 .mac-app .mac-mark-control:has(:disabled) { opacity: .6; cursor: default; }
 
+@media (max-height: 680px) {
+  .mac-app .results .detail { padding: 14px 18px; }
+  .mac-app .results .detail-header { margin-bottom: 8px; padding-bottom: 8px; }
+  .mac-app .results .copy-info,
+  .mac-app .results .mac-similar-cards .card-body { padding: 8px 10px; gap: 3px; }
+  .mac-app .results .copy-side,
+  .mac-app .results .mac-similar-cards .card-actions { padding: 6px 9px; }
+  .mac-app .results .mac-similar-cards .card-actions { margin: auto -10px -8px; }
+}
+
 @media (max-width: 860px) {
   .mac-app .results { grid-template-columns: 190px minmax(0, 1fr); }
   .mac-app .results .sidebar { padding-inline: 10px; }
@@ -570,11 +638,11 @@
   }
 
   .mac-app .results .filter-tabs {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 
-  .mac-app .results .tab.active:not([data-kind="exact"], [data-kind="similar"]) {
-    grid-column: auto;
+  .mac-app .results .tab.active:not([data-kind="exact"], [data-kind="similar"], [data-kind="crop"], [data-kind="all_files"]) {
+    grid-column: 1 / -1;
   }
 
   .mac-app .results :is(.detail, .similar-board) {

@@ -23,7 +23,7 @@ from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
-from .cache import DistinctReviews
+from .cache import CropHashBatch, DistinctReviews
 from .grouping import cluster_around_best, verified_keeper_edges
 from .image_frames import is_animated_image
 from .models import FileRecord, MediaType
@@ -107,6 +107,7 @@ ORIENTATIONS = (
 # Orientations that swap width and height.
 QUARTER_TURN_ORIENTATIONS = frozenset({"ROTATE_90", "ROTATE_270", "TRANSPOSE", "TRANSVERSE"})
 ORIENTATION_HASH_VERSION = "o1"
+CROP_HASH_VERSION = f"image-v1:{DETAIL_MAX_SIDE}:{ORIENTATION_HASH_VERSION}"
 #: Stored in ``orientation_phashes`` on animations so cached scans do not
 #: continuously backfill still-image turns (optionally followed by ``,<mid_phash>``).
 ANIMATION_ORIENTATION_SENTINEL = f"{ORIENTATION_HASH_VERSION}:anim"
@@ -787,33 +788,6 @@ def _stat_key(path: str) -> tuple[str, int, int, int] | None:
         return path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
     except OSError:
         return None
-
-
-def _parse_border_crop(
-    value: str | None,
-    expected_dims: tuple[int | None, int | None] | None = None,
-) -> tuple[int, int, int, int, int, int] | None:
-    """Parse ``left,top,right,bottom,width,height[,chrome]`` when valid."""
-    if not value or value == "dismissed":
-        return None
-    parts = value.split(",")
-    if len(parts) == 7:
-        parts = parts[:6]
-    if len(parts) != 6:
-        return None
-    try:
-        left, top, right, bottom, width, height = (int(part) for part in parts)
-    except ValueError:
-        return None
-    if not (
-        0 <= left < right <= width
-        and 0 <= top < bottom <= height
-        and (left, top, right, bottom) != (0, 0, width, height)
-    ):
-        return None
-    if expected_dims and all(expected_dims) and (width, height) != expected_dims:
-        return None
-    return left, top, right, bottom, width, height
 
 
 def _crop_frame(frame, crop: tuple[int, int, int, int] | None, orig_w: int, orig_h: int):
@@ -1630,7 +1604,12 @@ class HammingIndex:
         queries = np.asarray(queries, dtype=np.uint64)
         if not self.keys or not len(queries) or radius < 0:
             return []
-        indexed = bool(self._tables) and radius <= self.MAX_INDEXED_RADIUS
+        # A small arrivals index is cheaper to compare directly than to
+        # generate dozens of 16-bit probes for each baseline orientation.
+        indexed = (
+            bool(self._tables) and radius <= self.MAX_INDEXED_RADIUS
+            and (len(self.keys) > 32 or not hasattr(np, "bitwise_count"))
+        )
         if indexed:
             masks = _mih_probe_masks()
             plan = self._probe_plan(radius)
@@ -1682,11 +1661,10 @@ class HammingIndex:
                 row, column = np.divmod(pairs, n_keys)
                 distances = self._popcount(self.values[column] ^ batch[row])
             else:
-                row = np.repeat(np.arange(len(batch)), n_keys)
-                column = np.tile(np.arange(n_keys), len(batch))
-                distances = self._popcount(self.values[column] ^ batch[row])
-                near = distances <= radius
-                row, distances, column = row[near], distances[near], column[near]
+                distances = self._popcount((batch[:, None] ^ self.values).ravel())
+                distances = distances.reshape(len(batch), n_keys)
+                row, column = np.nonzero(distances <= radius)
+                distances = distances[row, column]
             found.extend(
                 (begin + r, d, keys[c])
                 for r, d, c in zip(
@@ -1768,6 +1746,8 @@ def find_similar_image_groups(
     workers: int | None = None,
     cancelled: Callable[[], bool] | None = None,
     pair_cache: tuple[dict, list] | None = None,
+    crop_hashes: CropHashBatch | None = None,
+    arrival_paths: set[str] | None = None,
 ) -> list[list[FileRecord]]:
     """
     Cluster near-identical images/GIFs.
@@ -1789,6 +1769,12 @@ def find_similar_image_groups(
     ]
     total = len(media)
     if total < 2:
+        return []
+    if arrival_paths is not None and not any(rec.path in arrival_paths for rec in media):
+        # A video-only arrival cannot form an image pair. Do not decode or
+        # hold verification frames for the entire image baseline.
+        if progress:
+            progress("image-cluster", total, total)
         return []
 
     # Compute hashes (parallel when uncached)
@@ -1873,7 +1859,16 @@ def find_similar_image_groups(
 
     hashed = [r for r in media if r.phash]
     if len(hashed) < 2:
+        clear_image_comparison_cache()
         return []
+    arrivals = None
+    if arrival_paths is not None:
+        arrivals = {i for i, rec in enumerate(hashed) if rec.path in arrival_paths}
+        if not arrivals:
+            clear_image_comparison_cache()
+            if progress:
+                progress("image-cluster", len(hashed), len(hashed))
+            return []
 
     dhashes = {
         record.path: int(record.dhash, 16)
@@ -1881,7 +1876,7 @@ def find_similar_image_groups(
         if record.dhash
     }
     crop_rects: dict[str, tuple[int, int, int, int]] = {}
-    crop_orientations: dict[int, tuple[str, ...]] = {}
+    crop_orientations: dict[int, tuple[int, ...]] = {}
     # Each pHash maps to (record_idx, is_cropped, is_midpoint)
     by_phash: dict[int, list[tuple[int, bool, bool]]] = {}
     crop_targets: list[tuple[int, str, tuple[int, int, int, int]]] = []
@@ -1891,9 +1886,22 @@ def find_similar_image_groups(
         if mid_phash is not None:
             by_phash.setdefault(mid_phash, []).append((idx, False, True))
         if record.media_type == MediaType.IMAGE:
-            parsed_crop = _parse_border_crop(record.border_crop, (record.width, record.height))
-            if parsed_crop is not None:
-                crop_targets.append((idx, record.path, parsed_crop[:4]))
+            box = record.comparison_crop
+            if box is not None and (
+                not (record.width and record.height)
+                or (box.width, box.height) == (record.width, record.height)
+            ):
+                rect = (box.left, box.top, box.right, box.bottom)
+                cached_crop = (
+                    crop_hashes.get(record, CROP_HASH_VERSION, 1 + len(ORIENTATIONS))
+                    if crop_hashes is not None else None
+                )
+                if cached_crop is None:
+                    crop_targets.append((idx, record.path, rect))
+                else:
+                    crop_rects[record.path] = rect
+                    crop_orientations[idx] = cached_crop[1:]
+                    by_phash.setdefault(cached_crop[0], []).append((idx, True, False))
 
     if crop_targets:
         if cancelled and cancelled():
@@ -1924,10 +1932,23 @@ def find_similar_image_groups(
             if roi_hashes is not None:
                 crop_phash, crop_turns = roi_hashes
                 crop_rects[path] = crop_rect
-                crop_orientations[idx] = crop_turns
+                crop_orientations[idx] = tuple(int(value, 16) for value in crop_turns)
+                if crop_hashes is not None:
+                    crop_hashes.put(
+                        hashed[idx], CROP_HASH_VERSION, (crop_phash, *crop_orientations[idx])
+                    )
                 by_phash.setdefault(crop_phash, []).append((idx, True, False))
 
     tree = HammingIndex(by_phash, threshold)
+    # Only expand pairs involving an arrival. Filtering after expansion
+    # allocates every old-vs-old pair in common screenshot/hash buckets.
+    queries = by_phash
+    if arrivals is not None:
+        queries = {}
+        for key, entries in by_phash.items():
+            for entry in entries:
+                if entry[0] in arrivals:
+                    queries.setdefault(key, []).append(entry)
 
     def verified_mode(
         rec: FileRecord,
@@ -1997,17 +2018,17 @@ def find_similar_image_groups(
     # Deduplicate (q_hash, matched_hash) pairs so symmetric edges are checked once.
     upright: dict[tuple[int, int], bool] = {}  # (i, j) -> skip_dhash
     cropped_upright: set[tuple[int, int]] = set()
-    distinct_hashes = list(by_phash)
+    distinct_hashes = list(queries)
     for q_idx, _distance, matched_hash in tree.find_many(distinct_hashes, threshold):
         q_hash = distinct_hashes[q_idx]
-        if matched_hash < q_hash:
+        if arrivals is None and matched_hash < q_hash:
             continue
-        left_entries = by_phash[q_hash]
+        left_entries = queries[q_hash]
         right_entries = by_phash[matched_hash]
         same_hash = q_hash == matched_hash
         for a_idx, a_crop, a_mid in left_entries:
             for b_idx, b_crop, b_mid in right_entries:
-                if same_hash and b_idx <= a_idx:
+                if arrivals is None and same_hash and b_idx <= a_idx:
                     continue
                 if a_idx == b_idx:
                     continue
@@ -2021,31 +2042,44 @@ def find_similar_image_groups(
         raise InterruptedError("scan cancelled")
 
     turns: dict[tuple[int, int], list[tuple[int, str, bool]]] = {}
-    turned_queries: list[int] = []
-    turned_source: list[tuple[int, int, bool]] = []
-    for i, record in enumerate(hashed):
-        if record.media_type != MediaType.IMAGE:
-            continue
-        turned = decode_orientation_phashes(record.orientation_phashes)
-        if turned:
-            for turn, value in enumerate(turned):
-                turned_queries.append(int(value, 16))
-                turned_source.append((i, turn, False))
-        if i in crop_orientations:
-            for turn, value in enumerate(crop_orientations[i]):
-                turned_queries.append(int(value, 16))
-                turned_source.append((i, turn, True))
-    for query, distance, matched_hash in tree.find_many(turned_queries, threshold):
-        i, turn, i_crop = turned_source[query]
-        orientation_name = ORIENTATIONS[turn]
-        for j, j_crop, _j_mid in by_phash[matched_hash]:
-            if j == i or hashed[j].media_type != MediaType.IMAGE:
+
+    def add_turns(sources, target_tree, targets):
+        turned_queries: list[int] = []
+        turned_source: list[tuple[int, int, bool]] = []
+        for i in sources:
+            record = hashed[i]
+            if record.media_type != MediaType.IMAGE:
                 continue
-            if i < j:
-                turns.setdefault((i, j), []).append((distance, orientation_name, i_crop or j_crop))
-            else:
-                inv = _INVERSE_ORIENTATION[orientation_name]
-                turns.setdefault((j, i), []).append((distance, inv, i_crop or j_crop))
+            turned = decode_orientation_phashes(record.orientation_phashes)
+            if turned:
+                for turn, value in enumerate(turned):
+                    turned_queries.append(int(value, 16))
+                    turned_source.append((i, turn, False))
+            if i in crop_orientations:
+                for turn, value in enumerate(crop_orientations[i]):
+                    turned_queries.append(value)
+                    turned_source.append((i, turn, True))
+        for query, distance, matched_hash in target_tree.find_many(turned_queries, threshold):
+            i, turn, i_crop = turned_source[query]
+            orientation_name = ORIENTATIONS[turn]
+            for j, j_crop, _j_mid in targets[matched_hash]:
+                if j == i or hashed[j].media_type != MediaType.IMAGE:
+                    continue
+                if i < j:
+                    turns.setdefault((i, j), []).append((distance, orientation_name, i_crop or j_crop))
+                else:
+                    inv = _INVERSE_ORIENTATION[orientation_name]
+                    turns.setdefault((j, i), []).append((distance, inv, i_crop or j_crop))
+
+    if arrivals is None:
+        add_turns(range(len(hashed)), tree, by_phash)
+    else:
+        # The two oriented pHashes need not be exact inverses after rounding.
+        # Preserve both lookup directions without probing old turns against old files.
+        add_turns(arrivals, tree, by_phash)
+        if len(arrivals) < len(hashed):
+            old = (i for i in range(len(hashed)) if i not in arrivals)
+            add_turns(old, HammingIndex(queries, threshold), queries)
     if cancelled and cancelled():
         raise InterruptedError("scan cancelled")
 
@@ -2188,7 +2222,8 @@ def find_similar_image_groups(
 
     try:
         adjacency = verified_keeper_edges(
-            hashed, jobs.keys(), verify_batch, exhaustive=bool(distinct), cancelled=cancelled
+            hashed, jobs.keys(), verify_batch,
+            exhaustive=arrivals is not None or bool(distinct), cancelled=cancelled,
         )
         if progress:
             progress("image-cluster", len(hashed), len(hashed))

@@ -148,7 +148,7 @@ function pendingMembers(g, members = g?.members || []) {
 // Pending files a Crop all click would actually cut: the level on show (or
 // a dragged zone) gives them a box. The rest stay undecided.
 function croppableMembers(g) {
-  return pendingMembers(g).filter((member) => effectiveBox(member));
+  return filteredPendingMembers(g).filter((member) => effectiveBox(member));
 }
 
 const isVideo = (member) => member.media_type === "video";
@@ -376,17 +376,13 @@ function provenanceTags(member, crop) {
   return hasBlackBars(crop) ? "Screenshot UI & Black bars" : "Screenshot UI";
 }
 
-function duplicateMembershipLabel(path) {
-  if (!path) return "";
-  let inExact = false;
-  let inSimilar = false;
-  for (const g of state.allGroups || []) {
-    if (g.kind !== "exact" && g.kind !== "similar") continue;
-    if (!(g.members || []).some((m) => m.path === path)) continue;
-    if (g.kind === "exact") inExact = true;
-    else inSimilar = true;
-    if (inExact && inSimilar) break;
-  }
+// The server already indexes duplicate group IDs by file. Resolve just those
+// IDs instead of searching every duplicate group for each card and drag tick.
+const duplicateKinds = new Map();
+function duplicateMembershipLabel(member) {
+  const kinds = (member.in_duplicate_group || []).map((id) => duplicateKinds.get(id));
+  const inExact = kinds.includes("exact");
+  const inSimilar = kinds.includes("similar");
   if (inExact && inSimilar) return "Also in Exact/Similar";
   if (inExact) return "Also in Exact";
   if (inSimilar) return "Also in Similar";
@@ -461,7 +457,7 @@ function evidenceFor(member, crop = effectiveBox(member)) {
   const adjusted = member.crop_suggested && !sameEdges(crop, member.crop_suggested)
     ? "Adjusted zone · "
     : "";
-  const dup = duplicateMembershipLabel(member.path);
+  const dup = duplicateMembershipLabel(member);
   return `${adjusted}${provenanceTags(member, crop)}: ${barsLabel(crop)} · ${size} (${removed}%)${dup ? ` · ${dup}` : ""}${reencode}`;
 }
 
@@ -653,7 +649,7 @@ function cardSignature(member, g = currentGroup()) {
     isAdjusted(member) ? 1 : 0,
     member.crop_keep_whole ? 1 : 0,
     (member.crop_provenance || []).join(","),
-    duplicateMembershipLabel(member.path),
+    duplicateMembershipLabel(member),
     crop ? [crop.left, crop.top, crop.right, crop.bottom, crop.width, crop.height].join(",") : "",
     suggested ? [suggested.left, suggested.top, suggested.right, suggested.bottom].join(",") : "",
   ].join("|");
@@ -714,6 +710,10 @@ function replaceCard(previous, card) {
 }
 
 function bindCard(card) {
+  card.addEventListener("focusin", () => {
+    const index = Number(card.dataset.index);
+    if (index !== state.memberFocus) focusCard(index);
+  });
   card.addEventListener("click", (event) => {
     // The picture has its own click (the lightbox), like the card's buttons.
     if (event.target.closest("button, a, input, label, .crop-thumb")) return;
@@ -996,10 +996,10 @@ async function saveAdjustment(
       if (group) {
         const focused = document.activeElement?.closest(".crop-card")?.dataset.path;
         const hadBoxFocus = document.activeElement?.classList?.contains("crop-box");
+        const saved = updated.members.find((item) => item.path === path);
         applyUpdate({
           ...group,
           members: group.members.map((member) => {
-            const saved = updated.members.find((item) => item.path === path);
             if (member.path !== path || !saved || member.crop_state === "cropped") return member;
             return {
               ...member,
@@ -1169,10 +1169,13 @@ function toggleAllCropZones() {
   if (!g || g.kind !== "crop") return;
   const zoned = zonedMembers(g);
   const hideAll = zoned.some((member) => !hiddenZones.has(member.path));
+  const cards = new Map(
+    [...$("members").querySelectorAll(".crop-card")].map((card) => [card.dataset.path, card]),
+  );
   for (const member of zoned) {
     if (hideAll) hiddenZones.add(member.path);
     else hiddenZones.delete(member.path);
-    const card = document.querySelector(`.crop-card[data-path="${CSS.escape(member.path)}"]`);
+    const card = cards.get(member.path);
     if (card) syncZoneCard(card, member);
   }
   syncCropZonesButton(g);
@@ -1214,37 +1217,26 @@ function filterCropMembers(g, members) {
 }
 
 function filteredPendingMembers(g) {
-  const deleted = deletedSet(g);
-  return filterCropMembers(g, g?.members || []).filter(
-    (m) => (m.crop_state || "pending") === "pending" && !m.protected && !deleted.has(m.path),
-  );
+  return pendingMembers(g, filterCropMembers(g, g?.members || []));
 }
 
-function styleCropFilters(wrap) {
-  wrap.style.display = "flex";
-  wrap.style.flexWrap = "wrap";
-  wrap.style.alignItems = "center";
-  wrap.style.gap = "6px";
-  wrap.style.margin = "0 0 6px 0";
-  wrap.querySelectorAll(".crop-filter-chip, #btnSkipAllCrops").forEach((btn) => {
-    btn.style.minBlockSize = "26px";
-    btn.style.minHeight = "26px";
-    btn.style.padding = "2px 10px";
-    btn.style.fontSize = "12px";
-    btn.style.borderRadius = "999px";
-  });
+function narrowedCropView() {
+  return activeCropFilter !== "all" || activeMemberFilters().anyActive;
 }
 
-function syncCropFilters(g) {
+$("btnReviewCrops")?.addEventListener("click", () => {
+  const g = currentGroup();
+  if (g?.kind !== "crop") return;
+  const next = filteredPendingMembers(g).find((member) => zoneBox(member));
+  if (next) openCropEditor(next.path);
+});
+
+function syncCropFilters(g, remaining = filteredPendingMembers(g).length) {
   const wrap = $("cropFilters");
   if (!wrap) return;
   const show = Boolean(g && g.kind === "crop");
   wrap.hidden = !show;
-  if (!show) {
-    wrap.style.display = "";
-    return;
-  }
-  styleCropFilters(wrap);
+  if (!show) return;
   wrap.querySelectorAll(".crop-filter-chip").forEach((chip) => {
     const active = chip.dataset.cropFilter === activeCropFilter;
     chip.setAttribute("aria-pressed", String(active));
@@ -1256,13 +1248,16 @@ function syncCropFilters(g) {
       chip.style.color = active ? "var(--lt-table)" : "";
     }
   });
+  const review = $("btnReviewCrops");
+  if (review) {
+    review.hidden = remaining === 0;
+    review.textContent = `Review in editor · ${remaining}`;
+  }
   const skipBtn = $("btnSkipAllCrops");
   if (skipBtn) {
-    const remaining = filteredPendingMembers(g).length;
     skipBtn.hidden = remaining === 0;
-    skipBtn.style.marginLeft = "auto";
     if (!skipAllBusy) {
-      skipBtn.disabled = remaining === 0;
+      skipBtn.disabled = state.scanning || remaining === 0;
       skipBtn.textContent = remaining ? `Skip ${remaining} remaining` : "Skip remaining";
     }
   }
@@ -1281,10 +1276,9 @@ function syncRecheckButton(g) {
 
 function hideCropHeaderControls() {
   const filters = $("cropFilters");
-  if (filters) {
-    filters.hidden = true;
-    filters.style.display = "";
-  }
+  if (filters) filters.hidden = true;
+  const review = $("btnReviewCrops");
+  if (review) review.hidden = true;
   const skipBtn = $("btnSkipAllCrops");
   if (skipBtn) skipBtn.hidden = true;
   const recheckBtn = $("btnRecheckCropDups");
@@ -1318,18 +1312,22 @@ function syncCropPagination(totalFiltered, pageStart, shownCount) {
   }
 }
 
-function updateCropMeta(g) {
+function updateCropMeta(g, filtered = filterCropMembers(g, g.members || [])) {
   const members = g.members || [];
   const cropped = members.filter((m) => m.crop_state === "cropped").length;
   const skipped = members.filter((m) => m.crop_state === "skipped").length;
-  const pending = pendingMembers(g).length;
-  const toCrop = croppableMembers(g);
+  const pending = pendingMembers(g, filtered);
+  const toCrop = pending.filter((member) => effectiveBox(member));
   const croppable = toCrop.length;
   $("detailMeta").textContent =
-    `${pending} to review · ${cropped} cropped · ${skipped} skipped · originals go to the Trash, so every crop can be undone`;
+    `${pending.length} pending${narrowedCropView() ? " in this view" : ""} · ${cropped} cropped · ${skipped} skipped · Originals go to Trash with Undo`;
   const all = $("btnCropAll");
   all.hidden = croppable === 0;
-  if (!all.disabled) all.textContent = `Crop all ${croppable} remaining`;
+  if (!all.disabled) {
+    all.textContent = narrowedCropView()
+      ? `Crop ${croppable} in this view`
+      : `Crop all ${croppable} remaining`;
+  }
   // Offered only for a mixed pile: a still is rewritten in a moment, while
   // every video is re-encoded, so the stills need not wait behind them.
   const stills = toCrop.filter((member) => !isVideo(member)).length;
@@ -1341,7 +1339,7 @@ function updateCropMeta(g) {
     levelAll.value = g.crop_level || "balanced";
   }
   syncCropZonesButton(g);
-  syncCropFilters(g);
+  syncCropFilters(g, pending.length);
   syncRecheckButton(g);
 }
 
@@ -1369,6 +1367,10 @@ function renderCropReview(g) {
     const el = $(id);
     if (el) el.hidden = true;
   });
+  duplicateKinds.clear();
+  for (const group of state.allGroups) {
+    if (group.kind === "exact" || group.kind === "similar") duplicateKinds.set(group.id, group.kind);
+  }
   const allMembers = g.members || [];
   const filtered = filterCropMembers(g, allMembers);
   const totalPages = Math.max(1, Math.ceil(filtered.length / CROP_PAGE_SIZE));
@@ -1396,38 +1398,46 @@ function renderCropReview(g) {
     height: member.height,
     mtime: member.mtime,
   }));
-  updateCropMeta(g);
+  updateCropMeta(g, filtered);
   syncCropEditor(g);
   if (!members.length) {
     box.innerHTML = allMembers.length
       ? '<div class="triage-empty">No matching crop candidates for this filter.</div>'
       : '<div class="triage-empty">No files to crop.</div>';
-    delete box.dataset.cropGroup;
+    box.dataset.cropGroup = g.id;
     return;
   }
   // Re-rendering the same review (after a crop, a skip, an undo, a status
   // poll) patches only the cards that changed. Rebuilding the whole grid
   // would reload every picture and let the page jump while they arrive.
-  const cards = [...box.querySelectorAll(":scope > .crop-card")];
-  const samePile = box.dataset.cropGroup === g.id
-    && cards.length === members.length
-    && cards.every((card, index) => card.dataset.path === members[index].path);
-  if (samePile) {
-    cards.forEach((card, index) => {
-      const member = members[index];
-      card.dataset.index = String(index);
-      card.dataset.lightboxIndex = String(pageStart + index);
-      // Never rebuild a card mid-drag: its zone holds the pointer capture.
-      if (card.classList.contains("crop-dragging")) return;
-      if (card.dataset.signature !== cardSignature(member, g)) {
-        replaceCard(card, buildCard(g, member, index, pageStart + index));
-      }
-    });
-    markFocused();
+  // In Pending, a decision moves every later card one slot to the left.
+  // Retain the actual images and listeners, mounting only the new tail.
+  if (box.dataset.cropGroup !== g.id || !box.firstElementChild?.matches(".crop-card")) {
+    box.replaceChildren(...members.map((m, index) => buildCard(g, m, index, pageStart + index)));
+    box.dataset.cropGroup = g.id;
     return;
   }
-  box.replaceChildren(...members.map((member, index) => buildCard(g, member, index, pageStart + index)));
-  box.dataset.cropGroup = g.id;
+  const cards = new Map([...box.children].map((card) => [card.dataset.path, card]));
+  const paths = new Set(members.map((m) => m.path));
+  for (const [path, card] of cards) {
+    if (!paths.has(path)) card.remove();
+  }
+  members.forEach((member, index) => {
+    let card = cards.get(member.path);
+    if (!card) {
+      card = buildCard(g, member, index, pageStart + index);
+    } else {
+      card.dataset.index = String(index);
+      card.dataset.lightboxIndex = String(pageStart + index);
+      if (!card.classList.contains("crop-dragging") && card.dataset.signature !== cardSignature(member, g)) {
+        const fresh = buildCard(g, member, index, pageStart + index);
+        replaceCard(card, fresh);
+        card = fresh;
+      }
+    }
+    if (box.children[index] !== card) box.insertBefore(card, box.children[index] || null);
+  });
+  markFocused();
 }
 
 function markFocused() {
@@ -1470,8 +1480,9 @@ function revealCard(card) {
 function applyUpdate(updated) {
   patchGroup(updated);
   for (const member of updated.members || []) {
-    // Size changes with every crop and undo, so it versions the thumbnail.
-    noteMediaVersion(member.path, `${member.size}-${member.crop_state}`);
+    // Keep untouched previews warm across decisions. A rewrite changes the
+    // server version (mtime and size), even when both files have equal sizes.
+    noteMediaVersion(member.path, member.media_version || `${member.size}-${member.crop_state}`);
   }
   if (currentGroup()?.id === updated.id) renderCropReview(updated);
   updateGroupListItem(updated);
@@ -1492,16 +1503,33 @@ async function post(path, body) {
   throw lastError;
 }
 
-// After a decision the next undecided image takes focus, so c / x can run
-// down the pile without the mouse.
+// Navigation uses the full filtered order. Page-local indices shift as
+// decisions remove cards from Pending, so always follow the file by path.
+function focusCropIndex(g, index, { reveal = true, focus = reveal } = {}) {
+  const page = Math.floor(index / CROP_PAGE_SIZE);
+  if (page !== cropPage) {
+    if (!reveal) return;
+    cropPage = page;
+    renderCropReview(g);
+  }
+  focusCard(index % CROP_PAGE_SIZE, { reveal, focus });
+}
+
+function revealCropPath(path) {
+  const g = currentGroup();
+  if (g?.kind !== "crop") return;
+  const index = filterCropMembers(g, g.members).findIndex((member) => member.path === path);
+  if (index >= 0) focusCropIndex(g, index, { focus: false });
+}
+
 function advanceFocus(updated, path, { reveal = false } = {}) {
-  const visible = filterCropMembers(updated, updated.members || [])
-    .slice(cropPage * CROP_PAGE_SIZE, (cropPage + 1) * CROP_PAGE_SIZE);
-  const from = visible.findIndex((member) => member.path === path);
-  const next = visible.findIndex((member, index) => index > from && member.crop_state === "pending");
-  const fallback = visible.findIndex((member) => member.crop_state === "pending");
-  const target = next >= 0 ? next : fallback >= 0 ? fallback : from;
-  if (target >= 0) focusCard(target, { reveal });
+  if (currentGroup()?.id !== updated.id) return;
+  const filtered = filterCropMembers(updated, updated.members);
+  const pending = new Set(pendingMembers(updated, filtered).map((m) => m.path));
+  const at = updated.members.findIndex((m) => m.path === path);
+  const next = updated.members.find((m, i) => i > at && pending.has(m.path))
+    || filtered.find((m) => pending.has(m.path));
+  if (next) focusCropIndex(updated, filtered.indexOf(next), { reveal });
 }
 
 // The sticky "Cropped … · Undo" toast goes stale once that crop is undone or
@@ -1793,6 +1821,13 @@ async function undoTrashCropMember(g, targetGroupId, path) {
   }
 }
 
+function sameTargets(confirmed, current) {
+  const paths = new Set(confirmed.map((m) => m.path));
+  if (paths.size === current.length && current.every((m) => paths.has(m.path))) return true;
+  toast("Crop candidates changed. Check the list and try again.", "error");
+  return false;
+}
+
 // Crop every pending file that has a zone — or, with ``imagesOnly``, every
 // such still, leaving the videos undecided for a later pass.
 async function cropAllRemaining({ imagesOnly = false } = {}) {
@@ -1802,6 +1837,7 @@ async function cropAllRemaining({ imagesOnly = false } = {}) {
     const members = croppableMembers(group);
     return imagesOnly ? members.filter((member) => !isVideo(member)) : members;
   };
+  const narrowed = narrowedCropView();
   const initialPending = wanted(g);
   if (!initialPending.length) return;
   const scanId = state.scanId;
@@ -1810,7 +1846,7 @@ async function cropAllRemaining({ imagesOnly = false } = {}) {
   const noun = imagesOnly ? "image" : "file";
   const ok = await confirmModal({
     title: `Crop ${initialPending.length} ${noun}${initialPending.length === 1 ? "" : "s"}?`,
-    body: `<p>Each ${noun} is cropped to the zone shown on its card (dragged zones included) and rewritten in place. The originals go to the Trash, and each crop can be undone from its card.</p>${videos ? `<p>${videos} video${videos === 1 ? "" : "s"} will be re-encoded, which can take a while.</p>` : ""}${waiting ? `<p>${waiting} video${waiting === 1 ? " stays" : "s stay"} undecided.</p>` : ""}<p class="muted">Skipped and already cropped files are left alone.</p>`,
+    body: `${narrowed ? "<p>Only matching files across all pages of this view will be cropped. Files outside the filter stay as they are.</p>" : ""}<p>Each ${noun} is cropped to the zone shown on its card (dragged zones included) and rewritten in place. The originals go to the Trash, and each crop can be undone from its card.</p>${videos ? `<p>${videos} video${videos === 1 ? "" : "s"} will be re-encoded, which can take a while.</p>` : ""}${waiting ? `<p>${waiting} video${waiting === 1 ? " stays" : "s stay"} undecided.</p>` : ""}<p class="muted">Skipped and already cropped files are left alone.</p>`,
     confirmLabel: `Crop ${initialPending.length}`,
     danger: false,
   });
@@ -1818,7 +1854,7 @@ async function cropAllRemaining({ imagesOnly = false } = {}) {
   const live = currentGroup();
   if (!live || live.id !== g.id || live.kind !== "crop") return;
   const pending = wanted(live);
-  if (!pending.length) return;
+  if (!sameTargets(initialPending, pending)) return;
   if (pending.some((member) => busy.has(member.path))) {
     toast("Another crop operation is still running — please wait", "error");
     return;
@@ -1845,8 +1881,11 @@ async function cropAllRemaining({ imagesOnly = false } = {}) {
       }
     }
     if (state.scanId !== scanId || currentGroup()?.id !== g.id) return;
-    const updated = await post("/api/crop/apply-all", {
+    // A server predating filtered batches must never interpret one as Crop all.
+    const endpoint = narrowed ? "/api/crop/apply-filtered" : "/api/crop/apply-all";
+    const updated = await post(endpoint, {
       group_id: g.id,
+      paths: pending.map((member) => member.path),
       scan_id: scanId,
       ...(imagesOnly ? { media_filter: "images" } : {}),
     });
@@ -1904,7 +1943,7 @@ async function skipAllRemaining() {
   const live = currentGroup();
   if (!live || live.id !== g.id || live.kind !== "crop") return;
   const targets = filteredPendingMembers(live);
-  if (!targets.length) return;
+  if (!sameTargets(initialTargets, targets)) return;
   if (targets.some((m) => busy.has(m.path))) {
     toast("Another crop operation is still running — please wait", "error");
     return;
@@ -1916,31 +1955,20 @@ async function skipAllRemaining() {
     localAdjustments.delete(m.path);
   }
   const btn = $("btnSkipAllCrops");
-  let skipped = 0;
-  let failed = 0;
-  let latest = live;
   try {
-    if (btn) btn.disabled = true;
-    for (let i = 0; i < targets.length; i += 1) {
-      if (state.scanId !== scanId || currentGroup()?.id !== g.id) break;
-      if (btn) btn.textContent = `Skipping… (${i + 1}/${targets.length})`;
-      try {
-        latest = await post("/api/crop/skip", {
-          group_id: g.id, path: targets[i].path, scan_id: scanId, skip: true,
-        });
-        skipped += 1;
-      } catch {
-        failed += 1;
-      }
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = `Skipping ${targets.length}…`;
     }
+    const updated = await post("/api/crop/skip-all", {
+      group_id: g.id, scan_id: scanId, paths: targets.map((m) => m.path),
+    });
     if (state.scanId !== scanId) return;
-    if (latest) applyUpdate(latest);
+    applyUpdate(updated);
     dismissCropUndoToast();
-    toast(
-      `Skipped ${skipped} crop suggestion${skipped === 1 ? "" : "s"}`
-        + (failed ? ` · ${failed} failed` : ""),
-      failed ? "error" : "ok",
-    );
+    toast(`Skipped ${targets.length} crop suggestion${targets.length === 1 ? "" : "s"}`, "ok");
+  } catch (error) {
+    if (state.scanId === scanId) toast(error.message || "Could not skip crop suggestions", "error");
   } finally {
     skipAllBusy = false;
     for (const m of targets) busy.delete(m.path);
@@ -2072,11 +2100,16 @@ function handleCropKey(event) {
   if (boxEl && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
     return nudgeCropZone(boxEl, event);
   }
-  const visible = filterCropMembers(g, g.members || [])
-    .slice(cropPage * CROP_PAGE_SIZE, (cropPage + 1) * CROP_PAGE_SIZE);
-  const member = visible[state.memberFocus];
+  const filtered = filterCropMembers(g, g.members || []);
+  const index = cropPage * CROP_PAGE_SIZE + state.memberFocus;
+  const member = filtered[index];
   const deleted = deletedSet(g);
   const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  if (event.repeat && (key === "c" || key === "x")) return true;
+  if (key === "Enter" && member && !boxEl) {
+    openLightbox(index);
+    return true;
+  }
   if (key === "c" && member?.crop_state === "pending" && !deleted.has(member.path)) {
     if (member.protected) {
       toast("This file is in a protected library");
@@ -2087,7 +2120,7 @@ function handleCropKey(event) {
     }
     return true;
   }
-  if (key === "x" && member?.crop_state === "pending" && !deleted.has(member.path)) {
+  if (key === "x" && member?.crop_state === "pending" && !member.protected && !deleted.has(member.path)) {
     skipCrop(g, member.path, true, { fromKeyboard: true });
     return true;
   }
@@ -2104,15 +2137,16 @@ function handleCropKey(event) {
     return true;
   }
   if (key === "ArrowRight" || key === "ArrowLeft") {
-    focusCard(state.memberFocus + (key === "ArrowRight" ? 1 : -1), { reveal: true });
+    const next = index + (key === "ArrowRight" ? 1 : -1);
+    if (next >= 0 && next < filtered.length) focusCropIndex(g, next);
     return true;
   }
   if (key === "ArrowDown" || key === "ArrowUp") {
     const cards = [...$("members").querySelectorAll(":scope > .crop-card")];
     if (!cards.length) return true;
     const cols = gridColumnCount(cards);
-    const next = state.memberFocus + (key === "ArrowDown" ? cols : -cols);
-    if (next >= 0 && next < cards.length) focusCard(next, { reveal: true });
+    const next = index + (key === "ArrowDown" ? cols : -cols);
+    if (next >= 0 && next < filtered.length) focusCropIndex(g, next);
     return true;
   }
   return false;
@@ -2121,7 +2155,7 @@ function handleCropKey(event) {
 export {
   CROP_HANDLES, CROP_LEVELS, applyCrop, bindZone, chooseCropLevel, clearPendingAdjustments,
   commitZone, coversFrame, cropWarnings, deriveBox, effectiveBox, evidenceFor, formatAspectRatio,
-  handleCropKey, levelSwitchHtml, nudgedBox, pendingMembers, placeInFrame, queueZone,
-  renderCropReview, resetCropZone, sameEdges, setCropFilter, skipCrop, snapEdges,
+  filteredPendingMembers, handleCropKey, levelSwitchHtml, nudgedBox, pendingMembers, placeInFrame, queueZone,
+  renderCropReview, resetCropZone, revealCropPath, sameEdges, setCropFilter, skipCrop, snapEdges,
   syncCardZone, trashCropMember, updateCropMeta, zoneBox,
 };

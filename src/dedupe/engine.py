@@ -30,6 +30,7 @@ from .face_detection import FACE_MEDIA_TYPES, count_faces_in_files
 from .grouping import (
     DEFAULT_RANDOM_REVIEW_COUNT,
     LOW_RESOLUTION_MAX_PIXELS,
+    apply_smart_select,
     build_crop_groups,
     build_faces_groups,
     build_low_resolution_groups,
@@ -58,6 +59,7 @@ from .models import (
     ScanDiagnostics,
     ScanProgress,
     ScanResult,
+    SmartRule,
     StageDiagnostics,
 )
 from .parallel import (
@@ -485,6 +487,7 @@ def run_scan(
     publish_lock = threading.Lock()
     pixel_digest_cache_entries: dict = {}
     new_pixel_digests: list = []
+    crop_hashes = None
     callback_lock = threading.Lock()
     arrival_paths: set[str] | None = None
 
@@ -557,7 +560,10 @@ def run_scan(
                     ]
                 for grp, (basis, explanations) in zip(px_targets, px_results, strict=True):
                     if basis:
+                        was_manual = grp.requires_manual_review
                         grp.match_basis = basis
+                        if was_manual and basis == "pixel_exact":
+                            apply_smart_select(grp, SmartRule.AUTOMATIC)
                     if explanations:
                         grp.match_explanations.update(explanations)
 
@@ -748,8 +754,18 @@ def run_scan(
     video_count = sum(1 for r in records if r.media_type == MediaType.VIDEO)
 
     run_exact = exact and bool(records) and not incremental_empty
-    run_similar_images = similar and bool(image_count) and not incremental_empty
-    run_similar_videos = (similar or video_versions) and bool(video_count) and not incremental_empty
+    # A video-only arrival cannot form an image pair (or vice versa).
+    # Include protected arrivals as well as files in the cleanup folders.
+    arrival_types = (
+        {r.media_type for r in records if r.path in arrival_paths}
+        if arrival_paths is not None else None
+    )
+    run_similar_images = similar and bool(image_count) and (
+        arrival_types is None or bool(arrival_types & {MediaType.IMAGE, MediaType.GIF})
+    )
+    run_similar_videos = (similar or video_versions) and bool(video_count) and (
+        arrival_types is None or MediaType.VIDEO in arrival_types
+    )
     run_similar = run_similar_images or run_similar_videos
     run_semantic = semantic and bool(records) and not incremental_empty
     run_dimensions = find_low_resolution and bool(independent_records) and not incremental_empty
@@ -1213,13 +1229,6 @@ def run_scan(
                     _wait_event(borders_done)
                     check_cancelled()
                     started_at = time.monotonic()
-                img_distinct = _ArrivalDistinctFilter(distinct, arrival_paths)
-
-                def _img_progress(phase: str, processed: int, total: int) -> None:
-                    if phase == "image-cluster" and total > 0 and processed >= total:
-                        img_distinct.filter_active = False
-                    img_progress(phase, processed, total)
-
                 img_input = (
                     [r for r in records if r.path not in media_non_rep_paths]
                     if media_non_rep_paths
@@ -1228,10 +1237,12 @@ def run_scan(
                 img_groups = find_similar_image_groups(
                     img_input,
                     threshold=image_threshold,
-                    distinct=img_distinct if arrival_paths is not None else distinct,
-                    progress=_img_progress if arrival_paths is not None else img_progress,
+                    distinct=distinct,
+                    arrival_paths=arrival_paths,
+                    progress=img_progress,
                     workers=image_workers,
                     cancelled=is_cancelled,
+                    crop_hashes=crop_hashes,
                     pair_cache=(
                         (image_pair_cache_entries, new_image_pair_verdicts)
                         if cache is not None
@@ -1309,6 +1320,7 @@ def run_scan(
                         workers=video_workers,
                         cancelled=is_cancelled,
                         exact_done=exact_done,
+                        crop_hashes=crop_hashes,
                     )
                     if media_non_rep_paths:
                         vid_only = [r for r in records if r.media_type == MediaType.VIDEO]
@@ -1897,11 +1909,17 @@ def run_scan(
         image_pair_cache_entries: dict = {}
         new_image_pair_verdicts: list = []
         if run_similar and cache is not None:
-            img_paths = [
-                r.path for r in records if r.media_type in (MediaType.IMAGE, MediaType.GIF)
-            ]
-            if len(img_paths) >= 2:
-                image_pair_cache_entries = cache.load_image_pair_verdicts(img_paths)
+            if similar:
+                crop_hashes = cache.load_crop_hashes([
+                    r.path for r in records if r.border_crop and r.border_crop != BORDER_DISMISSED
+                ])
+            if run_similar_images and image_count >= 2:
+                img_paths = [
+                    r.path for r in records if r.media_type in (MediaType.IMAGE, MediaType.GIF)
+                ]
+                image_pair_cache_entries = cache.load_image_pair_verdicts(
+                    img_paths, arrivals=arrival_paths
+                )
                 pixel_digest_cache_entries.update(cache.load_file_pixel_digests(img_paths))
         # Release the SQLite connection while multi-minute scan stages run so
         # WAL checkpointing and concurrent streams are never pinned open.
@@ -2095,6 +2113,8 @@ def run_scan(
                 cache.store_image_pair_verdicts(new_image_pair_verdicts)
             if new_pixel_digests:
                 cache.store_file_pixel_digests(new_pixel_digests)
+            if crop_hashes is not None:
+                cache.store_crop_hashes(crop_hashes)
         except Exception as exc:
             cache_errors.append(f"cache store failed: {exc}")
         try:

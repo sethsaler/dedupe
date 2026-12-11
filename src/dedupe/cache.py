@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import struct
 from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
@@ -13,7 +14,7 @@ from .human_policy import CACHEABLE_HUMAN_STATUSES, MANUALLY_CONFIRMED_HUMAN_STA
 from .models import FileRecord, MediaType
 
 CACHE_ALGORITHM_VERSION = "dedupe-hashes-v2"
-CACHE_SCHEMA_VERSION = 6
+CACHE_SCHEMA_VERSION = 7
 # Rows per executemany batch when persisting a scan.
 STORE_BATCH_SIZE = 1000
 # Records per hydration query batch; each path is one bind variable and SQLite's
@@ -719,6 +720,39 @@ class DistinctReviews:
         return out
 
 
+class CropHashBatch:
+    """Virtual crop fingerprints shared with the image and video scan stages.
+
+    SQLite stays on the scan thread. The stages read a snapshot and queue
+    successful measurements for a single write after both stages finish.
+    """
+
+    def __init__(self) -> None:
+        self.entries: dict[str, tuple[str, bytes]] = {}
+        self.pending: list[tuple[str, str, bytes]] = []
+
+    @staticmethod
+    def _signature(record: FileRecord, version: str) -> str:
+        return (
+            f"{version}|{record.device}:{record.inode}:{record.size}:"
+            f"{record.mtime_ns if record.mtime_ns is not None else record.mtime}:"
+            f"{record.ctime_ns}|{record.border_crop}"
+        )
+
+    def get(self, record: FileRecord, version: str, count: int) -> tuple[int, ...] | None:
+        entry = self.entries.get(record.path)
+        if entry is None or entry[0] != self._signature(record, version):
+            return None
+        blob = entry[1]
+        if not isinstance(blob, bytes) or len(blob) != 8 * count:
+            return None
+        return struct.unpack(f">{count}Q", blob)
+
+    def put(self, record: FileRecord, version: str, hashes: tuple[int, ...]) -> None:
+        blob = struct.pack(f">{len(hashes)}Q", *hashes)
+        self.pending.append((record.path, self._signature(record, version), blob))
+
+
 class HashCache:
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path) if path else default_cache_path()
@@ -771,8 +805,25 @@ class HashCache:
 
     def _init(self) -> None:
         version_row = self._conn.execute("PRAGMA user_version").fetchone()
-        if version_row is not None and int(version_row[0]) == CACHE_SCHEMA_VERSION:
+        version = int(version_row[0]) if version_row is not None else 0
+        if version >= CACHE_SCHEMA_VERSION:
             return
+        # Avoid replaying the full content-cache backfill on v6 upgrades.
+        if version < 6:
+            self._init_v6()
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS crop_hashes (
+                path TEXT PRIMARY KEY,
+                sig TEXT NOT NULL,
+                hashes BLOB NOT NULL
+            )
+            """
+        )
+        self._conn.execute(f"PRAGMA user_version = {CACHE_SCHEMA_VERSION}")
+        self._conn.commit()
+
+    def _init_v6(self) -> None:
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS hashes (
@@ -1027,26 +1078,54 @@ class HashCache:
             )
             """
         )
-        self._conn.execute(f"PRAGMA user_version = {CACHE_SCHEMA_VERSION}")
-        self._conn.commit()
+
+    def load_crop_hashes(self, paths: list[str]) -> CropHashBatch:
+        batch = CropHashBatch()
+        for start in range(0, len(paths), HYDRATE_BATCH_SIZE):
+            chunk = paths[start : start + HYDRATE_BATCH_SIZE]
+            placeholders = ",".join("?" * len(chunk))
+            try:
+                rows = self._conn.execute(
+                    f"SELECT path, sig, hashes FROM crop_hashes WHERE path IN ({placeholders})",
+                    chunk,
+                )
+                for path, sig, hashes in rows:
+                    batch.entries[path] = (sig, hashes)
+            except sqlite3.OperationalError:
+                break
+        return batch
+
+    def store_crop_hashes(self, batch: CropHashBatch) -> None:
+        if batch.pending:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO crop_hashes (path, sig, hashes) VALUES (?, ?, ?)",
+                batch.pending,
+            )
+            self._conn.commit()
 
     def load_image_pair_verdicts(
-        self, paths: list[str]
+        self, paths: list[str], *, arrivals: set[str] | None = None
     ) -> dict[tuple[str, str], tuple[str, str, str, bool]]:
-        """Load cached similar-image pair verdicts involving any path in ``paths``."""
+        """Load potentially reusable pair verdicts for a full or incremental scan."""
         if not paths or self._closed:
             return {}
         out: dict[tuple[str, str], tuple[str, str, str, bool]] = {}
         try:
-            # Query by path_a in chunks; since candidate pairs have both endpoints in paths,
-            # matching path_a IN paths covers every pair whose endpoints are in this scan.
+            # A full scan covers both endpoints, so path_a alone suffices.
+            # For arrivals, hit both indexes to skip all baseline-only rows.
+            if arrivals is not None:
+                paths = [path for path in paths if path in arrivals]
             chunk = 450
             for start in range(0, len(paths), chunk):
                 batch = paths[start : start + chunk]
                 placeholders = ",".join("?" * len(batch))
+                where = f"path_a IN ({placeholders})"
+                if arrivals is not None:
+                    where += f" OR path_b IN ({placeholders})"
+                    batch += batch
                 rows = self._conn.execute(
                     f"SELECT path_a, path_b, sig_a, sig_b, params, matched "
-                    f"FROM image_pair_verdicts WHERE path_a IN ({placeholders})",
+                    f"FROM image_pair_verdicts WHERE {where}",
                     batch,
                 ).fetchall()
                 for pa, pb, sa, sb, params, matched in rows:

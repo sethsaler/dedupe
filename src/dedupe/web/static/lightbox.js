@@ -571,10 +571,10 @@ async function fetchMediaDetailsSafe(member) {
 
 function renderDiffStripContent(strip, cand, ref, candDetail, refDetail) {
   const chips = [];
-  const cw = Number(cand.width) || 0;
-  const ch = Number(cand.height) || 0;
-  const rw = Number(ref.width) || 0;
-  const rh = Number(ref.height) || 0;
+  const cw = Number(cand.width || candDetail?.width) || 0;
+  const ch = Number(cand.height || candDetail?.height) || 0;
+  const rw = Number(ref.width || refDetail?.width) || 0;
+  const rh = Number(ref.height || refDetail?.height) || 0;
   if (cw > 0 && ch > 0 && rw > 0 && rh > 0) {
     const cpx = cw * ch;
     const rpx = rw * rh;
@@ -659,21 +659,31 @@ function updateDiffStrip(item, isVideo) {
   const member = findGroupMember(item?.path);
   const keeperMember = item?.keeper && item.keeper !== item.path ? findGroupMember(item.keeper) : null;
 
+  // Exact-only scans and Browse can skip decoding. Reuse this on-demand
+  // read instead of probing every file just to show the lightbox dimensions.
+  function fillDimensions(detail) {
+    if ((!item.width || !item.height) && detail?.width && detail?.height) {
+      $("lbDetails").textContent = lightboxDetails({ ...item, width: detail.width, height: detail.height });
+    }
+  }
   if (keeperMember && member) {
     renderDiffStripContent(strip, item, keeperMember, null, null);
     Promise.all([fetchMediaDetailsSafe(member), fetchMediaDetailsSafe(keeperMember)])
       .then(([candDetail, refDetail]) => {
         if (token !== diffToken || !lightboxOpen()) return;
+        fillDimensions(candDetail);
         renderDiffStripContent(strip, item, keeperMember, candDetail, refDetail);
         layoutImagePlane();
       });
     return;
   }
 
-  if (isVideo && member) {
+  if (member && (isVideo || !item.width || !item.height)) {
     strip.hidden = true;
     fetchMediaDetailsSafe(member).then((detail) => {
       if (token !== diffToken || !lightboxOpen() || !detail) return;
+      fillDimensions(detail);
+      if (!isVideo) return;
       const summary = formatDetailSummary(detail, item);
       if (!summary) return;
       strip.replaceChildren(createDiffChip("Track", summary));

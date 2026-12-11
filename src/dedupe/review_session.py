@@ -87,6 +87,7 @@ class ReviewSessionLoad:
     group_count: int = 0
     file_count: int = 0
     pending_crop_count: int | None = None
+    duplicate_count: int | None = None
 
     @property
     def available(self) -> bool:
@@ -352,6 +353,9 @@ def _apply_header_metadata(report: ReviewSessionLoad, source: dict) -> None:
     count = source.get("pending_crop_count")
     if type(count) is int and count >= 0:
         report.pending_crop_count = count
+    duplicates = source.get("duplicate_count")
+    if type(duplicates) is int and duplicates >= 0:
+        report.duplicate_count = duplicates
 
 
 def _parse_json_header(text: str) -> tuple[dict, bool]:
@@ -460,6 +464,7 @@ def save_review_session(
         "group_count": len(result.groups),
         "file_count": len(result.files),
         "pending_crop_count": result.pending_crop_count(deleted_files or ()),
+        "duplicate_count": result.exact_groups + result.similar_groups,
         "protected_folders": list(result.protected_folders),
         "scan_settings": dict(result.scan_settings),
     }
